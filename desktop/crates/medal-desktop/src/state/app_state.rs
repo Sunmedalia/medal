@@ -5,19 +5,141 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{App, AppContext as _, Context, Entity};
+use gpui::{App, AppContext as _, Context, Entity, Global, WindowId};
 use medal_core::PolicyRule;
 use medal_protocol::SessionId;
 
 use crate::runtime::protocol::{
-    CatalogModelChoice, ProviderAuthSummary, SessionListItem, TabStatus,
+    CatalogModelChoice, ConfigSnapshot, ProviderAuthSummary, SessionListItem, TabStatus,
 };
 use crate::state::SessionViewModel;
 use crate::state::reducer::SessionModel;
-use crate::state::types::{ActiveModal, DesktopPreferences, InspectorTab, TabId, ThemePreference};
+use crate::state::types::{
+    ActiveModal, DesktopPreferences, InspectorTab, SettingsSection, TabId, ThemePreference,
+};
+use crate::theme::metrics;
 
 /// Maximum number of recent workspace paths retained in [`DesktopPreferences::recent_workspaces`].
 const MAX_RECENT_WORKSPACES: usize = 20;
+
+/// Entry tracked in [`WindowRegistry`] for an open Medal Desktop window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowRegistryEntry {
+    /// GPUI window identifier.
+    pub window_id: WindowId,
+    /// Active persisted session ID currently displayed in this window, if any.
+    pub session_id: Option<SessionId>,
+    /// Workspace root directory bound to this window.
+    pub workspace_root: PathBuf,
+}
+
+/// GPUI [`Global`] registry of open Medal Desktop windows.
+///
+/// Allows multi-window navigation (clicking a session in the sidebar or opening a workspace) to
+/// focus an existing window owning that session instead of colliding with its write lock
+/// (`SessionBusy`).
+#[derive(Debug, Default, Clone)]
+pub struct WindowRegistry {
+    entries: Vec<WindowRegistryEntry>,
+}
+
+impl Global for WindowRegistry {}
+
+impl WindowRegistry {
+    /// Ensure a [`WindowRegistry`] global is initialized on the GPUI [`App`].
+    pub fn init_global(cx: &mut App) {
+        if cx.try_global::<Self>().is_none() {
+            cx.set_global(Self::default());
+        }
+    }
+
+    /// Register or update a window entry keyed by `window_id`.
+    pub fn register(
+        &mut self,
+        window_id: WindowId,
+        session_id: Option<SessionId>,
+        workspace_root: PathBuf,
+    ) {
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.window_id == window_id) {
+            existing.session_id = session_id;
+            existing.workspace_root = workspace_root;
+        } else {
+            self.entries.push(WindowRegistryEntry {
+                window_id,
+                session_id,
+                workspace_root,
+            });
+        }
+    }
+
+    /// Update the active session (and optionally workspace root) for an existing window.
+    pub fn update_session(
+        &mut self,
+        window_id: WindowId,
+        session_id: Option<SessionId>,
+        workspace_root: Option<PathBuf>,
+    ) {
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.window_id == window_id) {
+            existing.session_id = session_id;
+            if let Some(ws) = workspace_root {
+                existing.workspace_root = ws;
+            }
+        }
+    }
+
+    /// Remove a closed window from the registry.
+    pub fn unregister(&mut self, window_id: WindowId) -> Option<WindowRegistryEntry> {
+        let pos = self.entries.iter().position(|e| e.window_id == window_id)?;
+        Some(self.entries.remove(pos))
+    }
+
+    /// Find an open window currently displaying `session_id`.
+    pub fn find_window_by_session(&self, session_id: SessionId) -> Option<WindowId> {
+        self.entries
+            .iter()
+            .find(|e| e.session_id == Some(session_id))
+            .map(|e| e.window_id)
+    }
+
+    /// Find the first open window bound to `workspace_root`.
+    pub fn find_window_by_workspace(&self, workspace_root: &Path) -> Option<WindowId> {
+        self.entries
+            .iter()
+            .find(|e| e.workspace_root == workspace_root)
+            .map(|e| e.window_id)
+    }
+
+    /// Borrow all currently registered open windows.
+    pub fn entries(&self) -> &[WindowRegistryEntry] {
+        &self.entries
+    }
+
+    /// Number of currently open tracked windows.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no windows are currently tracked.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Activate and bring to front the open GPUI window matching `window_id`, if it still exists.
+    pub fn activate_window(window_id: WindowId, cx: &mut App) -> bool {
+        let Some(handle) = cx
+            .windows()
+            .into_iter()
+            .find(|handle| handle.window_id() == window_id)
+        else {
+            return false;
+        };
+        handle
+            .update(cx, |_view, window, _cx| {
+                window.activate_window();
+            })
+            .is_ok()
+    }
+}
 
 /// Metadata and optional live GPUI entity handle for a single open workspace tab.
 #[derive(Debug, Clone)]
@@ -88,6 +210,8 @@ pub struct AppState {
     pub inspector_tab: InspectorTab,
     /// Active top-level modal overlay, if any.
     pub active_modal: Option<ActiveModal>,
+    /// Selected category section inside the Settings split sheet.
+    pub settings_section: SettingsSection,
     /// Persisted desktop preferences (`~/.medal/desktop.json`).
     pub preferences: DesktopPreferences,
     /// Cached sidebar session summaries loaded from the session store.
@@ -100,6 +224,8 @@ pub struct AppState {
     pub auth_summaries: Vec<ProviderAuthSummary>,
     /// Cached static permission rules for the Settings modal.
     pub permission_rules: Vec<PolicyRule>,
+    /// Latest live configuration snapshot from the active session bridge.
+    pub config_snapshot: Option<ConfigSnapshot>,
     /// Whether the main desktop window currently has OS focus.
     pub window_focused: bool,
 }
@@ -117,12 +243,14 @@ impl AppState {
             inspector_open,
             inspector_tab,
             active_modal: None,
+            settings_section: SettingsSection::default(),
             preferences,
             sessions: Vec::new(),
             session_search: String::new(),
             catalog_models: Vec::new(),
             auth_summaries: Vec::new(),
             permission_rules: Vec::new(),
+            config_snapshot: None,
             window_focused: true,
         }
     }
@@ -304,9 +432,46 @@ impl AppState {
         self.tabs.iter_mut().find(|t| t.id == active)
     }
 
-    /// Clone the [`Entity<SessionViewModel>`] of the currently active tab, if available.
+    /// Clone the [`Entity<SessionViewModel>`] of the currently active session/tab, if available.
     pub fn active_session(&self) -> Option<Entity<SessionViewModel>> {
         self.active_tab_entry()?.session.clone()
+    }
+
+    /// Bind the single active workspace session for this window (v2 single-session-per-window API)
+    /// while keeping legacy `tabs`/`active_tab` fields synchronized.
+    pub fn set_active_session(
+        &mut self,
+        workspace_root: PathBuf,
+        session: Entity<SessionViewModel>,
+        cx: &mut Context<Self>,
+    ) -> TabId {
+        let id = self.set_active_session_pure(workspace_root, Some(session));
+        cx.notify();
+        id
+    }
+
+    /// Pure version of [`Self::set_active_session`].
+    pub fn set_active_session_pure(
+        &mut self,
+        workspace_root: PathBuf,
+        session: Option<Entity<SessionViewModel>>,
+    ) -> TabId {
+        self.record_recent_workspace(workspace_root.clone());
+        let id = self
+            .active_tab
+            .or_else(|| self.tabs.first().map(|t| t.id))
+            .unwrap_or_default();
+        let entry = TabEntry::new(id, workspace_root, session);
+        self.tabs.clear();
+        self.tabs.push(entry);
+        self.active_tab = Some(id);
+        id
+    }
+
+    /// Return the workspace root bound to this window's active session, if any.
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.active_tab_entry()
+            .map(|entry| entry.workspace_root.as_path())
     }
 
     /// Borrow a [`TabEntry`] by [`TabId`].
@@ -518,6 +683,81 @@ impl AppState {
     /// Pure version of [`Self::close_modal`]. Returns `true` if a modal was open.
     pub fn close_modal_pure(&mut self) -> bool {
         self.active_modal.take().is_some()
+    }
+
+    /// Open the Settings modal directly on `section` and notify observers.
+    pub fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.open_settings_pure(section);
+        cx.notify();
+    }
+
+    /// Pure version of [`Self::open_settings`].
+    pub fn open_settings_pure(&mut self, section: SettingsSection) {
+        self.settings_section = section;
+        self.active_modal = Some(ActiveModal::Settings);
+    }
+
+    /// Switch the selected category inside the Settings modal and notify observers.
+    pub fn set_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        if self.settings_section != section {
+            self.set_settings_section_pure(section);
+            cx.notify();
+        }
+    }
+
+    /// Pure version of [`Self::set_settings_section`].
+    pub fn set_settings_section_pure(&mut self, section: SettingsSection) {
+        self.settings_section = section;
+    }
+
+    /// Update the cached live [`ConfigSnapshot`] and notify observers.
+    pub fn set_config_snapshot(&mut self, snapshot: ConfigSnapshot, cx: &mut Context<Self>) {
+        self.set_config_snapshot_pure(snapshot);
+        cx.notify();
+    }
+
+    /// Pure version of [`Self::set_config_snapshot`].
+    pub fn set_config_snapshot_pure(&mut self, snapshot: ConfigSnapshot) {
+        self.config_snapshot = Some(snapshot);
+    }
+
+    /// Toggle desktop notification delivery when the window is unfocused.
+    pub fn set_notifications_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.preferences.notifications_enabled != enabled {
+            self.set_notifications_enabled_pure(enabled);
+            cx.notify();
+        }
+    }
+
+    /// Pure version of [`Self::set_notifications_enabled`].
+    pub const fn set_notifications_enabled_pure(&mut self, enabled: bool) {
+        self.preferences.notifications_enabled = enabled;
+    }
+
+    /// Update the left sidebar width (clamped to valid metrics bounds) and notify observers.
+    pub fn set_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let clamped = if width.is_finite() {
+            width.clamp(metrics::SIDEBAR_MIN_WIDTH, metrics::SIDEBAR_MAX_WIDTH)
+        } else {
+            metrics::SIDEBAR_DEFAULT_WIDTH
+        };
+        if (self.preferences.sidebar_width - clamped).abs() > f32::EPSILON {
+            self.preferences.sidebar_width = clamped;
+            cx.notify();
+        }
+    }
+
+    /// Update the right inspector drawer width (clamped to valid metrics bounds) and notify observers.
+    pub fn set_inspector_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let clamped = if width.is_finite() {
+            width.clamp(metrics::INSPECTOR_MIN_WIDTH, metrics::INSPECTOR_MAX_WIDTH)
+        } else {
+            metrics::INSPECTOR_DEFAULT_WIDTH
+        };
+        if (self.preferences.inspector_width - clamped).abs() > f32::EPSILON {
+            self.preferences.inspector_width = clamped;
+            cx.notify();
+        }
     }
 
     /// Update the user's [`ThemePreference`] and notify observers.
@@ -746,19 +986,28 @@ mod tests {
     fn sidebar_inspector_modals_and_session_search_filtering() {
         let mut app = AppState::new(DesktopPreferences::default());
         assert!(app.sidebar_open);
-        assert!(app.inspector_open);
+        assert!(!app.inspector_open);
 
         app.toggle_sidebar_pure();
         assert!(!app.sidebar_open);
         assert!(!app.preferences.sidebar_visible);
 
         app.toggle_inspector_pure();
+        assert!(app.inspector_open);
+        assert!(app.preferences.inspector_visible);
+        app.toggle_inspector_pure();
         assert!(!app.inspector_open);
         assert!(!app.preferences.inspector_visible);
 
-        app.set_inspector_tab_pure(InspectorTab::Timeline);
-        assert_eq!(app.inspector_tab, InspectorTab::Timeline);
-        assert_eq!(app.preferences.active_inspector_tab, InspectorTab::Timeline);
+        app.set_inspector_tab_pure(InspectorTab::Git);
+        assert_eq!(app.inspector_tab, InspectorTab::Git);
+        assert_eq!(app.preferences.active_inspector_tab, InspectorTab::Git);
+
+        app.open_settings_pure(SettingsSection::Approver);
+        assert_eq!(app.active_modal, Some(ActiveModal::Settings));
+        assert_eq!(app.settings_section, SettingsSection::Approver);
+        assert!(app.close_modal_pure());
+        assert!(app.active_modal.is_none());
 
         app.open_modal_pure(ActiveModal::ModelPicker);
         assert_eq!(app.active_modal, Some(ActiveModal::ModelPicker));
@@ -838,5 +1087,43 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn single_session_helpers_and_window_registry_track_open_windows() {
+        let mut app = AppState::new(DesktopPreferences::default());
+        assert!(app.workspace_root().is_none());
+
+        let id1 = app.set_active_session_pure(PathBuf::from("/work/first"), None);
+        assert_eq!(app.workspace_root(), Some(Path::new("/work/first")));
+        assert_eq!(app.tabs.len(), 1);
+
+        let id2 = app.set_active_session_pure(PathBuf::from("/work/second"), None);
+        assert_eq!(id1, id2);
+        assert_eq!(app.workspace_root(), Some(Path::new("/work/second")));
+        assert_eq!(app.tabs.len(), 1);
+
+        let mut reg = WindowRegistry::default();
+        let w1 = WindowId::from(1u64);
+        let w2 = WindowId::from(2u64);
+        let s1 = SessionId::new();
+        let s2 = SessionId::new();
+
+        reg.register(w1, Some(s1), PathBuf::from("/work/alpha"));
+        reg.register(w2, None, PathBuf::from("/work/beta"));
+        assert_eq!(reg.len(), 2);
+        assert_eq!(reg.find_window_by_session(s1), Some(w1));
+        assert_eq!(
+            reg.find_window_by_workspace(Path::new("/work/beta")),
+            Some(w2)
+        );
+
+        reg.update_session(w2, Some(s2), None);
+        assert_eq!(reg.find_window_by_session(s2), Some(w2));
+
+        let removed = reg.unregister(w1).expect("remove w1");
+        assert_eq!(removed.window_id, w1);
+        assert_eq!(reg.find_window_by_session(s1), None);
+        assert_eq!(reg.len(), 1);
     }
 }

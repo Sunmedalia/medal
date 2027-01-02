@@ -5,12 +5,20 @@ use crate::{
         AuthContext, AuthProviderPolicy, ProviderAuthUpdate, remove_provider_auth,
         save_provider_auth,
     },
-    auth::{AuthStore, default_auth_path, normalize_provider_id},
-    config::{FileConfig, ResolvedConfig, resolve_live_target, resolve_model_override_with_auth},
+    auth::{AuthStore, default_auth_path, normalize_provider_id, validate_http_url},
+    catalog_cache::fetch_and_cache_catalog,
+    config::{
+        CustomModelConfig, FileConfig, ResolvedConfig, ResumeFileConfig, SandboxPolicyConfig,
+        build_effective_catalog_entry, parse_policy_mode, parse_thinking_spec, resolve_live_target,
+        resolve_model_override_with_auth,
+    },
     error::CliError,
     reload::{
         ContextRefreshReport, ReloadProviderPolicy, ReloadReport, ReloadRequest, StartupIssue,
         apply_context_refresh, default_reload_catalog, prepare_context_refresh, reload_from_disk,
+    },
+    reviewer::{
+        ApprovalConfig, dry_run_saved_verbose, dry_run_test_cli_verbose, validate_profile_name,
     },
     settings::{
         ConfigStore, add_permission_rule, apply_sandbox_policy_update, remove_permission_rule,
@@ -23,10 +31,10 @@ use medal_app::{
     settings::{PolicyChange, PolicyConstraints},
     workspace::{Operation, Report},
 };
-use medal_core::{ModelProvider, PolicyRule, SessionHandle};
+use medal_core::{CacheTtl, ModelProvider, PolicyRule, SessionHandle};
 use medal_protocol::{AgentEvent, SessionId};
 use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 pub async fn resolve_model(
     cfg: &ResolvedConfig,
@@ -131,6 +139,53 @@ pub fn plan_policy_change(
 
 pub type Client = AppSession<NativeHost>;
 
+/// Target for [`NativeHost::test_approver`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApproverTestTarget {
+    /// Dry-run an already-saved approver profile by name.
+    Saved(String),
+    /// Dry-run an unsaved CLI approver candidate without writing configuration.
+    CliDraft {
+        name: String,
+        command: PathBuf,
+        args: Vec<String>,
+        pass_env: Vec<String>,
+        instructions_file: Option<PathBuf>,
+    },
+}
+
+/// Patch for persisting top-level default settings in global `config.toml`.
+///
+/// Fields set to `None` are left untouched on disk. Passing `Some("")` for string fields clears
+/// the saved override.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultSettingsPatch {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub policy_mode: Option<String>,
+    pub cache_ttl: Option<CacheTtl>,
+}
+
+/// Patch for persisting runtime guardrails, discovery toggles, `[resume]`, and `[sandbox_policy]`
+/// defaults to global `config.toml`, followed by a live reload.
+///
+/// Fields set to `None` are left untouched on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimePreferencesPatch {
+    pub load_skills: Option<bool>,
+    pub load_project_memory: Option<bool>,
+    pub strict_read_before_edit: Option<bool>,
+    pub synthesize_on_max_steps: Option<bool>,
+    pub max_tokens: Option<Option<u32>>,
+    pub max_turn_steps: Option<Option<usize>>,
+    pub max_subagent_steps: Option<Option<usize>>,
+    pub max_provider_retries: Option<u32>,
+    pub subagent_timeout_secs: Option<Option<u64>>,
+    pub resume: Option<ResumeFileConfig>,
+    pub sandbox_policy: Option<SandboxPolicyConfig>,
+}
+
 /// Production launch bundle. The optional provider is for custom transports and offline tests.
 pub struct Launch {
     pub config: ResolvedConfig,
@@ -194,6 +249,526 @@ impl NativeHost {
 
     pub fn workspace_root(&self) -> &Path {
         &self.launch.config.workspace_root
+    }
+
+    pub fn bg_shells(&self) -> Arc<medal_tools::BackgroundShellManager> {
+        self.wired.bg_shells()
+    }
+
+    pub const fn global_config(&self) -> Option<&FileConfig> {
+        self.launch.options.global_cfg.as_ref()
+    }
+
+    pub const fn project_config(&self) -> Option<&FileConfig> {
+        self.launch.options.project_cfg.as_ref()
+    }
+
+    /// Validate, persist, and apply a full `[approval]` configuration live on Core.
+    pub async fn save_approval_config(
+        &mut self,
+        config: ApprovalConfig,
+    ) -> Result<String, CliError> {
+        if !(1..=300).contains(&config.timeout_secs) {
+            return Err(CliError::Config(
+                "approval.timeout_secs must be between 1 and 300".into(),
+            ));
+        }
+        for profile_name in config.providers.keys() {
+            validate_profile_name(profile_name)?;
+        }
+
+        let revision = self
+            .wired
+            .sync_live_settings(&mut self.launch.config)
+            .await?;
+        config.validate_active(
+            self.launch.config.policy_mode,
+            self.launch.config.sandbox_enabled,
+            false,
+        )?;
+
+        let mut next = self.launch.config.clone();
+        next.approval = config.clone();
+        let fallback_catalog = ModelCatalog::builtin();
+        let catalog = self
+            .launch
+            .options
+            .catalog
+            .as_ref()
+            .unwrap_or(&fallback_catalog);
+        let router = crate::reviewer::build(&next, Some(catalog), &next.approval.provider)?;
+
+        let global_config_path = self.launch.config.medal_home.join("config.toml");
+        let (saved_cfg, write) = if self.launch.config.ephemeral {
+            (None, None)
+        } else {
+            let store = ConfigStore {
+                global_config_path: &global_config_path,
+                global_cfg: &mut self.launch.options.global_cfg,
+                project_cfg: &mut self.launch.options.project_cfg,
+                startup_issues: &self.issues,
+            };
+            let (mut file_cfg, edit) = store.writable_edit(&self.launch.config)?;
+            file_cfg.approval = Some(config.clone());
+            let (saved, write) = edit.field("approval", None, &file_cfg)?;
+            (Some(saved), Some(write))
+        };
+
+        let receipt = self
+            .wired
+            .handle
+            .set_reviewer_checked(router, write, Some(revision))
+            .await?;
+        self.wired.acknowledge_adapters(receipt.revision);
+        self.launch.config.approval = config;
+        self.launch.config.explicit_cli_approver = None;
+
+        if let Some(saved) = saved_cfg {
+            let mut store = ConfigStore {
+                global_config_path: &global_config_path,
+                global_cfg: &mut self.launch.options.global_cfg,
+                project_cfg: &mut self.launch.options.project_cfg,
+                startup_issues: &self.issues,
+            };
+            store.store_saved(&self.launch.config, saved);
+            Ok(format!(
+                "Saved approval config (active: {})",
+                self.launch.config.approval.label()
+            ))
+        } else {
+            Ok(format!(
+                "Applied approval config live (active: {}; --ephemeral: not written to config.toml)",
+                self.launch.config.approval.label()
+            ))
+        }
+    }
+
+    /// Remove a saved approver profile, falling back to `"human"` if it was active.
+    pub async fn remove_approver_profile(&mut self, name: &str) -> Result<bool, CliError> {
+        let trimmed = name.trim();
+        validate_profile_name(trimmed)?;
+        let revision = self
+            .wired
+            .sync_live_settings(&mut self.launch.config)
+            .await?;
+
+        let mut next_approval = self.launch.config.approval.clone();
+        let removed_live = next_approval.providers.remove(trimmed).is_some();
+        let was_active_live = next_approval.provider == trimmed;
+        if was_active_live {
+            next_approval.provider = "human".into();
+        }
+
+        if self.launch.config.ephemeral {
+            if !removed_live && !was_active_live {
+                return Ok(false);
+            }
+            if was_active_live {
+                let receipt = self
+                    .wired
+                    .handle
+                    .set_reviewer_checked(None, None, Some(revision))
+                    .await?;
+                self.wired.acknowledge_adapters(receipt.revision);
+                self.launch.config.explicit_cli_approver = None;
+            }
+            self.launch.config.approval = next_approval;
+            return Ok(true);
+        }
+
+        let global_config_path = self.launch.config.medal_home.join("config.toml");
+        let (mut file_cfg, edit) = {
+            let store = ConfigStore {
+                global_config_path: &global_config_path,
+                global_cfg: &mut self.launch.options.global_cfg,
+                project_cfg: &mut self.launch.options.project_cfg,
+                startup_issues: &self.issues,
+            };
+            store.writable_edit(&self.launch.config)?
+        };
+        let (removed_disk, reset_disk) = match file_cfg.approval.as_mut() {
+            Some(approval) => {
+                let removed = approval.providers.remove(trimmed).is_some();
+                let reset = if approval.provider == trimmed {
+                    approval.provider = "human".into();
+                    true
+                } else {
+                    false
+                };
+                (removed, reset)
+            }
+            None => (false, false),
+        };
+        if !removed_disk && !reset_disk && !removed_live && !was_active_live {
+            return Ok(false);
+        }
+
+        let saved = if was_active_live {
+            let (saved, write) = edit.field("approval", None, &file_cfg)?;
+            let receipt = self
+                .wired
+                .handle
+                .set_reviewer_checked(None, Some(write), Some(revision))
+                .await?;
+            self.wired.acknowledge_adapters(receipt.revision);
+            self.launch.config.explicit_cli_approver = None;
+            saved
+        } else {
+            edit.save_fields(&[("approval", None)], &file_cfg)?
+        };
+        self.launch.config.approval = next_approval;
+        let mut store = ConfigStore {
+            global_config_path: &global_config_path,
+            global_cfg: &mut self.launch.options.global_cfg,
+            project_cfg: &mut self.launch.options.project_cfg,
+            startup_issues: &self.issues,
+        };
+        store.store_saved(&self.launch.config, saved);
+        Ok(true)
+    }
+
+    /// Run a non-destructive synthetic approval dry-run against a saved profile or unsaved CLI draft.
+    pub async fn test_approver(&self, target: ApproverTestTarget) -> Result<String, CliError> {
+        let fallback_catalog = ModelCatalog::builtin();
+        let catalog = self
+            .launch
+            .options
+            .catalog
+            .as_ref()
+            .unwrap_or(&fallback_catalog);
+        match target {
+            ApproverTestTarget::Saved(name) => {
+                dry_run_saved_verbose(&self.launch.config, catalog, name.trim()).await
+            }
+            ApproverTestTarget::CliDraft {
+                name,
+                command,
+                args,
+                pass_env,
+                instructions_file,
+            } => {
+                let label = name.trim();
+                let label = if label.is_empty() { "draft" } else { label };
+                let (resp, latency_ms) = dry_run_test_cli_verbose(
+                    &self.launch.config,
+                    label,
+                    &command,
+                    &args,
+                    &pass_env,
+                    instructions_file.as_deref(),
+                )
+                .await?;
+                Ok(format!(
+                    "{label} (CLI · {}) · {:?} ({latency_ms}ms) {}",
+                    command.display(),
+                    resp.decision,
+                    resp.reason
+                ))
+            }
+        }
+    }
+
+    /// Create or update `[models.<id>]` in global config and merge it into the active catalog.
+    pub async fn upsert_custom_model(
+        &mut self,
+        id: String,
+        mut cfg: CustomModelConfig,
+    ) -> Result<String, CliError> {
+        let model_id = id.trim().to_owned();
+        if model_id.is_empty() {
+            return Err(CliError::Parse("model id must not be empty".into()));
+        }
+        cfg.base_url = validate_http_url(cfg.base_url.as_deref())?;
+        cfg.provider = cfg
+            .provider
+            .as_deref()
+            .map(normalize_provider_id)
+            .filter(|s| !s.is_empty());
+
+        if self.launch.config.ephemeral {
+            self.launch
+                .options
+                .global_cfg
+                .get_or_insert_with(FileConfig::default)
+                .models
+                .insert(model_id.clone(), cfg);
+            self.sync_custom_models_into_catalog();
+            return Ok(format!(
+                "Registered custom model '{model_id}' live (--ephemeral: not written to config.toml)"
+            ));
+        }
+
+        let global_config_path = self.launch.config.medal_home.join("config.toml");
+        let saved_path = {
+            let mut store = ConfigStore {
+                global_config_path: &global_config_path,
+                global_cfg: &mut self.launch.options.global_cfg,
+                project_cfg: &mut self.launch.options.project_cfg,
+                startup_issues: &self.issues,
+            };
+            let mut file_cfg = store.load_writable(&self.launch.config)?;
+            file_cfg.models.insert(model_id.clone(), cfg);
+            store.save_field(&self.launch.config, "models", Some(&model_id), &file_cfg)?;
+            store.settings_path(&self.launch.config).to_path_buf()
+        };
+        self.sync_custom_models_into_catalog();
+        if self.launch.config.model_id == model_id {
+            let _ = medal_app::session::ConfigurationHost::reload_config(self, None).await?;
+        }
+        Ok(format!(
+            "Saved custom model '{model_id}' to {}",
+            saved_path.display()
+        ))
+    }
+
+    /// Remove `[models.<id>]` from global config and refresh the active catalog.
+    pub async fn remove_custom_model(&mut self, id: &str) -> Result<bool, CliError> {
+        let model_id = id.trim();
+        if model_id.is_empty() {
+            return Err(CliError::Parse("model id must not be empty".into()));
+        }
+
+        if self.launch.config.ephemeral {
+            let removed = self
+                .launch
+                .options
+                .global_cfg
+                .as_mut()
+                .and_then(|g| g.models.remove(model_id))
+                .is_some();
+            if removed {
+                self.launch.options.catalog = Some(default_reload_catalog(&self.launch.config));
+                self.sync_custom_models_into_catalog();
+            }
+            return Ok(removed);
+        }
+
+        let global_config_path = self.launch.config.medal_home.join("config.toml");
+        let mut store = ConfigStore {
+            global_config_path: &global_config_path,
+            global_cfg: &mut self.launch.options.global_cfg,
+            project_cfg: &mut self.launch.options.project_cfg,
+            startup_issues: &self.issues,
+        };
+        let mut file_cfg = store.load_writable(&self.launch.config)?;
+        if file_cfg.models.remove(model_id).is_none() {
+            return Ok(false);
+        }
+        store.save_field(&self.launch.config, "models", Some(model_id), &file_cfg)?;
+        self.launch.options.catalog = Some(default_reload_catalog(&self.launch.config));
+        self.sync_custom_models_into_catalog();
+        if self.launch.config.model_id == model_id {
+            let _ = medal_app::session::ConfigurationHost::reload_config(self, None).await?;
+        }
+        Ok(true)
+    }
+
+    /// Persist default top-level settings (`provider`, `model`, `effort`, `policy_mode`, `cache_ttl`).
+    pub async fn save_default_settings(
+        &mut self,
+        patch: DefaultSettingsPatch,
+    ) -> Result<String, CliError> {
+        if self.launch.config.ephemeral {
+            return Err(CliError::Config(
+                "cannot persist default settings in --ephemeral mode".into(),
+            ));
+        }
+
+        if let Some(ref raw) = patch.effort {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let _ = parse_thinking_spec(trimmed)?;
+            }
+        }
+        if let Some(ref raw) = patch.policy_mode {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let _ = parse_policy_mode(trimmed)?;
+            }
+        }
+
+        let global_config_path = self.launch.config.medal_home.join("config.toml");
+        let mut edits: Vec<(&str, Option<&str>)> = Vec::new();
+        {
+            let mut store = ConfigStore {
+                global_config_path: &global_config_path,
+                global_cfg: &mut self.launch.options.global_cfg,
+                project_cfg: &mut self.launch.options.project_cfg,
+                startup_issues: &self.issues,
+            };
+            let mut file_cfg = store.load_writable(&self.launch.config)?;
+
+            if let Some(ref raw) = patch.provider {
+                let norm = normalize_provider_id(raw);
+                file_cfg.provider = (!norm.is_empty()).then_some(norm);
+                edits.push(("provider", None));
+            }
+            if let Some(ref raw) = patch.model {
+                let trimmed = raw.trim();
+                file_cfg.model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                edits.push(("model", None));
+            }
+            if let Some(ref raw) = patch.effort {
+                let trimmed = raw.trim();
+                file_cfg.effort = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                edits.push(("effort", None));
+            }
+            if let Some(ref raw) = patch.policy_mode {
+                let trimmed = raw.trim();
+                file_cfg.policy_mode = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                edits.push(("policy_mode", None));
+            }
+            if let Some(ttl) = patch.cache_ttl {
+                file_cfg.cache_ttl = Some(ttl);
+                edits.push(("cache_ttl", None));
+            }
+
+            if edits.is_empty() {
+                return Ok("No default settings changed.".to_owned());
+            }
+            store.save_fields(&self.launch.config, &edits, &file_cfg)?;
+        }
+
+        if patch.cache_ttl.is_some() {
+            let _ = medal_app::session::ConfigurationHost::reload_config(self, None).await?;
+        }
+        Ok(format!(
+            "Saved {} default setting(s) to {}",
+            edits.len(),
+            self.launch
+                .config
+                .explicit_config_path
+                .as_deref()
+                .unwrap_or(&global_config_path)
+                .display()
+        ))
+    }
+
+    /// Fetch the latest `models.dev` catalog, persist it to cache, and merge onto built-ins.
+    pub async fn sync_models_dev(&mut self) -> Result<usize, CliError> {
+        let cache_path = self.launch.config.cache_path.clone();
+        let overlay = fetch_and_cache_catalog(&cache_path).await?;
+        let mut merged = ModelCatalog::builtin();
+        merged.merge_overlay(overlay);
+        self.launch.options.catalog = Some(merged);
+        self.sync_custom_models_into_catalog();
+        Ok(self
+            .launch
+            .options
+            .catalog
+            .as_ref()
+            .map_or(0, ModelCatalog::len))
+    }
+
+    /// Persist runtime guardrails, discovery toggles, `[resume]`, and `[sandbox_policy]` defaults
+    /// and hot-reload disk configuration.
+    pub async fn save_runtime_preferences(
+        &mut self,
+        patch: RuntimePreferencesPatch,
+    ) -> Result<String, CliError> {
+        if self.launch.config.ephemeral {
+            return Err(CliError::Config(
+                "cannot persist runtime preferences in --ephemeral mode".into(),
+            ));
+        }
+
+        let global_config_path = self.launch.config.medal_home.join("config.toml");
+        let mut edits: Vec<(&str, Option<&str>)> = Vec::new();
+        {
+            let mut store = ConfigStore {
+                global_config_path: &global_config_path,
+                global_cfg: &mut self.launch.options.global_cfg,
+                project_cfg: &mut self.launch.options.project_cfg,
+                startup_issues: &self.issues,
+            };
+            let mut file_cfg = store.load_writable(&self.launch.config)?;
+
+            if let Some(v) = patch.load_skills {
+                file_cfg.load_skills = Some(v);
+                edits.push(("load_skills", None));
+            }
+            if let Some(v) = patch.load_project_memory {
+                file_cfg.load_project_memory = Some(v);
+                edits.push(("load_project_memory", None));
+            }
+            if let Some(v) = patch.strict_read_before_edit {
+                file_cfg.strict_read_before_edit = Some(v);
+                edits.push(("strict_read_before_edit", None));
+            }
+            if let Some(v) = patch.synthesize_on_max_steps {
+                file_cfg.synthesize_on_max_steps = Some(v);
+                edits.push(("synthesize_on_max_steps", None));
+            }
+            if let Some(v) = patch.max_tokens {
+                file_cfg.max_tokens = v;
+                edits.push(("max_tokens", None));
+            }
+            if let Some(v) = patch.max_turn_steps {
+                file_cfg.max_turn_steps = v.filter(|&n| n > 0);
+                edits.push(("max_turn_steps", None));
+            }
+            if let Some(v) = patch.max_subagent_steps {
+                file_cfg.max_subagent_steps = v.filter(|&n| n > 0);
+                edits.push(("max_subagent_steps", None));
+            }
+            if let Some(v) = patch.max_provider_retries {
+                file_cfg.max_provider_retries = Some(v);
+                edits.push(("max_provider_retries", None));
+            }
+            if let Some(v) = patch.subagent_timeout_secs {
+                file_cfg.subagent_timeout_secs = v;
+                edits.push(("subagent_timeout_secs", None));
+            }
+            if let Some(v) = patch.resume {
+                file_cfg.resume = Some(v);
+                edits.push(("resume", None));
+            }
+            if let Some(v) = patch.sandbox_policy {
+                file_cfg.sandbox_policy = Some(v);
+                edits.push(("sandbox_policy", None));
+            }
+
+            if edits.is_empty() {
+                return Ok("No runtime preferences changed.".to_owned());
+            }
+            store.save_fields(&self.launch.config, &edits, &file_cfg)?;
+        }
+
+        let prev_load_memory = self.launch.config.load_project_memory;
+        if let Some(enabled) = patch.load_project_memory {
+            self.launch.config.load_project_memory = enabled;
+        }
+        if let Err(err) = medal_app::session::ConfigurationHost::reload_config(self, None).await {
+            self.launch.config.load_project_memory = prev_load_memory;
+            return Err(err);
+        }
+        Ok(format!(
+            "Saved {} runtime preference(s) and reloaded configuration.",
+            edits.len()
+        ))
+    }
+
+    fn sync_custom_models_into_catalog(&mut self) {
+        let Some(global_cfg) = self.launch.options.global_cfg.as_ref() else {
+            return;
+        };
+        let catalog = self
+            .launch
+            .options
+            .catalog
+            .get_or_insert_with(ModelCatalog::builtin);
+        for (model_id, custom) in &global_cfg.models {
+            let mut entry = build_effective_catalog_entry(
+                catalog,
+                custom.provider.as_deref(),
+                model_id,
+                Some(custom),
+            );
+            if custom.base_url.is_some() {
+                entry.base_url.clone_from(&custom.base_url);
+            }
+            catalog.insert(entry);
+        }
     }
 
     async fn open(
@@ -451,6 +1026,7 @@ impl medal_app::session::ConfigurationHost for NativeHost {
         self.launch.options.project_cfg = reloaded.project_cfg;
         self.launch.options.auth_store = Some(reloaded.auth_store);
         self.launch.options.catalog = Some(reloaded.catalog);
+        self.sync_custom_models_into_catalog();
         self.baseline_thinking = reloaded.baseline_thinking;
         self.warnings.clone_from(&reloaded.report.warnings);
         self.issues.clone_from(&reloaded.report.issues);

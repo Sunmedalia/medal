@@ -2027,3 +2027,287 @@ fn attachments_expand_at_mentions_rejects_traversal_and_expands_multimodal() -> 
     ));
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn native_host_config_approver_custom_model_defaults_and_runtime_prefs() -> TestResult {
+    use medal_bootstrap::{
+        client::{ApproverTestTarget, DefaultSettingsPatch, RuntimePreferencesPatch},
+        config::{CustomModelConfig, ResumeFileConfig, SandboxPolicyConfig, load_toml_file},
+        reviewer::{ApprovalConfig, Fallback, Reviewer},
+    };
+    use medal_core::CacheTtl;
+    use medal_protocol::WireProtocol;
+
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let home = tempdir()?;
+    let mut start = launch(
+        ws.path(),
+        dir.path(),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )?;
+    start.config.medal_home = home.path().to_path_buf();
+    start.config.cache_path = home.path().join("cache/models.dev.json");
+    start.config.load_skills = true;
+    start.config.load_project_memory = true;
+    let mut client = Client::new_session(start).await?;
+
+    // bg_shells() and global_config() accessors work cleanly.
+    assert_eq!(client.host().bg_shells().active_count().await, 0);
+    assert!(client.host().global_config().is_none());
+
+    // 1. Approval config validation & persistence.
+    let bad_timeout = ApprovalConfig {
+        timeout_secs: 0,
+        ..ApprovalConfig::default()
+    };
+    assert!(
+        client
+            .host_mut()
+            .save_approval_config(bad_timeout)
+            .await
+            .is_err()
+    );
+    let over_timeout = ApprovalConfig {
+        timeout_secs: 301,
+        ..ApprovalConfig::default()
+    };
+    assert!(
+        client
+            .host_mut()
+            .save_approval_config(over_timeout)
+            .await
+            .is_err()
+    );
+
+    let mut approval = ApprovalConfig {
+        provider: "human".into(),
+        timeout_secs: 45,
+        on_timeout: Fallback::Human,
+        on_error: Fallback::Deny,
+        on_escalate: Fallback::Human,
+        on_restricted: Fallback::Deny,
+        ..ApprovalConfig::default()
+    };
+    let script = r#"read -r req
+id=$(printf '%s' "$req" | sed 's/.*"approval_id":"\([^"]*\)".*/\1/')
+printf '{"version":1,"approval_id":"%s","decision":"approve_once","reason":"native test ok"}' "$id""#;
+    approval.providers.insert(
+        "local_cli".into(),
+        Reviewer::Cli {
+            command: std::path::PathBuf::from("sh"),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "--".into(),
+                "{system_prompt}".into(),
+            ],
+            pass_env: Vec::new(),
+            instructions_file: None,
+        },
+    );
+
+    let msg = client
+        .host_mut()
+        .save_approval_config(approval.clone())
+        .await?;
+    assert!(msg.contains("human"), "{msg}");
+    assert_eq!(client.host().config().approval.timeout_secs, 45);
+    assert_eq!(client.host().config().approval.on_timeout, Fallback::Human);
+    assert!(
+        client
+            .host()
+            .global_config()
+            .and_then(|g| g.approval.as_ref())
+            .is_some_and(|a| a.providers.contains_key("local_cli"))
+    );
+
+    // Delegated active approver is rejected when sandbox is disabled.
+    let mut active_without_sandbox = approval.clone();
+    active_without_sandbox.provider = "local_cli".into();
+    assert!(
+        client
+            .host_mut()
+            .save_approval_config(active_without_sandbox)
+            .await
+            .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        let saved_report = client
+            .host()
+            .test_approver(ApproverTestTarget::Saved("local_cli".into()))
+            .await?;
+        assert!(saved_report.contains("native test ok"), "{saved_report}");
+
+        let draft_report = client
+            .host()
+            .test_approver(ApproverTestTarget::CliDraft {
+                name: "draft_cli".into(),
+                command: std::path::PathBuf::from("sh"),
+                args: vec![
+                    "-c".into(),
+                    script.into(),
+                    "--".into(),
+                    "{system_prompt}".into(),
+                ],
+                pass_env: Vec::new(),
+                instructions_file: None,
+            })
+            .await?;
+        assert!(draft_report.contains("native test ok"), "{draft_report}");
+    }
+
+    assert!(
+        client
+            .host_mut()
+            .remove_approver_profile("local_cli")
+            .await?
+    );
+    assert!(
+        !client
+            .host_mut()
+            .remove_approver_profile("local_cli")
+            .await?
+    );
+    assert!(
+        !client
+            .host()
+            .config()
+            .approval
+            .providers
+            .contains_key("local_cli")
+    );
+
+    // 2. Custom model upsert, catalog visibility, reload survival, and removal.
+    let custom_cfg = CustomModelConfig {
+        provider: Some("MyGateway".into()),
+        protocol: Some(WireProtocol::OpenAiChat),
+        base_url: Some("https://gw.example.invalid/v1".into()),
+        context_window: Some(131_072),
+        max_output_tokens: Some(8_192),
+        supports_thinking: Some(true),
+        preserve_reasoning_content: Some(true),
+        ..CustomModelConfig::default()
+    };
+    let upsert_msg = client
+        .host_mut()
+        .upsert_custom_model("my-local-model".into(), custom_cfg)
+        .await?;
+    assert!(upsert_msg.contains("my-local-model"), "{upsert_msg}");
+    let entry = client
+        .host()
+        .catalog()
+        .and_then(|c| c.lookup(Some("mygateway"), "my-local-model"))
+        .ok_or("custom model missing from catalog")?;
+    assert_eq!(entry.capabilities.context_window, 131_072);
+    assert!(entry.preserve_reasoning_content);
+
+    // 3. Default settings persistence and validation.
+    assert!(
+        client
+            .host_mut()
+            .save_default_settings(DefaultSettingsPatch {
+                effort: Some("bogus".into()),
+                ..DefaultSettingsPatch::default()
+            })
+            .await
+            .is_err()
+    );
+    let defaults_msg = client
+        .host_mut()
+        .save_default_settings(DefaultSettingsPatch {
+            provider: Some("openai".into()),
+            model: Some("gpt-6.3-astra".into()),
+            effort: Some("high".into()),
+            policy_mode: Some("auto-edit".into()),
+            cache_ttl: Some(CacheTtl::Extended),
+        })
+        .await?;
+    assert!(defaults_msg.contains("5 default setting"), "{defaults_msg}");
+    assert_eq!(client.host().config().cache_ttl, CacheTtl::Extended);
+    // Custom model survived reload triggered by cache_ttl.
+    assert!(
+        client
+            .host()
+            .catalog()
+            .and_then(|c| c.lookup(Some("mygateway"), "my-local-model"))
+            .is_some()
+    );
+
+    assert!(
+        client
+            .host_mut()
+            .remove_custom_model("my-local-model")
+            .await?
+    );
+    assert!(
+        !client
+            .host_mut()
+            .remove_custom_model("my-local-model")
+            .await?
+    );
+    assert!(
+        client
+            .host()
+            .catalog()
+            .and_then(|c| c.lookup(Some("mygateway"), "my-local-model"))
+            .is_none()
+    );
+
+    // 4. Runtime preferences persistence + live reload.
+    let prefs_msg = client
+        .host_mut()
+        .save_runtime_preferences(RuntimePreferencesPatch {
+            load_skills: Some(false),
+            load_project_memory: Some(false),
+            strict_read_before_edit: Some(false),
+            synthesize_on_max_steps: Some(false),
+            max_tokens: Some(Some(4_096)),
+            max_turn_steps: Some(Some(40)),
+            max_subagent_steps: Some(Some(12)),
+            max_provider_retries: Some(7),
+            subagent_timeout_secs: Some(Some(180)),
+            resume: Some(ResumeFileConfig {
+                restore_model: Some(false),
+                restore_effort: Some(true),
+                restore_mode: Some(false),
+                restore_bypass_modes: Some(false),
+            }),
+            sandbox_policy: Some(SandboxPolicyConfig {
+                allow_git_write: Some(true),
+                include_dev_caches: Some(false),
+                scrub_secrets: Some(true),
+                ..SandboxPolicyConfig::default()
+            }),
+        })
+        .await?;
+    assert!(prefs_msg.contains("reloaded"), "{prefs_msg}");
+    let live = client.host().config();
+    assert!(!live.load_skills);
+    assert!(!live.load_project_memory);
+    assert!(!live.strict_read_before_edit);
+    assert!(!live.synthesize_on_max_steps);
+    assert_eq!(live.max_tokens, 4_096);
+    assert_eq!(live.max_turn_steps, Some(40));
+    assert_eq!(live.max_subagent_steps, Some(12));
+    assert_eq!(live.max_provider_retries, 7);
+    assert_eq!(live.subagent_timeout_secs, Some(180));
+    assert!(!live.resume.restore_model);
+    assert!(!live.resume.restore_mode);
+    assert!(live.sandbox_prefs.allow_git_write);
+    assert!(!live.sandbox_prefs.include_dev_caches);
+
+    // Verify TOML on disk contains all persisted keys cleanly.
+    let on_disk =
+        load_toml_file(&home.path().join("config.toml"))?.ok_or("expected config.toml on disk")?;
+    assert_eq!(on_disk.provider.as_deref(), Some("openai"));
+    assert_eq!(on_disk.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(on_disk.max_tokens, Some(4_096));
+    assert_eq!(on_disk.max_provider_retries, Some(7));
+
+    client.shutdown().await;
+    Ok(())
+}

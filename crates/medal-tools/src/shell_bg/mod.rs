@@ -396,7 +396,38 @@ impl BackgroundShellManager {
         }))
     }
 
-    async fn stop_job(&self, job_id: &str) -> Result<String, ToolError> {
+    /// 读取指定后台任务的最近有界输出尾缀 `(stdout, stderr)`，不推进增量轮询游标。
+    pub async fn peek_output(
+        &self,
+        job_id: &str,
+        max_bytes: usize,
+    ) -> Result<(String, String), ToolError> {
+        let target_id = job_id.trim();
+        if target_id.is_empty() {
+            return Err(ToolError::InvalidInput {
+                message: "job_id must not be empty".to_owned(),
+            });
+        }
+        let buffer = {
+            let jobs = self.jobs.lock().await;
+            let job =
+                jobs.iter()
+                    .find(|j| j.id == target_id)
+                    .ok_or_else(|| ToolError::InvalidInput {
+                        message: format!("unknown background job '{target_id}'"),
+                    })?;
+            Arc::clone(&job.buffer)
+        };
+        let mut guard = buffer.lock().map_err(|_| ToolError::ExecutionFailed {
+            message: "background job buffer lock poisoned".to_owned(),
+        })?;
+        let (stdout, _) = guard.stdout.read_output(max_bytes, Some(max_bytes), true);
+        let (stderr, _) = guard.stderr.read_output(max_bytes, Some(max_bytes), true);
+        Ok((stdout, stderr))
+    }
+
+    /// 终止指定后台任务并返回其最终状态与剩余输出报告。
+    pub async fn stop_job(&self, job_id: &str) -> Result<String, ToolError> {
         let target_id = job_id.trim();
         let (buffer, notify, join, command, started_at) = {
             let mut jobs = self.jobs.lock().await;
@@ -484,5 +515,165 @@ impl BackgroundShellManager {
             );
         }
         out.trim_end().to_owned()
+    }
+}
+
+#[cfg(test)]
+mod manager_tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use medal_core::{
+        CommandOutput, CommandSandboxOverrides, CommandSpec, ExecutionSandbox, PathAccess,
+        SandboxError,
+    };
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    use super::ring::PollRequest;
+    use super::*;
+
+    struct FakeBgSandbox {
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ExecutionSandbox for FakeBgSandbox {
+        fn validate_path(&self, path: &Path, _access: PathAccess) -> Result<PathBuf, SandboxError> {
+            Ok(path.to_path_buf())
+        }
+
+        async fn exec(
+            &self,
+            _spec: CommandSpec,
+            _cancel: CancellationToken,
+        ) -> Result<CommandOutput, SandboxError> {
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        }
+
+        async fn exec_streaming(
+            &self,
+            spec: CommandSpec,
+            cancel: CancellationToken,
+            on_chunk: Arc<dyn Fn(bool, &str) + Send + Sync>,
+        ) -> Result<CommandOutput, SandboxError> {
+            if spec.program == "emit-and-wait" {
+                on_chunk(false, "alpha-1\nbeta-2\ngamma-3\n");
+                on_chunk(true, "warn-1\nerr-2\n");
+                tokio::select! {
+                    () = cancel.cancelled() => Err(SandboxError::Cancelled),
+                    () = self.release.notified() => Ok(CommandOutput {
+                        exit_code: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        timed_out: false,
+                    }),
+                }
+            } else {
+                Ok(CommandOutput {
+                    exit_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: false,
+                })
+            }
+        }
+    }
+
+    fn dummy_spec(program: &str) -> CommandSpec {
+        CommandSpec {
+            program: program.to_owned(),
+            args: Vec::new(),
+            cwd: PathBuf::from("."),
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(30),
+            allow_network: false,
+            bypass_sandbox: false,
+            sandbox_overrides: CommandSandboxOverrides::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn peek_output_returns_bounded_tail_without_mutating_poll_cursors_and_stop_job_works() {
+        let manager = BackgroundShellManager::new();
+        let release = Arc::new(Notify::new());
+        let sandbox: Arc<dyn ExecutionSandbox> = Arc::new(FakeBgSandbox {
+            release: Arc::clone(&release),
+        });
+
+        let job_id = manager
+            .start_job(
+                sandbox,
+                dummy_spec("emit-and-wait"),
+                "emit-and-wait".to_owned(),
+                ".".to_owned(),
+            )
+            .await
+            .expect("start fake bg job");
+
+        // Wait briefly until streamed chunks land in the ring buffers.
+        let mut peeked = (String::new(), String::new());
+        for _ in 0..40 {
+            peeked = manager
+                .peek_output(&job_id, 1024)
+                .await
+                .expect("peek output");
+            if !peeked.0.is_empty() && !peeked.1.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(peeked.0, "alpha-1\nbeta-2\ngamma-3\n");
+        assert_eq!(peeked.1, "warn-1\nerr-2\n");
+
+        // Bounded tail returns only trailing bytes.
+        let (out_tail, err_tail) = manager
+            .peek_output(&job_id, 8)
+            .await
+            .expect("bounded tail peek");
+        assert_eq!(out_tail, "gamma-3\n");
+        assert_eq!(err_tail, "1\nerr-2\n");
+
+        // Polling afterward must still observe the full unread stream (cursors untouched).
+        let report = manager
+            .poll_job(
+                PollRequest {
+                    job_id: Some(&job_id),
+                    wait_duration: Duration::ZERO,
+                    max_bytes: 1024,
+                    tail_bytes: None,
+                    peek: false,
+                    filter: None,
+                    wait_for_pattern: None,
+                    wait_for_exit: false,
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("poll after peek");
+        assert!(report.contains("alpha-1\nbeta-2\ngamma-3"));
+        assert!(report.contains("warn-1\nerr-2"));
+
+        // Unknown job returns InvalidInput.
+        assert!(matches!(
+            manager.peek_output("bg_missing", 64).await,
+            Err(ToolError::InvalidInput { .. })
+        ));
+
+        // Public stop_job terminates the running job cleanly.
+        let stopped_report = manager.stop_job(&job_id).await.expect("stop running job");
+        assert!(
+            stopped_report.contains("status: stopped"),
+            "{stopped_report}"
+        );
+        assert_eq!(manager.active_count().await, 0);
     }
 }

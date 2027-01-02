@@ -217,6 +217,9 @@ impl<H: SessionHost> AppSession<H> {
     pub const fn host(&self) -> &H {
         &self.host
     }
+    pub fn host_mut(&mut self) -> &mut H {
+        &mut self.host
+    }
     pub fn handle(&self) -> &SessionHandle {
         self.host.handle()
     }

@@ -1108,6 +1108,12 @@ impl MainShell {
                     .map_or(1, |s| s.read(cx).model.changes_from_turn.max(1));
                 self.send_to_active_bridge(UiCommand::RefreshChanges { from_turn }, cx);
             }
+            InspectorTab::Git => {
+                self.send_to_active_bridge(UiCommand::RefreshGitOverview, cx);
+            }
+            InspectorTab::Terminal => {
+                self.send_to_active_bridge(UiCommand::RefreshBgJobs, cx);
+            }
             InspectorTab::Context => {
                 self.send_to_active_bridge(UiCommand::RefreshStatus, cx);
             }

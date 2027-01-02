@@ -17,9 +17,10 @@ use medal_protocol::{
 use serde_json::Value;
 
 use crate::runtime::protocol::{
-    AttachmentDraft, BridgeEvent, CatalogModelChoice, ChangesSummaryView, ProviderAuthSummary,
-    TabStatus,
+    AttachmentDraft, BgJobView, BridgeEvent, CatalogModelChoice, ChangesSummaryView,
+    ConfigSnapshot, GitOverviewView, ProviderAuthSummary, TabStatus, TerminalOutputChunk,
 };
+use crate::runtime::terminal::MAX_TERMINAL_HISTORY;
 use crate::state::transcript::{
     attachment_draft_to_chip, extract_unified_diff, format_thinking_label, format_tool_header,
     format_tool_target, hydrate_entries_with_id_start,
@@ -31,6 +32,8 @@ use crate::state::types::{
 
 /// Maximum number of non-empty live progress lines retained per running tool card.
 pub const MAX_TOOL_PROGRESS_LINES: usize = 20;
+/// Maximum number of interactive terminal output chunks retained in memory per session.
+pub const MAX_TERMINAL_OUTPUT_CHUNKS: usize = 2000;
 
 /// Desktop notification payload returned by the reducer when the user's attention is requested.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +74,8 @@ pub struct ReducerEffects {
     pub tab_meta_changed: bool,
     /// Whether `BridgeEvent::CatalogUpdated` refreshed catalog models/auth/rules.
     pub catalog_updated: bool,
+    /// Whether `BridgeEvent::ConfigSnapshot` refreshed live config, skills, memory, or sandbox prefs.
+    pub config_updated: bool,
     /// Whether the session bridge terminated (`BridgeEvent::BridgeClosed`).
     pub bridge_closed: bool,
 }
@@ -178,6 +183,32 @@ pub struct SessionModel {
     pub configured_providers: Vec<ProviderAuthSummary>,
     /// Cached static permission rules reported by the bridge.
     pub permission_rules: Vec<PolicyRule>,
+    /// Latest live configuration snapshot (approval, sandbox prefs, custom models, skills, memory, runtime).
+    pub config_snapshot: Option<ConfigSnapshot>,
+    /// Latest delegated approver dry-run test result.
+    pub last_approver_test: Option<Result<String, String>>,
+    /// Latest `models.dev` catalog sync result.
+    pub last_models_sync: Option<Result<usize, String>>,
+    /// Latest workspace Git working-tree, commits, and GitHub PR overview.
+    pub git_overview: Option<GitOverviewView>,
+    /// Most recently loaded Git file or commit diff `(title, diff_text)`.
+    pub loaded_git_diff: Option<(String, String)>,
+    /// Latest `gh pr create` result (`Ok(url)` or `Err(message)`).
+    pub last_pr_result: Option<Result<String, String>>,
+    /// Session background shell jobs reported by `BackgroundShellManager`.
+    pub bg_jobs: Vec<BgJobView>,
+    /// Most recently peeked background job output `(job_id, stdout, stderr)`.
+    pub bg_job_output: Option<(String, String, String)>,
+    /// Whether an interactive workspace terminal command is currently running.
+    pub terminal_running: bool,
+    /// Most recently started interactive workspace terminal command.
+    pub terminal_command: Option<String>,
+    /// Bounded streaming output log for the interactive workspace terminal runner.
+    pub terminal_output: Vec<TerminalOutputChunk>,
+    /// Exit status tuple `(exit_code, elapsed_ms, cancelled)` of the last terminal command.
+    pub terminal_last_exit: Option<(Option<i32>, u64, bool)>,
+    /// Bounded 100-entry command history ring for the interactive terminal runner.
+    pub terminal_history: VecDeque<String>,
     /// Diagnostic message if the target session is locked by another process (`SessionBusy`).
     pub session_busy_error: Option<String>,
     /// Most recent error message surfaced in this session.
@@ -231,6 +262,19 @@ impl SessionModel {
             catalog_models: Vec::new(),
             configured_providers: Vec::new(),
             permission_rules: Vec::new(),
+            config_snapshot: None,
+            last_approver_test: None,
+            last_models_sync: None,
+            git_overview: None,
+            loaded_git_diff: None,
+            last_pr_result: None,
+            bg_jobs: Vec::new(),
+            bg_job_output: None,
+            terminal_running: false,
+            terminal_command: None,
+            terminal_output: Vec::new(),
+            terminal_last_exit: None,
+            terminal_history: VecDeque::new(),
             session_busy_error: None,
             last_error: None,
             bridge_closed: false,
@@ -254,12 +298,18 @@ impl SessionModel {
         self.tool_durations_ms.get(call_id).copied()
     }
 
-    /// Total count of pending human-in-the-loop approvals and questions (including queued items).
+    /// Number of pending human-in-the-loop approvals and questions (including queued items).
     pub fn pending_attention_count(&self) -> usize {
         usize::from(self.pending_approval.is_some())
             .saturating_add(self.approval_queue.len())
             .saturating_add(usize::from(self.pending_question.is_some()))
             .saturating_add(self.question_queue.len())
+    }
+
+    /// Clear accumulated interactive terminal output log and exit status.
+    pub fn clear_terminal_output(&mut self) {
+        self.terminal_output.clear();
+        self.terminal_last_exit = None;
     }
 
     /// Short display title for tab headers: explicit/derived session title, workspace basename,
@@ -590,6 +640,96 @@ pub fn apply_bridge_event_at(
         }
         BridgeEvent::ProbeFinished(result) => {
             model.last_probe_result = Some(result);
+        }
+        BridgeEvent::ConfigSnapshot(snapshot) => {
+            model.sandbox_enabled = snapshot.sandbox_enabled;
+            model.config_snapshot = Some(*snapshot);
+            effects.config_updated = true;
+            effects.tab_meta_changed = true;
+        }
+        BridgeEvent::ApproverTestFinished(result) => {
+            model.last_approver_test = Some(result);
+        }
+        BridgeEvent::ModelsDevSynced(result) => {
+            let notice = match &result {
+                Ok(count) => (
+                    format!("Synced models.dev catalog ({count} models)."),
+                    false,
+                ),
+                Err(err) => (format!("models.dev sync failed: {err}"), true),
+            };
+            model.last_models_sync = Some(result);
+            model.push_system_notice(notice.0, notice.1, &mut effects);
+        }
+        BridgeEvent::GitOverviewUpdated(overview) => {
+            if overview.branch.is_some() && model.git_branch != overview.branch {
+                model.git_branch.clone_from(&overview.branch);
+                effects.tab_meta_changed = true;
+            }
+            model.git_overview = Some(overview);
+        }
+        BridgeEvent::GitDiffLoaded { title, diff_text } => {
+            model.loaded_git_diff = Some((title, diff_text));
+        }
+        BridgeEvent::PrCreated(result) => {
+            let notice = match &result {
+                Ok(url) => (format!("Pull request created: {url}"), false),
+                Err(err) => (format!("Failed to create pull request: {err}"), true),
+            };
+            model.last_pr_result = Some(result);
+            model.push_system_notice(notice.0, notice.1, &mut effects);
+        }
+        BridgeEvent::CodeReviewSubmitted { label } => {
+            let fx = model.push_user_message(label, Vec::new(), now_ms);
+            if let Some(idx) = fx.items_changed_from {
+                effects.record_item_change(idx);
+            }
+            effects.needs_scroll_bump |= fx.needs_scroll_bump;
+            effects.tab_meta_changed |= fx.tab_meta_changed;
+        }
+        BridgeEvent::BgJobsUpdated(jobs) => {
+            model.bg_jobs = jobs;
+        }
+        BridgeEvent::BgJobOutputLoaded {
+            job_id,
+            stdout,
+            stderr,
+        } => {
+            model.bg_job_output = Some((job_id, stdout, stderr));
+        }
+        BridgeEvent::TerminalStarted { command } => {
+            model.terminal_running = true;
+            model.terminal_last_exit = None;
+            if !command.trim().is_empty()
+                && model
+                    .terminal_history
+                    .back()
+                    .is_none_or(|last| last != &command)
+            {
+                while model.terminal_history.len() >= MAX_TERMINAL_HISTORY {
+                    let _ = model.terminal_history.pop_front();
+                }
+                model.terminal_history.push_back(command.clone());
+            }
+            model.terminal_command = Some(command);
+        }
+        BridgeEvent::TerminalOutput(chunk) => {
+            if model.terminal_output.len() >= MAX_TERMINAL_OUTPUT_CHUNKS {
+                let overflow = model
+                    .terminal_output
+                    .len()
+                    .saturating_sub(MAX_TERMINAL_OUTPUT_CHUNKS - 1);
+                model.terminal_output.drain(..overflow);
+            }
+            model.terminal_output.push(chunk);
+        }
+        BridgeEvent::TerminalFinished {
+            exit_code,
+            elapsed_ms,
+            cancelled,
+        } => {
+            model.terminal_running = false;
+            model.terminal_last_exit = Some((exit_code, elapsed_ms, cancelled));
         }
         BridgeEvent::SessionBusy {
             session_id,
@@ -2625,5 +2765,124 @@ mod tests {
         assert!(model.pending_approval.is_some());
         assert!(model.clear_pending_approval(Some(&call)));
         assert!(model.pending_approval.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn v2_bridge_events_update_config_git_bg_jobs_and_terminal_state() {
+        use crate::runtime::protocol::{
+            BgJobView, GhPrState, GitOverviewView, RuntimePrefsView, TerminalOutputChunk,
+        };
+        use medal_app::resume::ResumeConfig;
+        use medal_app::sandbox::SandboxPreferences;
+        use medal_bootstrap::reviewer::ApprovalConfig;
+        use medal_core::CacheTtl;
+
+        let (mut model, _) = open_test_session(true);
+
+        let snap = ConfigSnapshot {
+            approval: ApprovalConfig::default(),
+            sandbox_prefs: SandboxPreferences::default(),
+            sandbox_enabled: false,
+            read_only: false,
+            custom_models: std::collections::BTreeMap::new(),
+            runtime: RuntimePrefsView {
+                default_provider: Some("anthropic".to_owned()),
+                default_model: Some("claude-sonnet-5-6".to_owned()),
+                default_effort: Some("medium".to_owned()),
+                default_policy_mode: Some("standard".to_owned()),
+                cache_ttl: CacheTtl::Standard,
+                load_skills: true,
+                load_project_memory: true,
+                strict_read_before_edit: true,
+                synthesize_on_max_steps: true,
+                max_tokens: 16_384,
+                max_turn_steps: None,
+                max_subagent_steps: None,
+                max_turn_duration_secs: None,
+                subagent_timeout_secs: Some(600),
+                max_provider_retries: 5,
+                resume: ResumeConfig::default(),
+            },
+            skills: Vec::new(),
+            memory_files: Vec::new(),
+            trust_project_config: false,
+            has_project_config: false,
+            catalog_model_count: 12,
+        };
+        let fx =
+            apply_bridge_event_at(&mut model, BridgeEvent::ConfigSnapshot(Box::new(snap)), 100);
+        assert!(fx.config_updated);
+        assert!(!model.sandbox_enabled);
+        assert_eq!(
+            model
+                .config_snapshot
+                .as_ref()
+                .map(|c| c.catalog_model_count),
+            Some(12)
+        );
+
+        let git_fx = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::GitOverviewUpdated(GitOverviewView {
+                is_git_repo: true,
+                branch: Some("feat/v2".to_owned()),
+                upstream: Some("origin/feat/v2".to_owned()),
+                ahead: 2,
+                behind: 0,
+                files: Vec::new(),
+                commits: Vec::new(),
+                pr_state: GhPrState::NoPr,
+            }),
+            200,
+        );
+        assert!(git_fx.tab_meta_changed);
+        assert_eq!(model.git_branch.as_deref(), Some("feat/v2"));
+
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::BgJobsUpdated(vec![BgJobView {
+                id: "bg_1".to_owned(),
+                command: "cargo watch".to_owned(),
+                cwd: ".".to_owned(),
+                status: "running".to_owned(),
+                running: true,
+                elapsed_ms: 500,
+            }]),
+            300,
+        );
+        assert_eq!(model.bg_jobs.len(), 1);
+
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::TerminalStarted {
+                command: "cargo check".to_owned(),
+            },
+            400,
+        );
+        assert!(model.terminal_running);
+        assert_eq!(model.terminal_history.len(), 1);
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::TerminalOutput(TerminalOutputChunk {
+                is_stderr: false,
+                text: "Finished\n".to_owned(),
+            }),
+            410,
+        );
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::TerminalFinished {
+                exit_code: Some(0),
+                elapsed_ms: 150,
+                cancelled: false,
+            },
+            550,
+        );
+        assert!(!model.terminal_running);
+        assert_eq!(model.terminal_last_exit, Some((Some(0), 150, false)));
+        assert_eq!(model.terminal_output.len(), 1);
+        model.clear_terminal_output();
+        assert!(model.terminal_output.is_empty());
     }
 }

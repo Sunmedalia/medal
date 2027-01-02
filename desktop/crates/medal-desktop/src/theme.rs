@@ -14,27 +14,27 @@ pub mod metrics {
     pub const FONT_MONO: &str = "Menlo";
 
     /// Height of the custom transparent macOS titlebar.
-    pub const TITLEBAR_HEIGHT: f32 = 38.0;
+    pub const TITLEBAR_HEIGHT: f32 = 40.0;
     /// Leading horizontal padding reserved for macOS traffic-light window controls.
     pub const TRAFFIC_LIGHT_INSET_LEFT: f32 = 78.0;
     /// Default top-left coordinate of the macOS traffic-light cluster.
     pub const TRAFFIC_LIGHT_X: f32 = 12.0;
-    /// Vertical center offset of the macOS traffic-light cluster inside the 38px titlebar.
-    pub const TRAFFIC_LIGHT_Y: f32 = 12.0;
+    /// Vertical center offset of the macOS traffic-light cluster inside the 40px titlebar.
+    pub const TRAFFIC_LIGHT_Y: f32 = 13.5;
 
     /// Default width of the collapsible left workspace/session sidebar.
-    pub const SIDEBAR_DEFAULT_WIDTH: f32 = 260.0;
+    pub const SIDEBAR_DEFAULT_WIDTH: f32 = 248.0;
     /// Minimum width of the left sidebar.
     pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
     /// Maximum width of the left sidebar.
     pub const SIDEBAR_MAX_WIDTH: f32 = 420.0;
 
     /// Default width of the collapsible right inspector drawer.
-    pub const INSPECTOR_DEFAULT_WIDTH: f32 = 360.0;
+    pub const INSPECTOR_DEFAULT_WIDTH: f32 = 420.0;
     /// Minimum width of the right inspector drawer.
-    pub const INSPECTOR_MIN_WIDTH: f32 = 280.0;
+    pub const INSPECTOR_MIN_WIDTH: f32 = 320.0;
     /// Maximum width of the right inspector drawer.
-    pub const INSPECTOR_MAX_WIDTH: f32 = 560.0;
+    pub const INSPECTOR_MAX_WIDTH: f32 = 680.0;
 
     /// Default main window size.
     pub const WINDOW_DEFAULT_WIDTH: f32 = 1320.0;
@@ -234,7 +234,7 @@ impl MedalTheme {
 
             text_primary: rgb(0xF3F4F6).into(),
             text_secondary: rgb(0xA1A8B3).into(),
-            text_muted: rgb(0x6E7685).into(),
+            text_muted: rgb(0x828B9B).into(),
             text_inverse: rgb(0x111214).into(),
 
             accent: rgb(0xF59E0B).into(),

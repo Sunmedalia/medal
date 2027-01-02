@@ -13,6 +13,12 @@ use medal_protocol::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use crate::runtime::protocol::{
+    ApproverProfileDraft, ApproverTestTarget, BgJobView, ConfigSnapshot, DefaultSettingsPatch,
+    GhAvailability, GhPrState, GitCommitEntry, GitCommitSummary, GitFileChangeKind, GitFileEntry,
+    GitFileStatus, GitOverviewView, MemoryFileSummary, PullRequestView, ReviewScope,
+    RuntimePreferencesPatch, RuntimePrefsView, SkillSummary, TerminalOutputChunk,
+};
 use crate::theme::metrics;
 
 /// Unique identifier for an open workspace tab in the desktop shell.
@@ -324,6 +330,10 @@ pub enum InspectorTab {
     /// Workspace file changes & unified diff preview / restore.
     #[default]
     Changes,
+    /// Git working-tree status, commit history, GitHub PR status/creation, and AI code review.
+    Git,
+    /// Interactive workspace command runner and session background shell jobs.
+    Terminal,
     /// Structured `todo_write` task progress & context window token breakdown.
     Context,
     /// Active-branch `RewindPoint` timeline for non-destructive fork or file-restoring rewind.
@@ -331,12 +341,66 @@ pub enum InspectorTab {
 }
 
 impl InspectorTab {
-    /// Human-readable tab label.
+    /// All inspector tabs in canonical display order.
+    pub const ALL: [Self; 5] = [
+        Self::Changes,
+        Self::Git,
+        Self::Terminal,
+        Self::Context,
+        Self::Timeline,
+    ];
+
+    /// Human-readable 1-word tab label.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Changes => "Changes",
+            Self::Git => "Git",
+            Self::Terminal => "Terminal",
             Self::Context => "Context",
             Self::Timeline => "Timeline",
+        }
+    }
+}
+
+/// Left-rail navigation section inside the Settings modal split sheet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsSection {
+    /// Theme and desktop notification preferences.
+    #[default]
+    Appearance,
+    /// Provider credentials/gateways, defaults, `models.dev` sync, and custom models.
+    Models,
+    /// Delegated approval policy and external reviewer profiles.
+    Approver,
+    /// OS process sandbox status and path/cache/secret policies.
+    Sandbox,
+    /// Static permission rules, project `.medal.toml` trust, and config reload.
+    Permissions,
+    /// Discovered skills, memory files, guardrails, and `[resume]` preferences.
+    Runtime,
+}
+
+impl SettingsSection {
+    /// All settings sections in canonical sidebar rail order.
+    pub const ALL: [Self; 6] = [
+        Self::Appearance,
+        Self::Models,
+        Self::Approver,
+        Self::Sandbox,
+        Self::Permissions,
+        Self::Runtime,
+    ];
+
+    /// Human-readable section label rendered in the Settings rail.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Models => "Models",
+            Self::Approver => "Approver",
+            Self::Sandbox => "Sandbox",
+            Self::Permissions => "Permissions",
+            Self::Runtime => "Runtime",
         }
     }
 }
@@ -472,7 +536,7 @@ impl Default for DesktopPreferences {
             theme: ThemePreference::System,
             sidebar_visible: true,
             sidebar_width: metrics::SIDEBAR_DEFAULT_WIDTH,
-            inspector_visible: true,
+            inspector_visible: false,
             inspector_width: metrics::INSPECTOR_DEFAULT_WIDTH,
             active_inspector_tab: InspectorTab::Changes,
             window_geometry: None,

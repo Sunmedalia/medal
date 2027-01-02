@@ -3,17 +3,27 @@
 //! All messages crossing the UI ↔ runtime boundary are plain owned values so neither side ever
 //! shares locks or touches the other's executor.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
 use medal_app::auth::ProviderAuthUpdate;
-use medal_app::sandbox::SandboxPolicyUpdate;
+use medal_app::resume::ResumeConfig;
+use medal_app::sandbox::{SandboxPolicyUpdate, SandboxPreferences};
 use medal_app::workspace::Status as WorkspaceChangeStatus;
-use medal_core::{PolicyRule, RewindPoint, SessionStatus};
+use medal_bootstrap::config::CustomModelConfig;
+use medal_bootstrap::reviewer::{ApprovalConfig, Reviewer};
+use medal_core::{CacheTtl, PolicyRule, RewindPoint, SessionStatus};
 use medal_protocol::model::ModelOption;
 use medal_protocol::{
     AgentEvent, ApprovalDecision, EntryId, ModelPricing, PolicyMode, ReasoningEffort, SessionEntry,
     SessionId, SessionMeta, ThinkingConfig, ToolCallId, TurnId, UserQuestionResponse, WireProtocol,
+};
+use medal_tools::BackgroundJobSummary;
+
+pub use crate::runtime::terminal::TerminalOutputChunk;
+pub use medal_bootstrap::client::{
+    ApproverTestTarget, DefaultSettingsPatch, RuntimePreferencesPatch,
 };
 
 /// Raw image payload pasted directly from the system clipboard (`Cmd+V`).
@@ -278,6 +288,378 @@ pub enum TabStatus {
     Error,
 }
 
+/// Compact view of a discovered Agent Skill for Settings -> Skills & Runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillSummary {
+    /// Canonical lowercase skill name.
+    pub name: String,
+    /// Discovery scope label (e.g. `"builtin"`, `"user:medal"`, `"project:claude"`).
+    pub scope: String,
+    /// Single-line description shown in lists.
+    pub description: String,
+    /// Disk path to `SKILL.md` (`None` for embedded built-in skills).
+    pub path: Option<PathBuf>,
+    /// Heuristic token estimate of this skill's catalog entry.
+    pub estimated_tokens: u64,
+    /// Whether the user can invoke this skill directly via `/<name>`.
+    pub user_invocable: bool,
+    /// Whether model auto-discovery is disabled for this skill.
+    pub disable_model_invocation: bool,
+    /// Whether `SKILL.md` exceeded the size cap and was truncated.
+    pub truncated: bool,
+}
+
+/// Compact view of a discovered memory/instruction file (`MEDAL.md`, `AGENTS.md`, `CLAUDE.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryFileSummary {
+    /// Canonical path on disk.
+    pub path: PathBuf,
+    /// Scope label (`"user"` or `"project"`).
+    pub scope: String,
+    /// Loaded byte size.
+    pub bytes: usize,
+    /// Heuristic token estimate.
+    pub estimated_tokens: u64,
+    /// Whether content was truncated due to instruction budget caps.
+    pub truncated: bool,
+}
+
+/// Read-only view of effective runtime defaults, guardrails, discovery flags, and `[resume]` prefs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RuntimePrefsView {
+    /// Saved global default provider from `config.toml`, if set.
+    pub default_provider: Option<String>,
+    /// Saved global default model from `config.toml`, if set.
+    pub default_model: Option<String>,
+    /// Saved global default effort spec from `config.toml`, if set.
+    pub default_effort: Option<String>,
+    /// Saved global default policy mode string from `config.toml`, if set.
+    pub default_policy_mode: Option<String>,
+    /// Effective prompt cache retention TTL.
+    pub cache_ttl: CacheTtl,
+    /// Whether Agent Skills discovery is enabled.
+    pub load_skills: bool,
+    /// Whether project memory discovery is enabled.
+    pub load_project_memory: bool,
+    /// Whether mutating existing files requires a prior `read_file`.
+    pub strict_read_before_edit: bool,
+    /// Whether hitting step/time limits triggers a final summary step.
+    pub synthesize_on_max_steps: bool,
+    /// Active max output tokens per model step.
+    pub max_tokens: u32,
+    /// Active max reasoning steps per turn (`None` = unlimited).
+    pub max_turn_steps: Option<usize>,
+    /// Active max reasoning steps per subagent (`None` = unlimited).
+    pub max_subagent_steps: Option<usize>,
+    /// Active max turn wall-clock duration in seconds (`None` = unlimited).
+    pub max_turn_duration_secs: Option<u64>,
+    /// Active subagent timeout in seconds (`None` = unlimited).
+    pub subagent_timeout_secs: Option<u64>,
+    /// Maximum provider retry attempts on transient errors.
+    pub max_provider_retries: u32,
+    /// Effective `[resume]` restoration preferences.
+    pub resume: ResumeConfig,
+}
+
+/// Complete live configuration snapshot emitted by `SessionBridge` for Settings and Runtime views.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ConfigSnapshot {
+    /// Active and saved delegated approval configuration (`[approval]`).
+    pub approval: ApprovalConfig,
+    /// Effective merged OS sandbox preferences (`[sandbox_policy]`).
+    pub sandbox_prefs: SandboxPreferences,
+    /// Whether OS process sandboxing is currently enabled.
+    pub sandbox_enabled: bool,
+    /// Whether the session is locked to read-only sandbox mode.
+    pub read_only: bool,
+    /// Saved custom model overrides (`[models.<id>]`) from global `config.toml`.
+    pub custom_models: BTreeMap<String, CustomModelConfig>,
+    /// Effective runtime defaults, guardrails, and `[resume]` preferences.
+    pub runtime: RuntimePrefsView,
+    /// Discovered Agent Skills for the active workspace.
+    pub skills: Vec<SkillSummary>,
+    /// Discovered memory/instruction files for the active workspace.
+    pub memory_files: Vec<MemoryFileSummary>,
+    /// Whether project-level `.medal.toml` is currently trusted and loaded.
+    pub trust_project_config: bool,
+    /// Whether a `<workspace>/.medal.toml` file exists on disk.
+    pub has_project_config: bool,
+    /// Number of models currently loaded in the active catalog.
+    pub catalog_model_count: usize,
+}
+
+/// Change category for a working-tree file entry in [`GitOverviewView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GitFileChangeKind {
+    /// Modified tracked file.
+    Modified,
+    /// Newly added / staged file.
+    Added,
+    /// Deleted tracked file.
+    Deleted,
+    /// Renamed file.
+    Renamed,
+    /// Copied file.
+    Copied,
+    /// Unmerged conflict entry.
+    Unmerged,
+    /// Untracked working-tree file.
+    Untracked,
+}
+
+/// Single staged, unstaged, or untracked file in the workspace Git status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFileEntry {
+    /// Workspace-relative file path.
+    pub path: String,
+    /// Two-character porcelain status indicator (e.g. `"M "`, `" M"`, `"??"`).
+    pub code: String,
+    /// High-level change category.
+    pub kind: GitFileChangeKind,
+    /// `true` when this entry represents a staged index change.
+    pub staged: bool,
+    /// `true` when this entry represents an untracked file.
+    pub untracked: bool,
+}
+
+/// Alias for [`GitFileEntry`] matching audit specification terminology.
+pub type GitFileStatus = GitFileEntry;
+
+/// Summary of a recent Git commit shown in the Git inspector tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitEntry {
+    /// Full 40-character commit SHA.
+    pub sha: String,
+    /// Abbreviated commit SHA.
+    pub short_sha: String,
+    /// Single-line commit subject.
+    pub subject: String,
+    /// Author display name.
+    pub author: String,
+    /// Human-readable relative commit timestamp (e.g. `"2 hours ago"`).
+    pub relative_time: String,
+}
+
+/// Alias for [`GitCommitEntry`] matching audit specification terminology.
+pub type GitCommitSummary = GitCommitEntry;
+
+/// Summary of the current branch's GitHub pull request returned by `gh pr view --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestView {
+    /// GitHub pull request number.
+    pub number: u64,
+    /// Pull request title.
+    pub title: String,
+    /// Lifecycle state (e.g. `"OPEN"`, `"MERGED"`, `"CLOSED"`).
+    pub state: String,
+    /// Web URL for the pull request.
+    pub url: String,
+    /// Head branch name.
+    pub head_ref: String,
+    /// Target base branch name.
+    pub base_ref: String,
+    /// Whether the pull request is marked as draft.
+    pub is_draft: bool,
+    /// Review decision (e.g. `"APPROVED"`, `"CHANGES_REQUESTED"`, `"REVIEW_REQUIRED"`).
+    pub review_decision: Option<String>,
+    /// Number of passing status checks.
+    pub checks_passed: usize,
+    /// Number of failing status checks.
+    pub checks_failed: usize,
+    /// Number of in-progress or pending status checks.
+    pub checks_pending: usize,
+}
+
+/// GitHub CLI (`gh`) availability and PR state for the active branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum GhPrState {
+    /// `gh` is installed, authenticated, and returned a PR for the current branch.
+    Ready(PullRequestView),
+    /// `gh` binary was not found on `PATH`.
+    NotInstalled,
+    /// `gh` is installed but requires `gh auth login`.
+    NotAuthenticated,
+    /// `gh` is available, and no PR exists yet for the active branch.
+    #[default]
+    NoPr,
+    /// Non-fatal `gh` CLI error (offline, non-GitHub remote, or timeout).
+    Error(String),
+}
+
+/// Alias for [`GhPrState`] matching audit specification terminology.
+pub type GhAvailability = GhPrState;
+
+/// Snapshot of local Git repository state, recent commits, and GitHub PR status.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitOverviewView {
+    /// Whether the active workspace resides inside a Git repository.
+    pub is_git_repo: bool,
+    /// Active branch name (or detached HEAD label).
+    pub branch: Option<String>,
+    /// Upstream tracking branch name, if configured.
+    pub upstream: Option<String>,
+    /// Commits ahead of upstream.
+    pub ahead: usize,
+    /// Commits behind upstream.
+    pub behind: usize,
+    /// Staged, unstaged, and untracked files in the working tree.
+    pub files: Vec<GitFileEntry>,
+    /// Up to 20 most recent commits on `HEAD`.
+    pub commits: Vec<GitCommitEntry>,
+    /// Associated GitHub PR availability and status.
+    pub pr_state: GhPrState,
+}
+
+/// Target diff scope for an AI code review launched from the Git inspector tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewScope {
+    /// All uncommitted staged, unstaged, and untracked workspace changes.
+    Uncommitted,
+    /// Diff comparing `HEAD` against a base branch or Git ref.
+    BaseBranch(String),
+    /// Single commit SHA or ref (e.g. `"HEAD"`).
+    Commit(String),
+}
+
+impl ReviewScope {
+    /// Short human-readable label describing the review scope.
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Uncommitted => "uncommitted changes".to_owned(),
+            Self::BaseBranch(base) => format!("changes vs {base}"),
+            Self::Commit(sha) => format!("commit {sha}"),
+        }
+    }
+}
+
+/// View projection of a session background shell job managed by [`medal_tools::BackgroundShellManager`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BgJobView {
+    /// Unique job identifier (e.g. `"bg_1"`).
+    pub id: String,
+    /// Original shell command string.
+    pub command: String,
+    /// Workspace-relative working directory.
+    pub cwd: String,
+    /// Human-readable status label (e.g. `"running"`, `"exited(0)"`, `"stopped"`).
+    pub status: String,
+    /// Whether the job is still running.
+    pub running: bool,
+    /// Elapsed runtime in milliseconds (frozen once completed).
+    pub elapsed_ms: u64,
+}
+
+impl From<BackgroundJobSummary> for BgJobView {
+    fn from(summary: BackgroundJobSummary) -> Self {
+        Self {
+            id: summary.id,
+            command: summary.command,
+            cwd: summary.cwd,
+            status: summary.status,
+            running: summary.running,
+            elapsed_ms: summary.elapsed_ms,
+        }
+    }
+}
+
+/// Form draft for creating or editing a delegated approver profile in Settings -> Approver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApproverProfileDraft {
+    /// Universal CLI reviewer (`type = "cli"`).
+    Cli {
+        /// Profile name under `[approval.providers.<name>]`.
+        name: String,
+        /// Executable name or absolute path.
+        command: PathBuf,
+        /// CLI arguments (may include `{system_prompt}` or `{system_prompt_toml}`).
+        args: Vec<String>,
+        /// Extra environment variable names to pass through.
+        pass_env: Vec<String>,
+        /// Optional path to extra reviewer instructions.
+        instructions_file: Option<PathBuf>,
+    },
+    /// Medal model reviewer (`type = "agent"`).
+    Agent {
+        /// Profile name under `[approval.providers.<name>]`.
+        name: String,
+        /// Provider ID (e.g. `"anthropic"`, `"openai"`).
+        provider: String,
+        /// Model ID.
+        model: String,
+        /// Optional path to extra reviewer instructions.
+        instructions_file: Option<PathBuf>,
+    },
+    /// Raw JSON stdin/stdout command hook (`type = "command"`).
+    Command {
+        /// Profile name under `[approval.providers.<name>]`.
+        name: String,
+        /// Absolute executable path.
+        command: PathBuf,
+        /// Command arguments.
+        args: Vec<String>,
+        /// Extra environment variable names to pass through.
+        pass_env: Vec<String>,
+    },
+}
+
+impl ApproverProfileDraft {
+    /// Borrow the profile name.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Cli { name, .. } | Self::Agent { name, .. } | Self::Command { name, .. } => name,
+        }
+    }
+
+    /// Convert this form draft into a `(name, Reviewer)` pair suitable for [`ApprovalConfig::providers`].
+    pub fn into_reviewer(self) -> (String, Reviewer) {
+        match self {
+            Self::Cli {
+                name,
+                command,
+                args,
+                pass_env,
+                instructions_file,
+            } => (
+                name,
+                Reviewer::Cli {
+                    command,
+                    args,
+                    pass_env,
+                    instructions_file,
+                },
+            ),
+            Self::Agent {
+                name,
+                provider,
+                model,
+                instructions_file,
+            } => (
+                name,
+                Reviewer::Agent {
+                    provider,
+                    model,
+                    instructions_file,
+                },
+            ),
+            Self::Command {
+                name,
+                command,
+                args,
+                pass_env,
+            } => (
+                name,
+                Reviewer::Command {
+                    command,
+                    args,
+                    pass_env,
+                },
+            ),
+        }
+    }
+}
+
 /// Commands dispatched from GPUI views to a tab's background `SessionBridge` actor.
 #[derive(Clone)]
 pub enum UiCommand {
@@ -423,6 +805,103 @@ pub enum UiCommand {
         /// Sandbox policy mutation.
         update: SandboxPolicyUpdate,
     },
+    /// Request a fresh [`ConfigSnapshot`] (approval, sandbox prefs, custom models, skills, memory, runtime).
+    RefreshConfig,
+    /// Re-discover workspace memory files and Agent Skills and refresh the live system prompt.
+    RefreshContext,
+    /// Validate, persist, and apply a full `[approval]` configuration live on Core.
+    SaveApprovalConfig {
+        /// Complete approval configuration to save and apply.
+        config: Box<ApprovalConfig>,
+    },
+    /// Remove a saved approver profile by name (falling back to `"human"` if active).
+    RemoveApproverProfile {
+        /// Profile name under `[approval.providers]`.
+        name: String,
+    },
+    /// Run a non-destructive synthetic approval dry-run against a saved profile or unsaved CLI draft.
+    TestApprover {
+        /// Saved profile name or ad-hoc CLI candidate.
+        target: Box<ApproverTestTarget>,
+    },
+    /// Create or update `[models.<id>]` in global config and merge into the active catalog.
+    UpsertCustomModel {
+        /// Model ID key under `[models.<id>]`.
+        id: String,
+        /// Custom model capability and endpoint overrides.
+        config: Box<CustomModelConfig>,
+    },
+    /// Remove `[models.<id>]` from global config and refresh the active catalog.
+    RemoveCustomModel {
+        /// Model ID key to remove.
+        id: String,
+    },
+    /// Persist top-level default settings (`provider`, `model`, `effort`, `policy_mode`, `cache_ttl`).
+    SaveDefaultSettings {
+        /// Partial update of default settings.
+        patch: Box<DefaultSettingsPatch>,
+    },
+    /// Fetch the latest `models.dev` catalog, persist it to local cache, and merge onto built-ins.
+    SyncModelsDev,
+    /// Persist runtime guardrails, discovery toggles, `[resume]`, and `[sandbox_policy]` defaults
+    /// and hot-reload configuration.
+    SaveRuntimePreferences {
+        /// Partial update of runtime preferences.
+        patch: Box<RuntimePreferencesPatch>,
+    },
+    /// Refresh Git branch, working-tree status, recent commits, and `gh pr` status for the workspace.
+    RefreshGitOverview,
+    /// Load a unified diff for a single workspace-relative Git file.
+    LoadGitFileDiff {
+        /// Workspace-relative file path.
+        path: String,
+        /// `true` to diff staged index changes; `false` for working-tree or untracked preview.
+        staged: bool,
+    },
+    /// Load `git show --stat --patch` for a commit SHA or ref.
+    LoadGitCommitDiff {
+        /// Commit SHA or Git ref.
+        sha: String,
+    },
+    /// Create a GitHub pull request for the current branch via `gh pr create`.
+    CreateGitHubPr {
+        /// Pull request title.
+        title: String,
+        /// Pull request description body.
+        body: String,
+        /// Optional target base branch.
+        base: Option<String>,
+        /// Whether to create as a draft PR.
+        draft: bool,
+    },
+    /// Build a Git code-review prompt for `scope` and submit it to the active chat session.
+    RunCodeReview {
+        /// Git diff scope to review.
+        scope: ReviewScope,
+        /// Optional extra review focus instructions.
+        instructions: Option<String>,
+    },
+    /// Refresh the list of session background shell jobs (`BackgroundShellManager`).
+    RefreshBgJobs,
+    /// Peek bounded trailing `(stdout, stderr)` of a background job without advancing poll cursors.
+    PeekBgJob {
+        /// Background job ID (e.g. `"bg_1"`).
+        job_id: String,
+        /// Maximum trailing bytes to read per stream.
+        max_bytes: usize,
+    },
+    /// Terminate a running background shell job cleanly.
+    StopBgJob {
+        /// Background job ID (e.g. `"bg_1"`).
+        job_id: String,
+    },
+    /// Execute a command in the interactive workspace terminal runner.
+    RunTerminalCommand {
+        /// Shell command string executed via `$SHELL -lc <command>`.
+        command: String,
+    },
+    /// Cancel/stop the currently running interactive workspace terminal command.
+    StopTerminalCommand,
     /// Gracefully shut down the underlying `Client` and release session write locks.
     Shutdown,
 }
@@ -538,6 +1017,79 @@ impl fmt::Debug for UiCommand {
                 .debug_struct("UpdateSandboxPolicy")
                 .field("update", update)
                 .finish(),
+            Self::RefreshConfig => f.write_str("RefreshConfig"),
+            Self::RefreshContext => f.write_str("RefreshContext"),
+            Self::SaveApprovalConfig { config } => f
+                .debug_struct("SaveApprovalConfig")
+                .field("provider", &config.provider)
+                .field("timeout_secs", &config.timeout_secs)
+                .field("profile_count", &config.providers.len())
+                .finish(),
+            Self::RemoveApproverProfile { name } => f
+                .debug_struct("RemoveApproverProfile")
+                .field("name", name)
+                .finish(),
+            Self::TestApprover { target } => f
+                .debug_struct("TestApprover")
+                .field("target", target)
+                .finish(),
+            Self::UpsertCustomModel { id, config } => f
+                .debug_struct("UpsertCustomModel")
+                .field("id", id)
+                .field("config", config)
+                .finish(),
+            Self::RemoveCustomModel { id } => {
+                f.debug_struct("RemoveCustomModel").field("id", id).finish()
+            }
+            Self::SaveDefaultSettings { patch } => f
+                .debug_struct("SaveDefaultSettings")
+                .field("patch", patch)
+                .finish(),
+            Self::SyncModelsDev => f.write_str("SyncModelsDev"),
+            Self::SaveRuntimePreferences { patch } => f
+                .debug_struct("SaveRuntimePreferences")
+                .field("patch", patch)
+                .finish(),
+            Self::RefreshGitOverview => f.write_str("RefreshGitOverview"),
+            Self::LoadGitFileDiff { path, staged } => f
+                .debug_struct("LoadGitFileDiff")
+                .field("path", path)
+                .field("staged", staged)
+                .finish(),
+            Self::LoadGitCommitDiff { sha } => f
+                .debug_struct("LoadGitCommitDiff")
+                .field("sha", sha)
+                .finish(),
+            Self::CreateGitHubPr {
+                title, base, draft, ..
+            } => f
+                .debug_struct("CreateGitHubPr")
+                .field("title", title)
+                .field("base", base)
+                .field("draft", draft)
+                .finish(),
+            Self::RunCodeReview {
+                scope,
+                instructions,
+            } => f
+                .debug_struct("RunCodeReview")
+                .field("scope", scope)
+                .field("has_instructions", &instructions.is_some())
+                .finish(),
+            Self::RefreshBgJobs => f.write_str("RefreshBgJobs"),
+            Self::PeekBgJob { job_id, max_bytes } => f
+                .debug_struct("PeekBgJob")
+                .field("job_id", job_id)
+                .field("max_bytes", max_bytes)
+                .finish(),
+            Self::StopBgJob { job_id } => {
+                f.debug_struct("StopBgJob").field("job_id", job_id).finish()
+            }
+            Self::RunTerminalCommand { command } => f
+                .debug_struct("RunTerminalCommand")
+                .field("command_len", &command.len())
+                .finish(),
+            Self::StopTerminalCommand => f.write_str("StopTerminalCommand"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -627,6 +1179,55 @@ pub enum BridgeEvent {
     },
     /// Result of a live provider connection probe (`Ok(summary)` or `Err(diagnostic)`).
     ProbeFinished(Result<String, String>),
+    /// Live configuration snapshot for Settings (Approver, Sandbox, Custom Models, Skills, Memory, Runtime).
+    ConfigSnapshot(Box<ConfigSnapshot>),
+    /// Result of a delegated approver dry-run test (`Ok(report)` or `Err(diagnostic)`).
+    ApproverTestFinished(Result<String, String>),
+    /// Result of syncing the `models.dev` catalog (`Ok(total_models)` or `Err(diagnostic)`).
+    ModelsDevSynced(Result<usize, String>),
+    /// Fresh workspace Git overview (branch, files, commits, and GitHub PR state).
+    GitOverviewUpdated(GitOverviewView),
+    /// Loaded unified diff for a Git working-tree file or commit.
+    GitDiffLoaded {
+        /// Display heading (file path or commit SHA).
+        title: String,
+        /// Unified diff payload.
+        diff_text: String,
+    },
+    /// Result of creating a GitHub pull request (`Ok(pr_url)` or `Err(diagnostic)`).
+    PrCreated(Result<String, String>),
+    /// Emitted when `UiCommand::RunCodeReview` submits a review prompt into the chat session.
+    CodeReviewSubmitted {
+        /// Concise user-facing summary label (e.g. `"Code review: uncommitted changes"`).
+        label: String,
+    },
+    /// Refreshed list of session background shell jobs.
+    BgJobsUpdated(Vec<BgJobView>),
+    /// Bounded trailing `(stdout, stderr)` peeked for a single background shell job.
+    BgJobOutputLoaded {
+        /// Target background job ID.
+        job_id: String,
+        /// Trailing stdout text.
+        stdout: String,
+        /// Trailing stderr text.
+        stderr: String,
+    },
+    /// Interactive workspace terminal command started executing.
+    TerminalStarted {
+        /// Command line passed to the shell.
+        command: String,
+    },
+    /// Streaming ANSI-stripped stdout/stderr output chunk from the workspace terminal runner.
+    TerminalOutput(TerminalOutputChunk),
+    /// Interactive workspace terminal command finished or was cancelled.
+    TerminalFinished {
+        /// Process exit code, if available.
+        exit_code: Option<i32>,
+        /// Elapsed duration in milliseconds.
+        elapsed_ms: u64,
+        /// `true` if terminated by `StopTerminalCommand`.
+        cancelled: bool,
+    },
     /// Target session is locked by another running Medal process (e.g. CLI `medal -r`).
     SessionBusy {
         /// Conflicting session ID.

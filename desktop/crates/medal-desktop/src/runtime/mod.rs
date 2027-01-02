@@ -1,9 +1,11 @@
 //! Background Tokio runtime, session bridge actor, persistence, and workspace indexing.
 
 pub mod bridge;
+pub mod git_ops;
 pub mod persistence;
 pub mod protocol;
 pub mod session_store;
+pub mod terminal;
 pub mod workspace_index;
 
 use std::future::Future;

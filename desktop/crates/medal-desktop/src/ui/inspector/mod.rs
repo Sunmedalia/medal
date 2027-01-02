@@ -358,6 +358,10 @@ impl Render for InspectorView {
         let header = self.render_header(&theme, cx);
         let body = match self.active_tab {
             InspectorTab::Changes => changes_tab::render_changes_tab(self, &theme, cx),
+            InspectorTab::Git | InspectorTab::Terminal => div()
+                .id("inspector-tab-placeholder")
+                .flex_1()
+                .into_any_element(),
             InspectorTab::Context => context_tab::render_context_tab(self, &theme, cx),
             InspectorTab::Timeline => timeline_tab::render_timeline_tab(self, &theme, cx),
         };
