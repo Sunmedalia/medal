@@ -65,3 +65,9 @@ opt-level = 1
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[patch.crates-io]
+# `gpui 0.2.2 -> gpui_http_client -> zed-async-tar` pulls `xattr 0.2.3`, which
+# references `libc::ENOATTR` removed on Linux in `libc >= 0.2.190`. Forward 0.2
+# calls to safe `xattr 1.x` so Linux cross-platform builds remain healthy.
+xattr = { path = "patches/xattr" }

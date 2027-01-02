@@ -20,7 +20,7 @@ use medal_protocol::{CapabilityKind, PolicyMode, WireProtocol};
 
 use crate::runtime::protocol::{
     ApproverProfileDraft, ApproverTestTarget, ConfigSnapshot, DefaultSettingsPatch,
-    MemoryFileSummary, RuntimePreferencesPatch, RuntimePrefsView, SkillSummary, UiCommand,
+    MemoryFileSummary, RuntimePreferencesPatch, SkillSummary, UiCommand,
 };
 use crate::state::types::{ConfirmAction, SettingsSection, ThemePreference};
 use crate::state::{AppState, SessionViewModel};
@@ -299,8 +299,20 @@ pub fn build_custom_model_config(
     cfg.base_url = base_url;
     cfg.context_window = context_window;
     cfg.max_output_tokens = max_output_tokens;
-    cfg.supports_thinking = Some(draft.supports_thinking);
-    cfg.preserve_reasoning_content = Some(draft.preserve_reasoning_content);
+    cfg.supports_thinking = if draft.supports_thinking {
+        Some(true)
+    } else if existing.is_some_and(|e| e.supports_thinking.is_some()) {
+        Some(false)
+    } else {
+        None
+    };
+    cfg.preserve_reasoning_content = if draft.preserve_reasoning_content {
+        Some(true)
+    } else if existing.is_some_and(|e| e.preserve_reasoning_content.is_some()) {
+        Some(false)
+    } else {
+        None
+    };
 
     Ok((model_id, cfg))
 }
@@ -493,7 +505,7 @@ pub fn build_runtime_preferences_patch(
         5,
     )?;
     let subagent_timeout_secs =
-        parse_optional_limit_u64(&draft.subagent_timeout_secs, "Subagent Timeout")?;
+        parse_optional_subagent_timeout(&draft.subagent_timeout_secs, "Subagent Timeout")?;
 
     Ok(RuntimePreferencesPatch {
         load_skills: Some(draft.load_skills),
@@ -592,7 +604,7 @@ fn parse_optional_limit_usize(raw: &str, label: &str) -> Result<Option<usize>, S
     Ok((val > 0).then_some(val))
 }
 
-fn parse_optional_limit_u64(raw: &str, label: &str) -> Result<Option<u64>, String> {
+fn parse_optional_subagent_timeout(raw: &str, label: &str) -> Result<Option<u64>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -600,7 +612,7 @@ fn parse_optional_limit_u64(raw: &str, label: &str) -> Result<Option<u64>, Strin
     let val: u64 = trimmed
         .parse()
         .map_err(|_| format!("{label} must be a non-negative integer (0 = unlimited)."))?;
-    Ok((val > 0).then_some(val))
+    Ok(Some(val))
 }
 
 fn parse_u32_in_range(
@@ -695,27 +707,29 @@ const fn section_rail_glyph(section: SettingsSection) -> &'static str {
     }
 }
 
-/// Snapshot fingerprint used to detect external [`ConfigSnapshot`] changes without clobbering
-/// active in-progress user edits.
+/// Per-section snapshot fingerprints used to detect external [`ConfigSnapshot`] changes without
+/// clobbering unsaved in-progress edits in unrelated sections.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SnapshotSyncKey {
-    approval: ApprovalConfig,
-    sandbox_prefs: SandboxPreferences,
-    runtime: RuntimePrefsView,
-    trust_project_config: bool,
-    has_project_config: bool,
+struct DefaultsSyncKey {
+    default_provider: Option<String>,
+    default_model: Option<String>,
+    default_effort: Option<String>,
+    cache_ttl: CacheTtl,
 }
 
-impl SnapshotSyncKey {
-    fn from_snapshot(snap: &ConfigSnapshot) -> Self {
-        Self {
-            approval: snap.approval.clone(),
-            sandbox_prefs: snap.sandbox_prefs.clone(),
-            runtime: snap.runtime.clone(),
-            trust_project_config: snap.trust_project_config,
-            has_project_config: snap.has_project_config,
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+struct RuntimeSyncKey {
+    load_skills: bool,
+    load_project_memory: bool,
+    strict_read_before_edit: bool,
+    synthesize_on_max_steps: bool,
+    saved_max_tokens: Option<u32>,
+    max_turn_steps: Option<usize>,
+    max_subagent_steps: Option<usize>,
+    max_provider_retries: u32,
+    saved_subagent_timeout_secs: Option<u64>,
+    resume: ResumeConfig,
 }
 
 /// Native macOS split-sheet Settings configuration center.
@@ -725,7 +739,12 @@ pub struct SettingsModal {
     session: Entity<SessionViewModel>,
     active_section: SettingsSection,
     last_app_section: SettingsSection,
-    hydrated_snapshot_key: Option<SnapshotSyncKey>,
+    hydrated_defaults_key: Option<DefaultsSyncKey>,
+    hydrated_approval_key: Option<ApprovalConfig>,
+    hydrated_sandbox_key: Option<SandboxPreferences>,
+    hydrated_runtime_key: Option<RuntimeSyncKey>,
+    last_seen_error: Option<String>,
+    awaiting_command_result: bool,
 
     // Embedded Providers & Credentials panel (Models section)
     auth_panel: Entity<AuthModal>,
@@ -892,7 +911,7 @@ impl SettingsModal {
         let remove_selector_editor =
             cx.new(|cx| TextEditor::single_line("Rule ID or 1-based #index", cx));
 
-        let runtime_max_tokens_editor = cx.new(|cx| TextEditor::single_line("e.g. 16384", cx));
+        let runtime_max_tokens_editor = cx.new(|cx| TextEditor::single_line("Auto (default)", cx));
         let runtime_max_turn_steps_editor =
             cx.new(|cx| TextEditor::single_line("Unlimited (0)", cx));
         let runtime_max_subagent_steps_editor =
@@ -903,7 +922,7 @@ impl SettingsModal {
             ed
         });
         let runtime_subagent_timeout_editor =
-            cx.new(|cx| TextEditor::single_line("600 (0 = unlimited)", cx));
+            cx.new(|cx| TextEditor::single_line("Default 600 (0 = unlimited)", cx));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&app_state, |this, state, cx| {
@@ -1007,13 +1026,19 @@ impl SettingsModal {
 
         let session_subscription = Self::observe_session(&session, cx);
         let last_app_section = app_state.read(cx).settings_section;
+        let last_seen_error = session.read(cx).model.last_error.clone();
 
         let mut modal = Self {
             app_state,
             session,
             active_section: initial_section,
             last_app_section,
-            hydrated_snapshot_key: None,
+            hydrated_defaults_key: None,
+            hydrated_approval_key: None,
+            hydrated_sandbox_key: None,
+            hydrated_runtime_key: None,
+            last_seen_error,
+            awaiting_command_result: false,
             auth_panel,
             default_provider_editor,
             default_model_editor,
@@ -1081,10 +1106,17 @@ impl SettingsModal {
     /// Rebind the modal and embedded panels to a newly active session's [`SessionViewModel`].
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
         self.session_subscription = Self::observe_session(&session, cx);
+        self.last_seen_error = session.read(cx).model.last_error.clone();
         self.session = session.clone();
         self.auth_panel
             .update(cx, |panel, cx| panel.set_session(session, cx));
-        self.hydrated_snapshot_key = None;
+        self.models_syncing = false;
+        self.approver_testing = false;
+        self.awaiting_command_result = false;
+        self.hydrated_defaults_key = None;
+        self.hydrated_approval_key = None;
+        self.hydrated_sandbox_key = None;
+        self.hydrated_runtime_key = None;
         self.sync_from_snapshot(cx);
         cx.notify();
     }
@@ -1174,11 +1206,12 @@ impl SettingsModal {
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
         cx.observe(session, |this, session, cx| {
-            let (sync_done, test_done) = {
+            let (sync_done, test_done, current_error) = {
                 let model = &session.read(cx).model;
                 (
                     model.last_models_sync.is_some(),
                     model.last_approver_test.is_some(),
+                    model.last_error.clone(),
                 )
             };
             if this.models_syncing && sync_done {
@@ -1187,7 +1220,21 @@ impl SettingsModal {
             if this.approver_testing && test_done {
                 this.approver_testing = false;
             }
-            this.sync_from_snapshot(cx);
+            if current_error != this.last_seen_error {
+                this.last_seen_error.clone_from(&current_error);
+                if let Some(err) = current_error
+                    && this.awaiting_command_result
+                {
+                    this.feedback = Some((err, true));
+                    this.awaiting_command_result = false;
+                    // Re-hydrate Sandbox controls from the authoritative snapshot so a rejected
+                    // path or toggle never remains displayed as a ghost entry.
+                    this.hydrated_sandbox_key = None;
+                }
+            }
+            if this.sync_from_snapshot(cx) {
+                this.awaiting_command_result = false;
+            }
             cx.notify();
         })
     }
@@ -1201,111 +1248,152 @@ impl SettingsModal {
             .or_else(|| self.app_state.read(cx).config_snapshot.as_ref())
     }
 
-    fn sync_from_snapshot(&mut self, cx: &mut Context<Self>) {
+    fn send_settings_command(&mut self, cmd: UiCommand, cx: &mut Context<Self>) {
+        self.last_seen_error = self.session.read(cx).model.last_error.clone();
+        self.awaiting_command_result = true;
+        cx.emit(SettingsModalEvent::SendCommand(cmd));
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn sync_from_snapshot(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(snapshot) = self.config_snapshot(cx).cloned() else {
-            return;
+            return false;
         };
-        let key = SnapshotSyncKey::from_snapshot(&snapshot);
-        if self.hydrated_snapshot_key.as_ref() == Some(&key) {
-            return;
-        }
-        self.hydrated_snapshot_key = Some(key);
+        let mut hydrated_any = false;
 
         // Defaults & Catalog
-        let def_provider = snapshot
-            .runtime
-            .default_provider
-            .clone()
-            .unwrap_or_default();
-        let def_model = snapshot.runtime.default_model.clone().unwrap_or_default();
-        self.default_provider_editor
-            .update(cx, |ed, cx| ed.set_text(def_provider, cx));
-        self.default_model_editor
-            .update(cx, |ed, cx| ed.set_text(def_model, cx));
-        self.default_effort = snapshot
-            .runtime
-            .default_effort
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        self.default_cache_ttl = snapshot.runtime.cache_ttl;
+        let defaults_key = DefaultsSyncKey {
+            default_provider: snapshot.runtime.default_provider.clone(),
+            default_model: snapshot.runtime.default_model.clone(),
+            default_effort: snapshot.runtime.default_effort.clone(),
+            cache_ttl: snapshot.runtime.cache_ttl,
+        };
+        if self.hydrated_defaults_key.as_ref() != Some(&defaults_key) {
+            self.hydrated_defaults_key = Some(defaults_key);
+            hydrated_any = true;
+            let def_provider = snapshot
+                .runtime
+                .default_provider
+                .clone()
+                .unwrap_or_default();
+            let def_model = snapshot.runtime.default_model.clone().unwrap_or_default();
+            self.default_provider_editor
+                .update(cx, |ed, cx| ed.set_text(def_provider, cx));
+            self.default_model_editor
+                .update(cx, |ed, cx| ed.set_text(def_model, cx));
+            self.default_effort = snapshot
+                .runtime
+                .default_effort
+                .as_deref()
+                .map_or_else(String::new, |s| s.trim().to_ascii_lowercase());
+            self.default_cache_ttl = snapshot.runtime.cache_ttl;
+        }
 
         // Approver
-        self.approver_active.clone_from(&snapshot.approval.provider);
-        self.approver_timeout_editor.update(cx, |ed, cx| {
-            ed.set_text(snapshot.approval.timeout_secs.to_string(), cx);
-        });
-        self.approver_on_timeout = snapshot.approval.on_timeout;
-        self.approver_on_error = snapshot.approval.on_error;
-        self.approver_on_escalate = snapshot.approval.on_escalate;
-        self.approver_on_restricted = snapshot.approval.on_restricted;
+        if self.hydrated_approval_key.as_ref() != Some(&snapshot.approval) {
+            self.hydrated_approval_key = Some(snapshot.approval.clone());
+            hydrated_any = true;
+            self.approver_active.clone_from(&snapshot.approval.provider);
+            self.approver_timeout_editor.update(cx, |ed, cx| {
+                ed.set_text(snapshot.approval.timeout_secs.to_string(), cx);
+            });
+            self.approver_on_timeout = snapshot.approval.on_timeout;
+            self.approver_on_error = snapshot.approval.on_error;
+            self.approver_on_escalate = snapshot.approval.on_escalate;
+            self.approver_on_restricted = snapshot.approval.on_restricted;
+        }
 
         // Sandbox
-        self.git_write_enabled = snapshot.sandbox_prefs.allow_git_write;
-        self.include_dev_caches = snapshot.sandbox_prefs.include_dev_caches;
-        self.scrub_secrets = snapshot.sandbox_prefs.scrub_secrets;
-        self.session_writable_paths = snapshot
-            .sandbox_prefs
-            .extra_writable_paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        self.session_read_paths = snapshot
-            .sandbox_prefs
-            .allow_read_paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        self.session_sockets = snapshot
-            .sandbox_prefs
-            .allow_unix_sockets
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
+        if self.hydrated_sandbox_key.as_ref() != Some(&snapshot.sandbox_prefs) {
+            self.hydrated_sandbox_key = Some(snapshot.sandbox_prefs.clone());
+            hydrated_any = true;
+            self.git_write_enabled = snapshot.sandbox_prefs.allow_git_write;
+            self.include_dev_caches = snapshot.sandbox_prefs.include_dev_caches;
+            self.scrub_secrets = snapshot.sandbox_prefs.scrub_secrets;
+            self.session_writable_paths = snapshot
+                .sandbox_prefs
+                .extra_writable_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            self.session_read_paths = snapshot
+                .sandbox_prefs
+                .allow_read_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            self.session_sockets = snapshot
+                .sandbox_prefs
+                .allow_unix_sockets
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+        }
 
         // Skills & Runtime
-        self.runtime_load_skills = snapshot.runtime.load_skills;
-        self.runtime_load_project_memory = snapshot.runtime.load_project_memory;
-        self.runtime_strict_read_before_edit = snapshot.runtime.strict_read_before_edit;
-        self.runtime_synthesize_on_max_steps = snapshot.runtime.synthesize_on_max_steps;
-        self.runtime_max_tokens_editor.update(cx, |ed, cx| {
-            ed.set_text(snapshot.runtime.max_tokens.to_string(), cx);
-        });
-        self.runtime_max_turn_steps_editor.update(cx, |ed, cx| {
-            ed.set_text(
-                snapshot
-                    .runtime
-                    .max_turn_steps
-                    .map(|v| v.to_string())
-                    .unwrap_or_default(),
-                cx,
-            );
-        });
-        self.runtime_max_subagent_steps_editor.update(cx, |ed, cx| {
-            ed.set_text(
-                snapshot
-                    .runtime
-                    .max_subagent_steps
-                    .map(|v| v.to_string())
-                    .unwrap_or_default(),
-                cx,
-            );
-        });
-        self.runtime_max_provider_retries_editor
-            .update(cx, |ed, cx| {
-                ed.set_text(snapshot.runtime.max_provider_retries.to_string(), cx);
+        let runtime_key = RuntimeSyncKey {
+            load_skills: snapshot.runtime.load_skills,
+            load_project_memory: snapshot.runtime.load_project_memory,
+            strict_read_before_edit: snapshot.runtime.strict_read_before_edit,
+            synthesize_on_max_steps: snapshot.runtime.synthesize_on_max_steps,
+            saved_max_tokens: snapshot.runtime.saved_max_tokens,
+            max_turn_steps: snapshot.runtime.max_turn_steps,
+            max_subagent_steps: snapshot.runtime.max_subagent_steps,
+            max_provider_retries: snapshot.runtime.max_provider_retries,
+            saved_subagent_timeout_secs: snapshot.runtime.saved_subagent_timeout_secs,
+            resume: snapshot.runtime.resume,
+        };
+        if self.hydrated_runtime_key.as_ref() != Some(&runtime_key) {
+            self.hydrated_runtime_key = Some(runtime_key);
+            hydrated_any = true;
+            self.runtime_load_skills = snapshot.runtime.load_skills;
+            self.runtime_load_project_memory = snapshot.runtime.load_project_memory;
+            self.runtime_strict_read_before_edit = snapshot.runtime.strict_read_before_edit;
+            self.runtime_synthesize_on_max_steps = snapshot.runtime.synthesize_on_max_steps;
+            self.runtime_max_tokens_editor.update(cx, |ed, cx| {
+                ed.set_text(
+                    snapshot
+                        .runtime
+                        .saved_max_tokens
+                        .map_or_else(String::new, |v| v.to_string()),
+                    cx,
+                );
             });
-        self.runtime_subagent_timeout_editor.update(cx, |ed, cx| {
-            ed.set_text(
-                snapshot
-                    .runtime
-                    .subagent_timeout_secs
-                    .map(|v| v.to_string())
-                    .unwrap_or_default(),
-                cx,
-            );
-        });
-        self.runtime_resume = snapshot.runtime.resume;
+            self.runtime_max_turn_steps_editor.update(cx, |ed, cx| {
+                ed.set_text(
+                    snapshot
+                        .runtime
+                        .max_turn_steps
+                        .map_or_else(String::new, |v| v.to_string()),
+                    cx,
+                );
+            });
+            self.runtime_max_subagent_steps_editor.update(cx, |ed, cx| {
+                ed.set_text(
+                    snapshot
+                        .runtime
+                        .max_subagent_steps
+                        .map_or_else(String::new, |v| v.to_string()),
+                    cx,
+                );
+            });
+            self.runtime_max_provider_retries_editor
+                .update(cx, |ed, cx| {
+                    ed.set_text(snapshot.runtime.max_provider_retries.to_string(), cx);
+                });
+            self.runtime_subagent_timeout_editor.update(cx, |ed, cx| {
+                ed.set_text(
+                    snapshot
+                        .runtime
+                        .saved_subagent_timeout_secs
+                        .map_or_else(String::new, |v| v.to_string()),
+                    cx,
+                );
+            });
+            self.runtime_resume = snapshot.runtime.resume;
+        }
+
+        hydrated_any
     }
 
     fn permission_rules<'a>(&self, cx: &'a App) -> &'a [PolicyRule] {
@@ -1327,11 +1415,12 @@ impl SettingsModal {
             self.default_cache_ttl,
         );
         self.feedback = Some(("Saved default model settings.".to_owned(), false));
-        cx.emit(SettingsModalEvent::SendCommand(
+        self.send_settings_command(
             UiCommand::SaveDefaultSettings {
                 patch: Box::new(patch),
             },
-        ));
+            cx,
+        );
         cx.notify();
     }
 
@@ -1367,16 +1456,14 @@ impl SettingsModal {
         self.custom_model_context_editor.update(cx, |ed, cx| {
             ed.set_text(
                 cfg.context_window
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
+                    .map_or_else(String::new, |n| n.to_string()),
                 cx,
             );
         });
         self.custom_model_max_out_editor.update(cx, |ed, cx| {
             ed.set_text(
                 cfg.max_output_tokens
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
+                    .map_or_else(String::new, |n| n.to_string()),
                 cx,
             );
         });
@@ -1414,21 +1501,37 @@ impl SettingsModal {
             supports_thinking: self.custom_model_thinking,
             preserve_reasoning_content: self.custom_model_preserve_reasoning,
         };
+        let lookup_key = self
+            .editing_custom_model_id
+            .as_deref()
+            .unwrap_or_else(|| draft.model_id.trim());
         let existing = self
             .config_snapshot(cx)
-            .and_then(|snap| snap.custom_models.get(draft.model_id.trim()))
+            .and_then(|snap| {
+                snap.custom_models
+                    .get(lookup_key)
+                    .or_else(|| snap.custom_models.get(draft.model_id.trim()))
+            })
             .cloned();
 
         match build_custom_model_config(&draft, existing.as_ref()) {
             Ok((id, config)) => {
+                let renamed_from = self
+                    .editing_custom_model_id
+                    .take()
+                    .filter(|old_id| old_id != &id);
                 self.clear_custom_model_form(cx);
                 self.feedback = Some((format!("Saved custom model '{id}'."), false));
-                cx.emit(SettingsModalEvent::SendCommand(
+                self.send_settings_command(
                     UiCommand::UpsertCustomModel {
                         id,
                         config: Box::new(config),
                     },
-                ));
+                    cx,
+                );
+                if let Some(old_id) = renamed_from {
+                    self.send_settings_command(UiCommand::RemoveCustomModel { id: old_id }, cx);
+                }
                 cx.notify();
             }
             Err(err) => {
@@ -1443,9 +1546,7 @@ impl SettingsModal {
             self.clear_custom_model_form(cx);
         }
         self.feedback = Some((format!("Removed custom model '{id}'."), false));
-        cx.emit(SettingsModalEvent::SendCommand(
-            UiCommand::RemoveCustomModel { id },
-        ));
+        self.send_settings_command(UiCommand::RemoveCustomModel { id }, cx);
         cx.notify();
     }
 
@@ -1453,8 +1554,7 @@ impl SettingsModal {
 
     fn current_approval_config(&self, cx: &App) -> ApprovalConfig {
         self.config_snapshot(cx)
-            .map(|snap| snap.approval.clone())
-            .unwrap_or_default()
+            .map_or_else(ApprovalConfig::default, |snap| snap.approval.clone())
     }
 
     fn current_approval_policy_draft(&self, cx: &App) -> ApprovalPolicyDraft {
@@ -1475,11 +1575,12 @@ impl SettingsModal {
             Ok(config) => {
                 let active = config.provider.clone();
                 self.feedback = Some((format!("Saved approval policy (active: {active})."), false));
-                cx.emit(SettingsModalEvent::SendCommand(
+                self.send_settings_command(
                     UiCommand::SaveApprovalConfig {
                         config: Box::new(config),
                     },
-                ));
+                    cx,
+                );
                 cx.notify();
             }
             Err(err) => {
@@ -1495,6 +1596,9 @@ impl SettingsModal {
     }
 
     fn test_saved_approver(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.approver_testing {
+            return;
+        }
         self.approver_testing = true;
         self.feedback = None;
         self.session.update(cx, |session, _cx| {
@@ -1511,9 +1615,7 @@ impl SettingsModal {
             "human".clone_into(&mut self.approver_active);
         }
         self.feedback = Some((format!("Removing approver profile '{name}'..."), false));
-        cx.emit(SettingsModalEvent::SendCommand(
-            UiCommand::RemoveApproverProfile { name },
-        ));
+        self.send_settings_command(UiCommand::RemoveApproverProfile { name }, cx);
         cx.notify();
     }
 
@@ -1535,6 +1637,9 @@ impl SettingsModal {
     }
 
     fn test_cli_approver_draft(&mut self, cx: &mut Context<Self>) {
+        if self.approver_testing {
+            return;
+        }
         let form = self.current_approver_profile_form(cx);
         match build_approver_profile_draft(&form) {
             Ok(ApproverProfileDraft::Cli {
@@ -1592,11 +1697,12 @@ impl SettingsModal {
             Ok(config) => {
                 self.clear_approver_profile_form(cx);
                 self.feedback = Some((format!("Saved approver profile '{name}'."), false));
-                cx.emit(SettingsModalEvent::SendCommand(
+                self.send_settings_command(
                     UiCommand::SaveApprovalConfig {
                         config: Box::new(config),
                     },
-                ));
+                    cx,
+                );
                 cx.notify();
             }
             Err(err) => {
@@ -1631,11 +1737,12 @@ impl SettingsModal {
             },
             false,
         ));
-        cx.emit(SettingsModalEvent::SendCommand(
+        self.send_settings_command(
             UiCommand::UpdateSandboxPolicy {
                 update: SandboxPolicyUpdate::SetGitWrite(allow),
             },
-        ));
+            cx,
+        );
         cx.notify();
     }
 
@@ -1651,11 +1758,12 @@ impl SettingsModal {
         }
         self.writable_path_editor.update(cx, TextEditor::clear);
         self.feedback = Some((format!("Added writable path '{raw}'."), false));
-        cx.emit(SettingsModalEvent::SendCommand(
+        self.send_settings_command(
             UiCommand::UpdateSandboxPolicy {
                 update: SandboxPolicyUpdate::AllowWrite(PathBuf::from(raw)),
             },
-        ));
+            cx,
+        );
         cx.notify();
     }
 
@@ -1679,11 +1787,12 @@ impl SettingsModal {
         }
         self.read_path_editor.update(cx, TextEditor::clear);
         self.feedback = Some((format!("Added read-exempt path '{raw}'."), false));
-        cx.emit(SettingsModalEvent::SendCommand(
+        self.send_settings_command(
             UiCommand::UpdateSandboxPolicy {
                 update: SandboxPolicyUpdate::AllowRead(PathBuf::from(raw)),
             },
-        ));
+            cx,
+        );
         cx.notify();
     }
 
@@ -1707,11 +1816,12 @@ impl SettingsModal {
         }
         self.socket_path_editor.update(cx, TextEditor::clear);
         self.feedback = Some((format!("Allowed Unix socket '{raw}'."), false));
-        cx.emit(SettingsModalEvent::SendCommand(
+        self.send_settings_command(
             UiCommand::UpdateSandboxPolicy {
                 update: SandboxPolicyUpdate::AllowSocket(PathBuf::from(raw)),
             },
-        ));
+            cx,
+        );
         cx.notify();
     }
 
@@ -1731,13 +1841,14 @@ impl SettingsModal {
         self.session_writable_paths.clear();
         self.session_read_paths.clear();
         self.session_sockets.clear();
-        self.hydrated_snapshot_key = None;
+        self.hydrated_sandbox_key = None;
         self.feedback = Some(("Reset session sandbox overrides.".to_owned(), false));
-        cx.emit(SettingsModalEvent::SendCommand(
+        self.send_settings_command(
             UiCommand::UpdateSandboxPolicy {
                 update: SandboxPolicyUpdate::Reset,
             },
-        ));
+            cx,
+        );
         cx.notify();
     }
 
@@ -1755,14 +1866,15 @@ impl SettingsModal {
             },
         );
         self.feedback = Some(("Saved sandbox defaults to config.toml.".to_owned(), false));
-        cx.emit(SettingsModalEvent::SendCommand(
+        self.send_settings_command(
             UiCommand::SaveRuntimePreferences {
                 patch: Box::new(RuntimePreferencesPatch {
                     sandbox_policy: Some(policy),
                     ..RuntimePreferencesPatch::default()
                 }),
             },
-        ));
+            cx,
+        );
         cx.notify();
     }
 
@@ -1780,9 +1892,7 @@ impl SettingsModal {
                 let id = rule.id.clone();
                 self.rule_pattern_editor.update(cx, TextEditor::clear);
                 self.feedback = Some((format!("Added rule '{id}'."), false));
-                cx.emit(SettingsModalEvent::SendCommand(
-                    UiCommand::AddPermissionRule { rule },
-                ));
+                self.send_settings_command(UiCommand::AddPermissionRule { rule }, cx);
                 cx.notify();
             }
             Err(err) => {
@@ -1800,9 +1910,7 @@ impl SettingsModal {
             return;
         }
         self.feedback = Some((format!("Removed rule '{cleaned}'."), false));
-        cx.emit(SettingsModalEvent::SendCommand(
-            UiCommand::RemovePermissionRule { selector: cleaned },
-        ));
+        self.send_settings_command(UiCommand::RemovePermissionRule { selector: cleaned }, cx);
         cx.notify();
     }
 
@@ -1815,6 +1923,18 @@ impl SettingsModal {
     }
 
     fn toggle_project_trust(&mut self, trust: bool, cx: &mut Context<Self>) {
+        if trust
+            && !self
+                .config_snapshot(cx)
+                .is_some_and(|s| s.has_project_config)
+        {
+            self.feedback = Some((
+                "No project .medal.toml found in this workspace.".to_owned(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
         self.feedback = Some((
             if trust {
                 "Trusted project .medal.toml and reloading config.".to_owned()
@@ -1823,9 +1943,12 @@ impl SettingsModal {
             },
             false,
         ));
-        cx.emit(SettingsModalEvent::SendCommand(UiCommand::ReloadConfig {
-            trust_project: Some(trust),
-        }));
+        self.send_settings_command(
+            UiCommand::ReloadConfig {
+                trust_project: Some(trust),
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1863,11 +1986,12 @@ impl SettingsModal {
         match build_runtime_preferences_patch(&draft) {
             Ok(patch) => {
                 self.feedback = Some(("Saved runtime preferences.".to_owned(), false));
-                cx.emit(SettingsModalEvent::SendCommand(
+                self.send_settings_command(
                     UiCommand::SaveRuntimePreferences {
                         patch: Box::new(patch),
                     },
-                ));
+                    cx,
+                );
                 cx.notify();
             }
             Err(err) => {
@@ -2145,15 +2269,13 @@ impl SettingsModal {
                 }
             });
         let last_sync = self.session.read(cx).model.last_models_sync.clone();
-        let custom_models: Vec<(String, CustomModelConfig)> = self
-            .config_snapshot(cx)
-            .map(|snap| {
+        let custom_models: Vec<(String, CustomModelConfig)> =
+            self.config_snapshot(cx).map_or_else(Vec::new, |snap| {
                 snap.custom_models
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
 
         // Defaults & Catalog card
         let mut effort_row = div().flex().flex_wrap().gap(MedalTheme::space_1());
@@ -2895,16 +3017,23 @@ impl SettingsModal {
                                 .child(
                                     chrome::button(
                                         ("approver-test-profile", idx),
-                                        "Test",
+                                        if self.approver_testing {
+                                            "Testing..."
+                                        } else {
+                                            "Test"
+                                        },
                                         ButtonVariant::Secondary,
                                         ButtonSize::Sm,
                                         theme,
                                     )
-                                    .on_click(cx.listener(
-                                        move |this, _ev, _window, cx| {
+                                    .when(!self.approver_testing, |el| {
+                                        el.on_click(cx.listener(move |this, _ev, _window, cx| {
                                             this.test_saved_approver(name_test.clone(), cx);
-                                        },
-                                    )),
+                                        }))
+                                    })
+                                    .when(self.approver_testing, |el| {
+                                        el.opacity(0.55).cursor_default()
+                                    }),
                                 )
                                 .child(
                                     chrome::button(
@@ -3592,8 +3721,10 @@ impl SettingsModal {
                                         "perm-project-trust-toggle",
                                         if trust_project {
                                             "Trusted"
-                                        } else {
+                                        } else if has_project_cfg {
                                             "Untrusted"
+                                        } else {
+                                            "Unavailable"
                                         },
                                         if trust_project {
                                             BadgeTone::Success
@@ -3603,11 +3734,14 @@ impl SettingsModal {
                                         trust_project,
                                         theme,
                                     )
-                                    .on_click(cx.listener(
-                                        move |this, _ev, _window, cx| {
+                                    .when(has_project_cfg || trust_project, |el| {
+                                        el.on_click(cx.listener(move |this, _ev, _window, cx| {
                                             this.toggle_project_trust(!trust_project, cx);
-                                        },
-                                    )),
+                                        }))
+                                    })
+                                    .when(!has_project_cfg && !trust_project, |el| {
+                                        el.opacity(0.45).cursor_default()
+                                    }),
                                 )
                                 .child(
                                     chrome::button(
@@ -4350,6 +4484,8 @@ fn render_approver_test_box(
 mod tests {
     use std::collections::BTreeMap;
 
+    use crate::runtime::protocol::RuntimePrefsView;
+
     use super::*;
 
     fn sample_config_snapshot() -> ConfigSnapshot {
@@ -4415,10 +4551,12 @@ mod tests {
                 strict_read_before_edit: true,
                 synthesize_on_max_steps: false,
                 max_tokens: 16_384,
+                saved_max_tokens: None,
                 max_turn_steps: Some(40),
                 max_subagent_steps: Some(25),
                 max_turn_duration_secs: None,
                 subagent_timeout_secs: Some(300),
+                saved_subagent_timeout_secs: Some(300),
                 max_provider_retries: 4,
                 resume: ResumeConfig {
                     restore_model: true,
@@ -4767,6 +4905,12 @@ mod tests {
             m.select_section(SettingsSection::Approver, cx);
             m.save_approval_policy(cx);
             m.test_saved_approver("claude-review".to_owned(), cx);
+        });
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(BridgeEvent::ApproverTestFinished(Ok("ok".to_owned())), cx);
+        });
+        vcx.run_until_parked();
+        modal.update(vcx, |m, cx| {
             m.approver_form_kind = ApproverKind::Cli;
             m.approver_name_editor
                 .update(cx, |ed, cx| ed.set_text("codex-check", cx));

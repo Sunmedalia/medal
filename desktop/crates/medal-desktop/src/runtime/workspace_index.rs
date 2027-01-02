@@ -524,7 +524,7 @@ mod tests {
         let index = WorkspaceIndex::scan_blocking(root, DEFAULT_MAX_INDEXED_ENTRIES);
 
         let hits = index.search("@bridge", 5);
-        assert!(!hits.is_empty());
+        assert_ne!(hits, Vec::new());
         assert_eq!(hits[0].relative_path, "src/runtime/bridge.rs");
 
         // Subsequence match across path segments.
@@ -535,7 +535,7 @@ mod tests {
         );
 
         // Non-matching query returns empty.
-        assert!(index.search("zzzz_not_found", 5).is_empty());
+        assert_eq!(index.search("zzzz_not_found", 5), Vec::new());
 
         // Empty query returns shallowest entries first.
         let empty = index.search("", 2);

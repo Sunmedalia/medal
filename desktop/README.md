@@ -46,7 +46,7 @@
 cargo run --manifest-path desktop/Cargo.toml --release -- [workspace_path]
 ```
 
-- `[workspace_path]` 为可选的初始工作目录；省略时优先打开最近使用的工作区或当前目录。
+- `[workspace_path]` 为可选的初始工作目录；省略时打开项目选择页，可从最近项目、文件夹选择器或侧边栏历史会话进入工作区。
 - 首次启动若未配置模型凭据，不会弹出阻塞弹窗，打开项目后，可在欢迎界面或输入框直接点击进入 `Settings -> Models` 完成配置；桌面界面偏好独立保存在 `~/.medal/desktop.json`。
 - 可通过环境变量 `MEDAL_LOG` 调整日志级别（默认 `warn`，例如 `MEDAL_LOG=medal_desktop=debug`）。
 

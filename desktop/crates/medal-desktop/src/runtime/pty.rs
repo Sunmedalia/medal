@@ -2,19 +2,34 @@
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 
 fn preferred_user_shell() -> String {
     std::env::var("SHELL")
         .ok()
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && std::path::Path::new(s).is_file())
+        .filter(|s| {
+            let path = Path::new(s);
+            path.is_absolute() && path.is_file()
+        })
         .unwrap_or_else(|| "/bin/sh".to_owned())
 }
 
+fn supports_login_flag(shell_path: &str) -> bool {
+    matches!(
+        Path::new(shell_path).file_name().and_then(|n| n.to_str()),
+        Some("zsh" | "bash" | "fish")
+    )
+}
+
 pub(crate) struct Shell {
-    master: Box<dyn MasterPty + Send>,
+    master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
+    stop_flag: Arc<AtomicBool>,
     pub(crate) input: mpsc::Sender<Vec<u8>>,
 }
 
@@ -26,7 +41,11 @@ impl Drop for Shell {
 
 impl Shell {
     pub(crate) fn reap(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        // Drop master PTY fd first so the OS sends SIGHUP to the foreground process group.
+        let _ = self.master.take();
         if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
             std::thread::spawn(move || {
                 if matches!(child.try_wait(), Ok(None)) {
                     let _ = child.kill();
@@ -35,8 +54,14 @@ impl Shell {
             });
         }
     }
+
     pub(crate) fn start(root: &Path) -> Result<(Self, async_channel::Receiver<Vec<u8>>), String> {
-        let mut command = CommandBuilder::new(preferred_user_shell());
+        let shell_path = preferred_user_shell();
+        let mut command = CommandBuilder::new(&shell_path);
+        // Finder-launched macOS `.app` bundles inherit a minimal PATH without Homebrew/Cargo.
+        if cfg!(target_os = "macos") && supports_login_flag(&shell_path) {
+            command.arg("-l");
+        }
         command.arg("-i");
         command.cwd(root);
         command.env("TERM", "xterm-256color");
@@ -64,9 +89,15 @@ impl Shell {
 
         let (input, rx) = mpsc::channel::<Vec<u8>>();
         let (tx, output) = async_channel::bounded(32);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let writer_stop = Arc::clone(&stop_flag);
+        let reader_stop = Arc::clone(&stop_flag);
 
         std::thread::spawn(move || {
             for data in rx {
+                if writer_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 if writer
                     .write_all(&data)
                     .and_then(|()| writer.flush())
@@ -79,10 +110,15 @@ impl Shell {
         std::thread::spawn(move || {
             let mut buf = [0; 16384];
             loop {
+                if reader_stop.load(Ordering::Acquire) || tx.is_closed() {
+                    break;
+                }
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if tx.send_blocking(buf[..n].to_vec()).is_err() {
+                        if reader_stop.load(Ordering::Acquire)
+                            || tx.send_blocking(buf[..n].to_vec()).is_err()
+                        {
                             break;
                         }
                     }
@@ -93,8 +129,9 @@ impl Shell {
         });
         Ok((
             Self {
-                master: pair.master,
+                master: Some(pair.master),
                 child: Some(child),
+                stop_flag,
                 input,
             },
             output,
@@ -102,7 +139,10 @@ impl Shell {
     }
 
     pub(crate) fn resize(&self, rows: u16, cols: u16) {
-        if let Err(e) = self.master.resize(PtySize {
+        let Some(master) = &self.master else {
+            return;
+        };
+        if let Err(e) = master.resize(PtySize {
             rows,
             cols,
             ..PtySize::default()

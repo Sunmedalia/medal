@@ -96,6 +96,10 @@ pub enum ApprovalPreview {
         model: String,
         /// Target reasoning effort (`inherit` or level).
         effort: String,
+        /// Optional explicit tool allow-list override.
+        allowed_tools: Vec<String>,
+        /// Optional custom system prompt override.
+        system_prompt: Option<String>,
         /// Bounded task prompt text.
         prompt: String,
         /// Whether the prompt preview was truncated.
@@ -212,6 +216,7 @@ pub struct ApprovalCardView {
     deny_reason_editor: Entity<TextEditor>,
     _deny_editor_subscription: Subscription,
     showing_deny_reason: bool,
+    show_raw_json: bool,
     active_call_id: Option<ToolCallId>,
 }
 
@@ -262,6 +267,7 @@ impl ApprovalCardView {
             deny_reason_editor,
             _deny_editor_subscription: deny_editor_subscription,
             showing_deny_reason: false,
+            show_raw_json: false,
             active_call_id,
         }
     }
@@ -298,8 +304,19 @@ impl ApprovalCardView {
         if self.active_call_id != next_call_id {
             self.active_call_id = next_call_id;
             self.showing_deny_reason = false;
+            self.show_raw_json = false;
             self.deny_reason_editor.update(cx, TextEditor::clear);
         }
+    }
+
+    /// Whether the inline deny-reason editor currently has active IME preedit text.
+    pub fn is_composing(&self, cx: &App) -> bool {
+        self.deny_reason_editor.read(cx).is_composing()
+    }
+
+    /// Whether the inline deny-reason editor currently holds window focus.
+    pub fn has_focused_editor(&self, window: &Window, cx: &App) -> bool {
+        self.deny_reason_editor.read(cx).is_focused(window)
     }
 
     fn emit_decision(
@@ -308,23 +325,31 @@ impl ApprovalCardView {
         decision: ApprovalDecision,
         cx: &mut Context<Self>,
     ) {
-        self.showing_deny_reason = false;
-        self.deny_reason_editor.update(cx, TextEditor::clear);
         let clear_id = call_id.clone();
-        self.session.update(cx, |session, cx| {
-            let _ = session.clear_pending_approval(Some(&clear_id), cx);
+        let cleared = self.session.update(cx, |session, cx| {
+            session.clear_pending_approval(Some(&clear_id), cx)
         });
+        if !cleared {
+            return;
+        }
+        self.showing_deny_reason = false;
+        self.show_raw_json = false;
+        self.deny_reason_editor.update(cx, TextEditor::clear);
         cx.emit(ApprovalCardEvent::Respond { call_id, decision });
         cx.notify();
     }
 
     fn emit_approve_and_auto_edit(&mut self, call_id: ToolCallId, cx: &mut Context<Self>) {
-        self.showing_deny_reason = false;
-        self.deny_reason_editor.update(cx, TextEditor::clear);
         let clear_id = call_id.clone();
-        self.session.update(cx, |session, cx| {
-            let _ = session.clear_pending_approval(Some(&clear_id), cx);
+        let cleared = self.session.update(cx, |session, cx| {
+            session.clear_pending_approval(Some(&clear_id), cx)
         });
+        if !cleared {
+            return;
+        }
+        self.showing_deny_reason = false;
+        self.show_raw_json = false;
+        self.deny_reason_editor.update(cx, TextEditor::clear);
         cx.emit(ApprovalCardEvent::ApproveAndAutoEdit { call_id });
         cx.notify();
     }
@@ -506,6 +531,7 @@ impl ApprovalCardView {
 }
 
 impl Render for ApprovalCardView {
+    #[allow(clippy::too_many_lines)]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (approval, queued_more) = {
             let state = self.session.read(cx);
@@ -525,7 +551,12 @@ impl Render for ApprovalCardView {
             .unwrap_or_else(MedalTheme::dark);
 
         let plan = compute_approval_action_plan(&approval);
-        let preview = build_approval_preview(&approval);
+        let preview = if self.show_raw_json {
+            let (pretty, truncated) = format_bounded_json(&approval.input);
+            ApprovalPreview::Json { pretty, truncated }
+        } else {
+            build_approval_preview(&approval)
+        };
         let (cap_label, cap_tone) = capability_badge(approval.capability);
 
         let card_border = if approval.outside_sandbox {
@@ -585,7 +616,25 @@ impl Render for ApprovalCardView {
             );
         }
 
+        let toggle_label = if self.show_raw_json {
+            "Formatted"
+        } else {
+            "Raw JSON"
+        };
+        let raw_toggle = chrome::button(
+            "approval-toggle-raw-json",
+            toggle_label,
+            ButtonVariant::Ghost,
+            ButtonSize::Sm,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _ev, _window, cx| {
+            this.show_raw_json = !this.show_raw_json;
+            cx.notify();
+        }));
+
         body = body
+            .child(div().w_full().flex().justify_end().child(raw_toggle))
             .child(render_preview_section(&preview, &theme))
             .child(self.render_actions_bar(&approval, &plan, &theme, cx));
 
@@ -728,9 +777,20 @@ fn render_preview_section(preview: &ApprovalPreview, theme: &MedalTheme) -> gpui
             mode,
             model,
             effort,
+            allowed_tools,
+            system_prompt,
             prompt,
             truncated,
-        } => render_subagent_preview(mode, model, effort, prompt, *truncated, theme),
+        } => render_subagent_preview(
+            mode,
+            model,
+            effort,
+            allowed_tools,
+            system_prompt.as_deref(),
+            prompt,
+            *truncated,
+            theme,
+        ),
         ApprovalPreview::Json { pretty, truncated } => {
             render_json_preview(pretty, *truncated, theme)
         }
@@ -864,6 +924,11 @@ fn render_diff_preview(
     }
 
     let diff_body = if diff_text.is_empty() {
+        let empty_msg = if summary.is_some_and(|s| s.starts_with("0 bytes")) {
+            "Overwrites file with empty content (0 bytes)."
+        } else {
+            "No textual diff changes."
+        };
         div()
             .w_full()
             .px(MedalTheme::space_3())
@@ -874,7 +939,7 @@ fn render_diff_preview(
             .border_color(theme.border)
             .text_size(MedalTheme::text_xs())
             .text_color(theme.text_muted)
-            .child("No textual diff changes.")
+            .child(empty_msg)
             .into_any_element()
     } else {
         div()
@@ -901,57 +966,79 @@ fn render_diff_preview(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_subagent_preview(
     mode: &str,
     model: &str,
     effort: &str,
+    allowed_tools: &[String],
+    system_prompt: Option<&str>,
     prompt: &str,
     truncated: bool,
     theme: &MedalTheme,
 ) -> gpui::AnyElement {
-    let mut box_el = div()
-        .w_full()
+    let mut pills = div()
         .flex()
-        .flex_col()
+        .flex_wrap()
+        .items_center()
         .gap(px(6.0))
-        .child(
+        .child(chrome::pill(
+            format!("mode: {mode}"),
+            BadgeTone::Info,
+            theme,
+        ))
+        .child(chrome::pill(
+            format!("model: {model}"),
+            BadgeTone::Neutral,
+            theme,
+        ))
+        .child(chrome::pill(
+            format!("effort: {effort}"),
+            BadgeTone::Neutral,
+            theme,
+        ));
+    if !allowed_tools.is_empty() {
+        pills = pills.child(chrome::pill(
+            format!("tools: {}", allowed_tools.join(", ")),
+            BadgeTone::Warning,
+            theme,
+        ));
+    }
+
+    let mut box_el = div().w_full().flex().flex_col().gap(px(6.0)).child(pills);
+
+    if let Some(sys) = system_prompt {
+        box_el = box_el.child(
             div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(chrome::pill(
-                    format!("mode: {mode}"),
-                    BadgeTone::Info,
-                    theme,
-                ))
-                .child(chrome::pill(
-                    format!("model: {model}"),
-                    BadgeTone::Neutral,
-                    theme,
-                ))
-                .child(chrome::pill(
-                    format!("effort: {effort}"),
-                    BadgeTone::Neutral,
-                    theme,
-                )),
-        )
-        .child(
-            div()
-                .id("approval-subagent-prompt")
                 .w_full()
-                .max_h(px(160.0))
-                .overflow_y_scroll()
                 .px(MedalTheme::space_3())
                 .py(MedalTheme::space_2())
                 .rounded(MedalTheme::radius_md())
-                .bg(theme.bg_code)
+                .bg(theme.warning_subtle)
                 .border_1()
-                .border_color(theme.border)
-                .text_size(MedalTheme::text_sm())
+                .border_color(theme.warning.opacity(0.45))
+                .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_primary)
-                .child(SharedString::from(prompt.to_owned())),
+                .child(SharedString::from(format!("system_prompt: {sys}"))),
         );
+    }
+
+    box_el = box_el.child(
+        div()
+            .id("approval-subagent-prompt")
+            .w_full()
+            .max_h(px(160.0))
+            .overflow_y_scroll()
+            .px(MedalTheme::space_3())
+            .py(MedalTheme::space_2())
+            .rounded(MedalTheme::radius_md())
+            .bg(theme.bg_code)
+            .border_1()
+            .border_color(theme.border)
+            .text_size(MedalTheme::text_sm())
+            .text_color(theme.text_primary)
+            .child(SharedString::from(prompt.to_owned())),
+    );
 
     if truncated {
         box_el = box_el.child(
@@ -1109,24 +1196,29 @@ fn extract_string_array(input: &Value, key: &str) -> Vec<String> {
     input
         .get(key)
         .and_then(Value::as_array)
-        .map(|arr| {
+        .map_or_else(Vec::new, |arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(escape_untrusted_text)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn build_edit_file_preview(input: &Value) -> Option<ApprovalPreview> {
     let path = input.get("path").and_then(Value::as_str)?;
     let old = input.get("old_text").and_then(Value::as_str)?;
     let new = input.get("new_text").and_then(Value::as_str)?;
+    let replace_all = input
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let safe_path = escape_untrusted_text(path);
-    let diff_text = compute_unified_diff(&safe_path, old, new);
+    let safe_old = escape_untrusted_text(old);
+    let safe_new = escape_untrusted_text(new);
+    let diff_text = compute_unified_diff(&safe_path, &safe_old, &safe_new);
     Some(ApprovalPreview::Diff {
         path: safe_path,
-        summary: None,
+        summary: replace_all.then(|| "replace_all".to_owned()),
         diff_text,
     })
 }
@@ -1137,6 +1229,7 @@ fn build_multi_edit_preview(input: &Value) -> Option<ApprovalPreview> {
     let safe_path = escape_untrusted_text(path);
     let mut combined = String::new();
     let mut valid_count = 0usize;
+    let mut any_replace_all = false;
 
     for (idx, edit) in edits.iter().enumerate() {
         let (Some(old), Some(new)) = (
@@ -1145,9 +1238,18 @@ fn build_multi_edit_preview(input: &Value) -> Option<ApprovalPreview> {
         ) else {
             continue;
         };
+        if edit
+            .get("replace_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            any_replace_all = true;
+        }
         valid_count += 1;
         let label = format!("{safe_path} [edit #{}/{}]", idx + 1, edits.len());
-        let piece = compute_unified_diff(&label, old, new);
+        let safe_old = escape_untrusted_text(old);
+        let safe_new = escape_untrusted_text(new);
+        let piece = compute_unified_diff(&label, &safe_old, &safe_new);
         if !piece.is_empty() {
             if !combined.is_empty() {
                 combined.push('\n');
@@ -1156,12 +1258,19 @@ fn build_multi_edit_preview(input: &Value) -> Option<ApprovalPreview> {
         }
     }
 
-    (valid_count > 0).then(|| ApprovalPreview::Diff {
+    let summary = format!(
+        "{valid_count} {}{}",
+        if valid_count == 1 { "edit" } else { "edits" },
+        if any_replace_all {
+            " · replace_all"
+        } else {
+            ""
+        }
+    );
+
+    (valid_count > 0).then_some(ApprovalPreview::Diff {
         path: safe_path,
-        summary: Some(format!(
-            "{valid_count} {}",
-            if valid_count == 1 { "edit" } else { "edits" }
-        )),
+        summary: Some(summary),
         diff_text: combined,
     })
 }
@@ -1170,8 +1279,9 @@ fn build_write_file_preview(input: &Value) -> Option<ApprovalPreview> {
     let path = input.get("path").and_then(Value::as_str)?;
     let content = input.get("content").and_then(Value::as_str)?;
     let safe_path = escape_untrusted_text(path);
+    let safe_content = escape_untrusted_text(content);
     let line_count = content.lines().count();
-    let diff_text = compute_unified_diff(&safe_path, "", content);
+    let diff_text = compute_unified_diff(&safe_path, "", &safe_content);
     Some(ApprovalPreview::Diff {
         path: safe_path,
         summary: Some(format!("{} bytes · {line_count} lines", content.len())),
@@ -1196,6 +1306,21 @@ fn build_subagent_preview(input: &Value) -> Option<ApprovalPreview> {
         .get("effort")
         .and_then(Value::as_str)
         .map_or_else(|| "inherit".to_owned(), escape_untrusted_text);
+    let allowed_tools = extract_string_array(input, "allowed_tools");
+    let system_prompt = input
+        .get("system_prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let escaped = escape_untrusted_text(s);
+            if escaped.chars().count() > 240 {
+                let prefix: String = escaped.chars().take(240).collect();
+                format!("{prefix}…")
+            } else {
+                escaped
+            }
+        });
 
     let lines: Vec<String> = raw_prompt
         .lines()
@@ -1212,6 +1337,8 @@ fn build_subagent_preview(input: &Value) -> Option<ApprovalPreview> {
         },
         model,
         effort,
+        allowed_tools,
+        system_prompt,
         prompt: lines.join("\n"),
         truncated,
     })

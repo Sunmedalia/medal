@@ -446,7 +446,7 @@ impl ModelPickerModal {
             return;
         }
         let mods = event.keystroke.modifiers;
-        if mods.platform || mods.control || mods.alt {
+        if mods.platform || mods.control || mods.alt || mods.shift {
             return;
         }
         match event.keystroke.key.as_str() {
@@ -916,7 +916,10 @@ mod tests {
         assert_eq!(filter_catalog_models(&models, "anthropic"), vec![0]);
         assert_eq!(filter_catalog_models(&models, "openai astra"), vec![1]);
         assert_eq!(filter_catalog_models(&models, "dsfl"), vec![2]);
-        assert!(filter_catalog_models(&models, "nonexistent-xyz").is_empty());
+        assert_eq!(
+            filter_catalog_models(&models, "nonexistent-xyz"),
+            Vec::<usize>::new()
+        );
     }
 
     #[test]

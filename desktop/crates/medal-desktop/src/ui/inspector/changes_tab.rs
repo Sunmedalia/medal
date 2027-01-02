@@ -316,7 +316,7 @@ fn render_summary_header(
     let mut right_controls = div().flex().items_center().gap(px(4.0)).child(refresh_btn);
 
     if counts.ready > 0 {
-        if is_read_only || is_busy {
+        if is_read_only || is_busy || counts.conflict > 0 || missing_snapshots > 0 {
             right_controls =
                 right_controls.child(disabled_button("Restore All", ButtonSize::Sm, theme));
         } else {
@@ -426,8 +426,10 @@ fn render_change_row(
         .gap(px(4.0))
         .cursor_pointer()
         .on_click(cx.listener(move |this, _ev, _window, cx| {
-            this.session()
-                .update(cx, |vm, cx| vm.set_selected_change(Some(row_index), cx));
+            this.session().update(cx, |vm, cx| {
+                vm.model.loaded_change_diff = None;
+                vm.set_selected_change(Some(row_index), cx);
+            });
             cx.emit(InspectorEvent::SendCommand(UiCommand::PreviewChangeDiff {
                 from_turn,
                 index: row_index,

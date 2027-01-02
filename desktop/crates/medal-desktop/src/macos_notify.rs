@@ -70,7 +70,7 @@ pub fn escape_applescript_string(raw: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '\n' | '\r' | '\t' => out.push(' '),
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -93,18 +93,61 @@ pub fn build_display_notification_script(title: &str, body: &str) -> String {
 
 /// Dispatch a macOS desktop notification without blocking the UI thread.
 ///
-/// On macOS this spawns `/usr/bin/osascript -e 'display notification "..." with title "..."'`
-/// on a detached background thread. On non-macOS targets this is a safe no-op.
+/// On macOS this invokes `/usr/bin/osascript` passing sanitized title/body via `argv`
+/// (never string-interpolating untrusted input into `AppleScript` source) on a bounded
+/// pool of background threads. On non-macOS targets this is a safe no-op.
 pub fn send_desktop_notification(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
     {
-        let script = build_display_notification_script(title, body);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const MAX_INFLIGHT_NOTIFICATIONS: usize = 4;
+        static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+        struct SlotGuard;
+        impl Drop for SlotGuard {
+            fn drop(&mut self) {
+                INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        loop {
+            let cur = INFLIGHT.load(Ordering::Acquire);
+            if cur >= MAX_INFLIGHT_NOTIFICATIONS {
+                tracing::debug!("dropping desktop notification: osascript worker cap reached");
+                return;
+            }
+            if INFLIGHT
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+
+        let safe_title = sanitize_notification_text(title, MAX_NOTIFICATION_TITLE_CHARS);
+        let title_arg = if safe_title.is_empty() {
+            "Medal".to_owned()
+        } else {
+            safe_title
+        };
+        let body_arg = sanitize_notification_text(body, MAX_NOTIFICATION_BODY_CHARS);
+
         let spawn_result = std::thread::Builder::new()
             .name("medal-notify".to_owned())
             .spawn(move || {
+                let _guard = SlotGuard;
                 let status = std::process::Command::new("/usr/bin/osascript")
-                    .arg("-e")
-                    .arg(&script)
+                    .args([
+                        "-e",
+                        "on run argv",
+                        "-e",
+                        "display notification (item 1 of argv) with title (item 2 of argv)",
+                        "-e",
+                        "end run",
+                        "--",
+                    ])
+                    .arg(&body_arg)
+                    .arg(&title_arg)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -114,6 +157,7 @@ pub fn send_desktop_notification(title: &str, body: &str) {
                 }
             });
         if let Err(err) = spawn_result {
+            INFLIGHT.fetch_sub(1, Ordering::AcqRel);
             tracing::debug!(error = %err, "failed to spawn notification thread");
         }
     }

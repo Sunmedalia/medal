@@ -715,7 +715,12 @@ fn render_expanded_body(
     if let Some(diff_src) = diff_payload {
         body = body.child(render_diff_section(card, diff_src, theme));
     } else if let Some(out_text) = primary_output.filter(|s| !s.trim().is_empty()) {
-        body = body.child(render_output_section(card, out_text, theme));
+        body = body.child(render_output_section(
+            card,
+            out_text,
+            loaded_spill_text.is_some(),
+            theme,
+        ));
     } else if let Some(empty_caption) = match card.status {
         ToolStatus::Succeeded => Some("(no output)"),
         ToolStatus::Running if !has_progress => Some("Running…"),
@@ -866,9 +871,18 @@ fn render_diff_section(card: &ToolCardState, diff_src: &str, theme: &MedalTheme)
         .into_any_element()
 }
 
-fn render_output_section(card: &ToolCardState, output: &str, theme: &MedalTheme) -> AnyElement {
-    let (bounded, omitted) =
-        truncate_output_for_display(output, MAX_INLINE_OUTPUT_LINES, MAX_INLINE_OUTPUT_BYTES);
+fn render_output_section(
+    card: &ToolCardState,
+    output: &str,
+    full_spill_loaded: bool,
+    theme: &MedalTheme,
+) -> AnyElement {
+    let (max_lines, max_bytes) = if full_spill_loaded {
+        (2_000, MAX_SPILL_PREVIEW_BYTES)
+    } else {
+        (MAX_INLINE_OUTPUT_LINES, MAX_INLINE_OUTPUT_BYTES)
+    };
+    let (bounded, omitted) = truncate_output_for_display(output, max_lines, max_bytes);
     let line_count = output.lines().count().max(1);
     let title = if card.is_error {
         "Error Output"

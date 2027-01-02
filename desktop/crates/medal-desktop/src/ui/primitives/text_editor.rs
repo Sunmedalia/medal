@@ -85,6 +85,7 @@ struct EditorLayout {
     wrap_width: Option<Pixels>,
     is_placeholder: bool,
     masked: bool,
+    content_len: usize,
 }
 
 impl EditorLayout {
@@ -430,6 +431,9 @@ impl TextEditor {
         let clamped = if start <= end { start..end } else { end..start };
 
         let sanitized = self.sanitize_input(text);
+        if clamped.is_empty() && sanitized.is_empty() && self.marked_range.is_none() {
+            return;
+        }
         self.push_undo_snapshot();
         self.content.replace_range(clamped.clone(), &sanitized);
         let new_cursor = clamped.start + sanitized.len();
@@ -475,6 +479,11 @@ impl TextEditor {
         cx.notify();
     }
 
+    /// Return whether this editor currently holds keyboard focus in `window`.
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
     /// Return the configured [`TextEditorMode`].
     pub const fn mode(&self) -> TextEditorMode {
         self.mode
@@ -515,6 +524,7 @@ impl TextEditor {
     }
 
     fn push_undo_snapshot(&mut self) {
+        const MAX_UNDO_TOTAL_BYTES: usize = 4 * 1024 * 1024;
         let snapshot = self.capture_snapshot();
         if self.undo_stack.back() == Some(&snapshot) {
             return;
@@ -523,6 +533,14 @@ impl TextEditor {
             self.undo_stack.pop_front();
         }
         self.undo_stack.push_back(snapshot);
+        let mut total_bytes: usize = self.undo_stack.iter().map(|s| s.content.len()).sum();
+        while self.undo_stack.len() > 1 && total_bytes > MAX_UNDO_TOTAL_BYTES {
+            if let Some(evicted) = self.undo_stack.pop_front() {
+                total_bytes = total_bytes.saturating_sub(evicted.content.len());
+            } else {
+                break;
+            }
+        }
         self.redo_stack.clear();
     }
 
@@ -644,18 +662,39 @@ impl TextEditor {
                 if caret_pos.y < layout.line_height * 0.5 {
                     0
                 } else {
-                    let target_y = caret_pos.y - layout.line_height * 0.5;
-                    let display_idx =
+                    let mut target_y = caret_pos.y - layout.line_height * 0.5;
+                    let mut display_idx =
                         layout.display_offset_for_content_point(point(desired_x, target_y));
-                    self.display_to_content_offset(display_idx)
+                    let mut resolved = self.display_to_content_offset(display_idx);
+                    // Avoid stalling when a soft-wrap boundary maps back to the same byte offset.
+                    if resolved >= cursor && target_y >= layout.line_height {
+                        target_y -= layout.line_height;
+                        display_idx =
+                            layout.display_offset_for_content_point(point(desired_x, target_y));
+                        resolved = self.display_to_content_offset(display_idx);
+                    }
+                    resolved
                 }
             } else if caret_pos.y + layout.line_height * 1.5 > layout.total_height {
                 self.content.len()
             } else {
-                let target_y = caret_pos.y + layout.line_height * 1.5;
-                let display_idx =
+                let mut target_y = caret_pos.y + layout.line_height * 1.5;
+                let mut display_idx =
                     layout.display_offset_for_content_point(point(desired_x, target_y));
-                self.display_to_content_offset(display_idx)
+                let mut resolved = self.display_to_content_offset(display_idx);
+                // GPUI maps soft-wrap boundary offsets to the end of the preceding visual row;
+                // advance one additional visual row so pressing Down from col 0 never traps the caret.
+                if resolved <= cursor && cursor < self.content.len() {
+                    if target_y + layout.line_height <= layout.total_height {
+                        target_y += layout.line_height;
+                        display_idx =
+                            layout.display_offset_for_content_point(point(desired_x, target_y));
+                        resolved = self.display_to_content_offset(display_idx);
+                    } else {
+                        resolved = self.content.len();
+                    }
+                }
+                resolved
             }
         } else {
             self.logical_vertical_target(cursor, direction)
@@ -1019,13 +1058,16 @@ impl TextEditor {
             return;
         }
 
-        if mods.control && self.handle_control_shortcut(key, mods, cx) {
-            cx.stop_propagation();
+        if mods.control {
+            if self.handle_control_shortcut(key, mods, cx) {
+                cx.stop_propagation();
+            }
+            // Let unhandled Ctrl combos (such as macOS Ctrl+Left/Right Spaces switching) pass through.
             return;
         }
 
         match key {
-            "enter" if !mods.platform && !mods.control && !mods.alt => {
+            "enter" if !mods.platform && !mods.alt => {
                 if mods.shift {
                     if matches!(self.mode, TextEditorMode::Multiline { .. }) {
                         self.insert_text("\n", cx);
@@ -1035,7 +1077,7 @@ impl TextEditor {
                 }
                 cx.stop_propagation();
             }
-            "escape" if !mods.platform && !mods.control && !mods.alt && !mods.shift => {
+            "escape" if !mods.platform && !mods.alt && !mods.shift => {
                 cx.emit(TextEditorEvent::Cancel);
                 cx.stop_propagation();
             }
@@ -1117,6 +1159,10 @@ impl TextEditor {
         cx: &mut Context<Self>,
     ) {
         if self.drag_state == DragState::Selecting {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.drag_state = DragState::Idle;
+                return;
+            }
             let offset = self.byte_offset_for_point(event.position);
             self.select_to(offset, cx);
         }
@@ -1276,14 +1322,14 @@ impl TextEditor {
         &self,
         wrap_width: Option<Pixels>,
         line_height: Pixels,
+        text_style: &gpui::TextStyle,
         theme: &MedalTheme,
         window: &Window,
     ) -> EditorLayout {
-        let text_style = window.text_style();
         let font_size = text_style.font_size.to_pixels(window.rem_size());
         let display_text = self.display_text();
         let is_placeholder = self.content.is_empty();
-        let runs = self.build_text_runs(&display_text, &text_style, theme);
+        let runs = self.build_text_runs(&display_text, text_style, theme);
 
         let effective_wrap = match self.mode {
             TextEditorMode::SingleLine => None,
@@ -1324,6 +1370,7 @@ impl TextEditor {
             wrap_width: effective_wrap,
             is_placeholder,
             masked: self.options.masked,
+            content_len: self.content.len(),
         }
     }
 
@@ -1382,6 +1429,17 @@ impl EntityInputHandler for TextEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.options.masked {
+            // Never expose raw secrets (API keys) to macOS NSTextInputClient / IMEs.
+            let display = if self.content.is_empty() {
+                String::new()
+            } else {
+                self.display_text().to_string()
+            };
+            let range = utf16::range_from_utf16(&display, &range_utf16);
+            *adjusted_range = Some(utf16::range_to_utf16(&display, &range));
+            return display.get(range).map(str::to_owned);
+        }
         let range = utf16::range_from_utf16(&self.content, &range_utf16);
         *adjusted_range = Some(utf16::range_to_utf16(&self.content, &range));
         self.content.get(range).map(str::to_owned)
@@ -1430,11 +1488,14 @@ impl EntityInputHandler for TextEditor {
             .unwrap_or_else(|| self.selected_range.clone());
 
         let sanitized = self.sanitize_input(new_text);
+        if range.is_empty() && sanitized.is_empty() && !was_composing {
+            return;
+        }
 
-        // If a pre-composition snapshot was already captured when composition started and we are
-        // committing that marked range, keep that single snapshot so Cmd+Z undoes the whole
-        // committed CJK phrase at once.
-        if !was_composing || range_utf16.is_some() {
+        // If a pre-composition snapshot was already captured when composition started, keep that
+        // single snapshot (even when AppKit passes an explicit `replacement_range`) so Cmd+Z
+        // reverts the entire committed CJK phrase rather than restoring raw preedit text.
+        if !was_composing {
             self.push_undo_snapshot();
         }
 
@@ -1478,6 +1539,14 @@ impl EntityInputHandler for TextEditor {
 
         if sanitized.is_empty() {
             self.marked_range = None;
+            if was_composing
+                && self
+                    .undo_stack
+                    .back()
+                    .is_some_and(|snap| snap.content == self.content)
+            {
+                let _ = self.undo_stack.pop_back();
+            }
         } else {
             self.marked_range = Some(range.start..(range.start + sanitized.len()));
         }
@@ -1509,10 +1578,35 @@ impl EntityInputHandler for TextEditor {
         &mut self,
         range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = utf16::range_from_utf16(&self.content, &range_utf16);
+        let stale = self.last_layout.as_ref().is_none_or(|layout| {
+            layout.is_placeholder != self.content.is_empty()
+                || layout.content_len != self.content.len()
+        });
+        if stale {
+            let theme = cx
+                .try_global::<MedalTheme>()
+                .copied()
+                .unwrap_or_else(MedalTheme::dark);
+            let mut text_style = window.text_style();
+            text_style.font_size = MedalTheme::text_md().into();
+            let wrap = match self.mode {
+                TextEditorMode::SingleLine => None,
+                TextEditorMode::Multiline { .. } => {
+                    (element_bounds.size.width > px(1.0)).then_some(element_bounds.size.width)
+                }
+            };
+            self.last_layout = Some(self.shape_editor_layout(
+                wrap,
+                self.last_line_height,
+                &text_style,
+                &theme,
+                window,
+            ));
+        }
         let Some(layout) = self.last_layout.as_ref() else {
             return Some(Bounds::new(
                 element_bounds.origin,
@@ -1619,6 +1713,9 @@ impl Element for TextEditorElement {
                 let editor = self.editor.clone();
                 let theme = self.theme;
                 let slot = measured_layout.clone();
+                // Capture the active Div text style BEFORE Taffy invokes the measure closure
+                // (GPUI pops `text_style_stack` after `request_layout` returns).
+                let captured_text_style = window.text_style();
 
                 window.request_measured_layout(
                     style,
@@ -1627,10 +1724,13 @@ impl Element for TextEditorElement {
                             AvailableSpace::Definite(w) => Some(w),
                             AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
                         });
-                        let shaped =
-                            editor
-                                .read(cx)
-                                .shape_editor_layout(width, line_height, &theme, window);
+                        let shaped = editor.read(cx).shape_editor_layout(
+                            width,
+                            line_height,
+                            &captured_text_style,
+                            &theme,
+                            window,
+                        );
                         let visible_rows = shaped.total_visual_rows().clamp(min_rows, max_rows);
                         let height = known_dimensions
                             .height
@@ -1677,7 +1777,16 @@ impl Element for TextEditorElement {
             {
                 existing
             }
-            _ => editor.shape_editor_layout(expected_wrap, line_height, &self.theme, window),
+            _ => {
+                let text_style = window.text_style();
+                editor.shape_editor_layout(
+                    expected_wrap,
+                    line_height,
+                    &text_style,
+                    &self.theme,
+                    window,
+                )
+            }
         };
 
         let cursor_display = editor.content_to_display_offset(editor.cursor_byte_offset());
@@ -1881,8 +1990,7 @@ mod tests {
     use std::rc::Rc;
 
     use gpui::{
-        ClipboardItem, EntityInputHandler as _, Image, ImageFormat, Modifiers, MouseButton,
-        MouseDownEvent, TestAppContext,
+        ClipboardItem, Image, ImageFormat, Modifiers, MouseButton, MouseDownEvent, TestAppContext,
     };
 
     use super::*;
@@ -2275,5 +2383,27 @@ mod tests {
         editor.read_with(vcx, |ed, _| {
             assert_eq!(&ed.text()[ed.selected_byte_range()], "hello");
         });
+    }
+
+    #[gpui::test]
+    fn masked_editor_text_for_range_never_exposes_plaintext_secret(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        let (editor, _events, vcx) = setup_editor(TextEditorMode::SingleLine, cx);
+        editor.update(vcx, |ed, cx| {
+            ed.set_masked(true, cx);
+            ed.set_text("sk-super-secret", cx);
+        });
+        vcx.run_until_parked();
+
+        let exposed = editor.update_in(vcx, |ed, window, cx| {
+            let mut adjusted = None;
+            ed.text_for_range(0..15, &mut adjusted, window, cx)
+        });
+        let exposed = exposed.expect("masked text_for_range returns placeholder bullets");
+        assert!(!exposed.contains("sk-"));
+        assert!(!exposed.contains("secret"));
+        assert_eq!(exposed.chars().count(), 15);
+        assert!(exposed.chars().all(|c| c == '•'));
     }
 }

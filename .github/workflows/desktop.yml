@@ -11,6 +11,7 @@ on:
       - "crates/medal-bootstrap/**"
       - "crates/medal-store/**"
       - "crates/medal-provider/**"
+      - "crates/medal-sandbox/**"
       - "crates/medal-tools/**"
       - ".github/workflows/desktop.yml"
   pull_request:
@@ -23,6 +24,7 @@ on:
       - "crates/medal-bootstrap/**"
       - "crates/medal-store/**"
       - "crates/medal-provider/**"
+      - "crates/medal-sandbox/**"
       - "crates/medal-tools/**"
       - ".github/workflows/desktop.yml"
   workflow_dispatch:

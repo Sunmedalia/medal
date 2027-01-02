@@ -526,7 +526,9 @@ impl AuthModal {
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
         cx.observe(session, |this, session, cx| {
             let model = &session.read(cx).model;
-            if let Some(result) = &model.last_probe_result {
+            if matches!(this.probe_state, ProbeUiState::Testing)
+                && let Some(result) = &model.last_probe_result
+            {
                 this.probe_state = match result {
                     Ok(msg) => ProbeUiState::Ok(msg.clone()),
                     Err(err) => ProbeUiState::Error(err.clone()),
@@ -536,6 +538,10 @@ impl AuthModal {
                 if let Some(msg) = &model.auth_status_message {
                     this.save_feedback = Some(msg.clone());
                     this.waiting_for_save = false;
+                    this.api_key_editor.update(cx, |ed, cx| {
+                        ed.clear(cx);
+                        ed.set_masked(true, cx);
+                    });
                 } else if let Some(err) = &model.last_error {
                     this.validation_error = Some(err.clone());
                     this.waiting_for_save = false;
@@ -568,7 +574,12 @@ impl AuthModal {
         };
         summaries
             .iter()
-            .find(|s| normalize_provider_id(&s.provider_id) == norm)
+            .find(|s| {
+                let candidate = normalize_provider_id(&s.provider_id);
+                candidate == norm
+                    || (norm == "gemini" && candidate == "google")
+                    || (norm == "google" && candidate == "gemini")
+            })
             .cloned()
     }
 
@@ -583,6 +594,9 @@ impl AuthModal {
         self.probe_state = ProbeUiState::Idle;
         self.validation_error = None;
         self.save_feedback = None;
+        self.session.update(cx, |session, _cx| {
+            session.model.last_probe_result = None;
+        });
 
         let lookup_id = custom_id
             .map(normalize_provider_id)
@@ -613,11 +627,13 @@ impl AuthModal {
         self.api_key_editor.update(cx, |ed, cx| {
             ed.set_placeholder(placeholder, cx);
             ed.clear(cx);
+            ed.set_masked(true, cx);
         });
         if preset_norm == "custom" {
             let cid = custom_id.unwrap_or("");
             self.custom_id_editor
                 .update(cx, |ed, cx| ed.set_text(cid, cx));
+            self.default_model_editor.update(cx, TextEditor::clear);
         }
 
         cx.notify();
@@ -679,6 +695,7 @@ impl AuthModal {
                 self.waiting_for_save = true;
                 self.session.update(cx, |session, _cx| {
                     session.model.auth_status_message = None;
+                    session.model.last_error = None;
                 });
                 cx.emit(AuthModalEvent::SendCommand(UiCommand::SaveProviderAuth {
                     update,

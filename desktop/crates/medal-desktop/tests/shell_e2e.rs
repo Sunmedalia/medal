@@ -621,11 +621,32 @@ fn multi_window_registry_focuses_owner_and_syncs_theme_globally(cx: &mut TestApp
         assert!(!cx.global::<MedalTheme>().is_dark);
     });
 
+    cx.background_executor.allow_parking();
     win_1
         .update(cx, |shell, window, cx| {
             shell.close_current_window(window, cx);
         })
         .expect("close win_1");
+    cx.run_until_parked();
+
+    // Closing Window 1 must NOT tear down Window 2 or unregister Window 2's session.
+    cx.update(|cx| {
+        let reg = cx.global::<WindowRegistry>();
+        assert_eq!(reg.find_window_by_session(sid_1), None);
+        assert_eq!(reg.find_window_by_session(sid_2), Some(win_2.window_id()));
+    });
+    let win_2_still_live = win_2
+        .read_with(cx, |shell, cx| {
+            shell.active_session(cx).is_some_and(|s| {
+                s.read(cx).model.session_id == Some(sid_2) && !s.read(cx).model.bridge_closed
+            })
+        })
+        .expect("read win_2 after win_1 close");
+    assert!(
+        win_2_still_live,
+        "closing window 1 must leave window 2 active and open"
+    );
+
     win_2
         .update(cx, |shell, window, cx| {
             shell.close_current_window(window, cx);

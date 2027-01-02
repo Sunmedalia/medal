@@ -2,6 +2,7 @@
 //! [`WindowRegistry`] coordination, macOS menus/keybindings, drag-resize handles, and
 //! [`SessionBridgeHandle`] event pumping.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use medal_protocol::{AgentEvent, ApprovalDecision, PolicyMode, SessionId};
 
 use crate::macos_notify;
 use crate::runtime::TokioRuntime;
-use crate::runtime::bridge::{SessionBridgeHandle, spawn_session_bridge};
+use crate::runtime::bridge::{BridgeShutdownHandle, SessionBridgeHandle, spawn_session_bridge};
 use crate::runtime::persistence::{
     default_preferences_path, load_desktop_preferences, save_preferences,
 };
@@ -340,7 +341,30 @@ struct WindowRuntime {
     workspace_index: Option<WorkspaceIndexHandle>,
     busy_banner: Option<(SessionId, String)>,
     _pump_task: Task<()>,
-    _index_ready_task: Option<Task<()>>,
+    index_ready_task: Option<Task<()>>,
+}
+
+/// Process-wide preference synchronization state keyed by preferences file path so multiple
+/// open Medal windows share one canonical snapshot and write lock without clobbering each other.
+struct SharedPathPrefs {
+    preferences: DesktopPreferences,
+    persist_gen: Arc<AtomicU64>,
+    persist_lock: Arc<Mutex<()>>,
+}
+
+#[derive(Default)]
+struct SharedPreferencesRegistry {
+    by_path: HashMap<PathBuf, SharedPathPrefs>,
+}
+
+impl gpui::Global for SharedPreferencesRegistry {}
+
+impl SharedPreferencesRegistry {
+    fn init_global(cx: &mut App) {
+        if cx.try_global::<Self>().is_none() {
+            cx.set_global(Self::default());
+        }
+    }
 }
 
 /// Root GPUI entity assembling the single-session-per-window Medal Desktop macOS workbench.
@@ -356,7 +380,7 @@ pub struct MainShell {
     workspace_root: PathBuf,
     app_state: Entity<AppState>,
     runtime: Option<WindowRuntime>,
-    closing_bridges: Vec<SessionBridgeHandle>,
+    closing_bridges: Vec<BridgeShutdownHandle>,
     active_resize: Option<ResizeDrag>,
     theme: MedalTheme,
     focus_handle: FocusHandle,
@@ -509,7 +533,30 @@ impl MainShell {
     ) -> Self {
         let tokio_runtime = resolve_tokio_runtime(cx);
         WindowRegistry::init_global(cx);
+        SharedPreferencesRegistry::init_global(cx);
         let window_id = window.window_handle().window_id();
+
+        let (preferences, preferences_persist_gen, preferences_persist_lock) =
+            if let Some(path) = preferences_path.clone() {
+                cx.update_global::<SharedPreferencesRegistry, _>(|reg, _cx| {
+                    let entry = reg.by_path.entry(path).or_insert_with(|| SharedPathPrefs {
+                        preferences: preferences.clone(),
+                        persist_gen: Arc::new(AtomicU64::new(0)),
+                        persist_lock: Arc::new(Mutex::new(())),
+                    });
+                    (
+                        entry.preferences.clone(),
+                        Arc::clone(&entry.persist_gen),
+                        Arc::clone(&entry.persist_lock),
+                    )
+                })
+            } else {
+                (
+                    preferences,
+                    Arc::new(AtomicU64::new(0)),
+                    Arc::new(Mutex::new(())),
+                )
+            };
 
         let initial_theme = MedalTheme::resolve(preferences.theme, window.appearance());
         cx.set_global(initial_theme);
@@ -517,9 +564,7 @@ impl MainShell {
         // Unbound child views need a model, but the landing page must never
         // register a workspace, start a bridge, or index the process directory.
         let bound = initial_workspace.is_some();
-        let canonical_ws = initial_workspace
-            .map(canonicalize_or_keep)
-            .unwrap_or_default();
+        let canonical_ws = initial_workspace.map_or_else(PathBuf::new, canonicalize_or_keep);
         let initial_inspector_tab = preferences.active_inspector_tab;
         let initial_inspector_width = preferences.inspector_width;
 
@@ -668,6 +713,7 @@ impl MainShell {
                 this.capture_window_geometry(window, cx);
                 this.persist_preferences_sync(cx);
                 this.unregister_window(cx);
+                this.inspector.update(cx, InspectorView::close_terminal);
                 this.shutdown_session();
             });
             true
@@ -675,9 +721,15 @@ impl MainShell {
 
         let weak_for_closed = cx.entity().downgrade();
         subscriptions.push(cx.on_window_closed(move |cx| {
+            // `App::on_window_closed` is application-wide in GPUI 0.2.2: only tear down this
+            // `MainShell` when its own `window_id` is no longer open, never when another window closes.
             let _ = weak_for_closed.update(cx, |this, cx| {
+                if cx.windows().iter().any(|w| w.window_id() == this.window_id) {
+                    return;
+                }
                 this.persist_preferences_sync(cx);
                 this.unregister_window(cx);
+                this.inspector.update(cx, InspectorView::close_terminal);
                 this.shutdown_session();
             });
         }));
@@ -685,6 +737,7 @@ impl MainShell {
         subscriptions.push(cx.on_app_quit(|this, cx| {
             this.persist_preferences_sync(cx);
             this.unregister_window(cx);
+            this.inspector.update(cx, InspectorView::close_terminal);
             let bridges = this.take_all_bridges_for_shutdown();
             // Empty windows and already drained sessions need no cross-runtime wait.
             let done_rx = this
@@ -723,8 +776,8 @@ impl MainShell {
             session_store,
             preferences_path,
             last_persisted_preferences,
-            preferences_persist_gen: Arc::new(AtomicU64::new(0)),
-            preferences_persist_lock: Arc::new(Mutex::new(())),
+            preferences_persist_gen,
+            preferences_persist_lock,
             workspace_root: canonical_ws,
             app_state,
             runtime: initial_runtime,
@@ -831,8 +884,7 @@ impl MainShell {
         self.workspace_root.clone_from(&canonical_ws);
 
         if let Some(old_runtime) = self.runtime.take() {
-            old_runtime.bridge.request_shutdown();
-            self.track_closing_bridge(old_runtime.bridge);
+            self.track_closing_bridge(old_runtime.bridge.into_shutdown_handle());
         }
 
         let next_tab_id = TabId::new();
@@ -875,6 +927,17 @@ impl MainShell {
         self.send_to_active_bridge(UiCommand::SwitchSession { target: None }, cx);
     }
 
+    fn start_new_chat_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runtime.as_ref().is_none_or(|rt| rt.bridge.is_closed())
+            && self.workspace_root.is_dir()
+        {
+            let ws = self.workspace_root.clone();
+            self.switch_workspace(ws, None, window, cx);
+            return;
+        }
+        self.start_new_chat(cx);
+    }
+
     /// Open a new Medal Desktop window for the active workspace (`Cmd+Shift+N`).
     pub fn open_new_window(&self, cx: &mut Context<Self>) {
         let workspace = self.active_session(cx).map(|_| self.workspace_root.clone());
@@ -890,6 +953,7 @@ impl MainShell {
         self.capture_window_geometry(window, cx);
         self.persist_preferences_sync(cx);
         self.unregister_window(cx);
+        self.inspector.update(cx, InspectorView::close_terminal);
         self.shutdown_session();
         window.remove_window();
     }
@@ -926,6 +990,10 @@ impl MainShell {
         let is_busy = session.read(cx).model.is_busy;
         session.update(cx, |vm, cx| {
             let _ = vm.submit_user_prompt(text.clone(), &attachments, cx);
+            if !is_busy {
+                vm.model.is_busy = true;
+                vm.model.recompute_tab_status();
+            }
         });
         let cmd = if is_busy {
             UiCommand::Steer { text, attachments }
@@ -954,13 +1022,12 @@ impl MainShell {
         self.send_to_active_bridge(UiCommand::SetPolicyMode { mode }, cx);
     }
 
-    /// Request graceful [`UiCommand::Shutdown`] on this window's active bridge actor, retaining
-    /// still-closing handles so app quit can await lock release cleanly.
+    /// Request graceful [`UiCommand::Shutdown`] on this window's active bridge actor, dropping
+    /// `event_rx` immediately and retaining lightweight shutdown handles for clean app quit.
     pub fn shutdown_session(&mut self) {
         self.prune_closing_bridges();
         if let Some(runtime) = self.runtime.take() {
-            runtime.bridge.request_shutdown();
-            self.track_closing_bridge(runtime.bridge);
+            self.track_closing_bridge(runtime.bridge.into_shutdown_handle());
         }
     }
 
@@ -977,7 +1044,7 @@ impl MainShell {
         self.closing_bridges.retain(|bridge| !bridge.is_closed());
     }
 
-    fn track_closing_bridge(&mut self, bridge: SessionBridgeHandle) {
+    fn track_closing_bridge(&mut self, bridge: BridgeShutdownHandle) {
         self.prune_closing_bridges();
         if bridge.is_closed() {
             return;
@@ -989,12 +1056,11 @@ impl MainShell {
         self.closing_bridges.push(bridge);
     }
 
-    fn take_all_bridges_for_shutdown(&mut self) -> Vec<SessionBridgeHandle> {
+    fn take_all_bridges_for_shutdown(&mut self) -> Vec<BridgeShutdownHandle> {
         self.prune_closing_bridges();
         let mut bridges = std::mem::take(&mut self.closing_bridges);
         if let Some(runtime) = self.runtime.take() {
-            runtime.bridge.request_shutdown();
-            bridges.push(runtime.bridge);
+            bridges.push(runtime.bridge.into_shutdown_handle());
         }
         bridges
     }
@@ -1014,7 +1080,10 @@ impl MainShell {
                 WorkspaceIndexHandle::spawn(tokio_runtime, workspace_root.to_path_buf());
             let task = cx.spawn(async move |weak_shell, cx| {
                 if ready_rx.recv().await.is_ok() {
-                    let _ = weak_shell.update(cx, |_shell, cx| cx.notify());
+                    let _ = weak_shell.update(cx, |shell, cx| {
+                        shell.composer.update(cx, ComposerView::refresh_at_popup);
+                        cx.notify();
+                    });
                 }
             });
             (Some(handle), Some(task))
@@ -1042,7 +1111,7 @@ impl MainShell {
             workspace_index: workspace_index.clone(),
             busy_banner: None,
             _pump_task: pump_task,
-            _index_ready_task: index_ready_task,
+            index_ready_task,
         };
         (runtime, workspace_index)
     }
@@ -1071,6 +1140,7 @@ impl MainShell {
             matches!(event, BridgeEvent::Agent(AgentEvent::SessionRenamed { .. }));
         let is_turn_completed =
             matches!(event, BridgeEvent::Agent(AgentEvent::TurnCompleted { .. }));
+        let is_git_branch_switched = matches!(event, BridgeEvent::GitBranchFinished(Ok(_)));
         let busy_banner = match &event {
             BridgeEvent::SessionBusy {
                 session_id,
@@ -1135,6 +1205,28 @@ impl MainShell {
             if tab != InspectorTab::Changes {
                 self.refresh_active_inspector_tab(tab, cx);
             }
+        }
+        if is_turn_completed && self.app_state.read(cx).inspector_open {
+            let tab = self.app_state.read(cx).inspector_tab;
+            if tab == InspectorTab::Git {
+                self.send_to_active_bridge(UiCommand::RefreshGitOverview, cx);
+            } else if tab == InspectorTab::Terminal {
+                self.send_to_active_bridge(UiCommand::RefreshBgJobs, cx);
+            }
+        }
+        if is_git_branch_switched
+            && let Some(tokio_rt) = self.tokio_runtime.clone()
+            && let Some(rt) = &mut self.runtime
+            && let Some(idx) = &rt.workspace_index
+        {
+            let ready_rx = idx.refresh(&tokio_rt);
+            rt.index_ready_task = Some(cx.spawn(async move |weak_shell, cx| {
+                if ready_rx.recv().await.is_ok() {
+                    let _ = weak_shell.update(cx, |shell, cx| {
+                        shell.composer.update(cx, ComposerView::refresh_at_popup);
+                    });
+                }
+            }));
         }
 
         // Note: When `!provider_ready` (`effects.open_auth_modal`), intentionally DO NOT pop up a
@@ -1377,7 +1469,11 @@ impl MainShell {
         cx: &mut Context<Self>,
     ) {
         let canonical = canonicalize_or_keep(workspace);
-        if canonical == self.workspace_root {
+        let bridge_alive = self
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| !rt.bridge.is_closed());
+        if canonical == self.workspace_root && bridge_alive {
             return;
         }
         self.switch_workspace(canonical, None, window, cx);
@@ -1400,7 +1496,21 @@ impl MainShell {
     }
 
     fn sync_theme_for_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pref = self.app_state.read(cx).preferences.theme;
+        let pref = self
+            .preferences_path
+            .as_ref()
+            .and_then(|path| {
+                cx.try_global::<SharedPreferencesRegistry>()
+                    .and_then(|reg| reg.by_path.get(path))
+                    .map(|entry| entry.preferences.theme)
+            })
+            .unwrap_or_else(|| self.app_state.read(cx).preferences.theme);
+        if self.app_state.read(cx).preferences.theme != pref {
+            self.app_state.update(cx, |state, _cx| {
+                state.preferences.theme = pref;
+            });
+            self.last_persisted_preferences.theme = pref;
+        }
         let next = MedalTheme::resolve(pref, window.appearance());
         if self.theme != next {
             self.theme = next;
@@ -1424,13 +1534,83 @@ impl MainShell {
         }
     }
 
-    fn persist_preferences(&mut self, cx: &App) {
-        let (Some(path), Some(rt)) = (self.preferences_path.clone(), self.tokio_runtime.as_ref())
-        else {
+    fn merge_into_shared_preferences(&mut self, cx: &mut Context<Self>) -> DesktopPreferences {
+        let local = self.app_state.read(cx).preferences.clone();
+        let prev = &self.last_persisted_preferences;
+        let Some(path) = self.preferences_path.clone() else {
+            self.last_persisted_preferences = local.clone();
+            return local;
+        };
+        let merged = cx.update_global::<SharedPreferencesRegistry, _>(|reg, _cx| {
+            let entry = reg.by_path.entry(path).or_insert_with(|| SharedPathPrefs {
+                preferences: local.clone(),
+                persist_gen: Arc::clone(&self.preferences_persist_gen),
+                persist_lock: Arc::clone(&self.preferences_persist_lock),
+            });
+            let shared = &mut entry.preferences;
+            if local.theme != prev.theme {
+                shared.theme = local.theme;
+            }
+            if local.notifications_enabled != prev.notifications_enabled {
+                shared.notifications_enabled = local.notifications_enabled;
+            }
+            if local.sidebar_visible != prev.sidebar_visible {
+                shared.sidebar_visible = local.sidebar_visible;
+            }
+            if (local.sidebar_width - prev.sidebar_width).abs() > f32::EPSILON {
+                shared.sidebar_width = local.sidebar_width;
+            }
+            if local.inspector_visible != prev.inspector_visible {
+                shared.inspector_visible = local.inspector_visible;
+            }
+            if (local.inspector_width - prev.inspector_width).abs() > f32::EPSILON {
+                shared.inspector_width = local.inspector_width;
+            }
+            if local.active_inspector_tab != prev.active_inspector_tab {
+                shared.active_inspector_tab = local.active_inspector_tab;
+            }
+            if local.window_geometry != prev.window_geometry {
+                shared.window_geometry = local.window_geometry;
+            }
+            if local.recent_workspaces != prev.recent_workspaces {
+                for ws in local.recent_workspaces.iter().rev() {
+                    if !ws.as_os_str().is_empty() {
+                        shared.recent_workspaces.retain(|e| e != ws);
+                        shared.recent_workspaces.insert(0, ws.clone());
+                    }
+                }
+                shared.recent_workspaces.truncate(20);
+            }
+            if local.collapsed_workspaces != prev.collapsed_workspaces {
+                shared
+                    .collapsed_workspaces
+                    .clone_from(&local.collapsed_workspaces);
+            }
+            if local.last_session_by_workspace != prev.last_session_by_workspace {
+                for (ws, sid) in &local.last_session_by_workspace {
+                    shared.last_session_by_workspace.insert(ws.clone(), *sid);
+                }
+            }
+            shared.clone()
+        });
+        self.last_persisted_preferences = merged.clone();
+        self.app_state.update(cx, |state, _cx| {
+            state.preferences = merged.clone();
+        });
+        merged
+    }
+
+    fn persist_preferences(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.preferences_path.clone() else {
             return;
         };
-        let prefs = self.app_state.read(cx).preferences.clone();
-        self.last_persisted_preferences.clone_from(&prefs);
+        if self.tokio_runtime.is_none() {
+            return;
+        }
+        let prefs = self.merge_into_shared_preferences(cx);
+        let Some(rt) = self.tokio_runtime.as_ref() else {
+            return;
+        };
         let write_gen = self.preferences_persist_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let latest_gen = Arc::clone(&self.preferences_persist_gen);
         let write_lock = Arc::clone(&self.preferences_persist_lock);
@@ -1451,18 +1631,17 @@ impl MainShell {
         }));
     }
 
-    fn persist_preferences_sync(&mut self, cx: &App) {
-        let Some(path) = &self.preferences_path else {
+    fn persist_preferences_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.preferences_path.clone() else {
             return;
         };
-        let prefs = self.app_state.read(cx).preferences.clone();
-        self.last_persisted_preferences.clone_from(&prefs);
+        let prefs = self.merge_into_shared_preferences(cx);
         let _ = self.preferences_persist_gen.fetch_add(1, Ordering::AcqRel);
         let _guard = self
             .preferences_persist_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Err(err) = save_preferences(path, &prefs) {
+        if let Err(err) = save_preferences(&path, &prefs) {
             tracing::warn!(
                 path = %path.display(),
                 error = %err,
@@ -1479,14 +1658,23 @@ impl MainShell {
                 .compact_editor()
                 .read(cx)
                 .is_composing()
-            || self
-                .sidebar
-                .read(cx)
-                .search_editor()
-                .read(cx)
-                .is_composing()
+            || self.sidebar.read(cx).has_composing_editor(cx)
+            || self.approval_card.read(cx).is_composing(cx)
+            || self.question_card.read(cx).is_composing(cx)
             || self.inspector.read(cx).has_composing_editor(cx)
             || self.modal_host.read(cx).has_composing_editor(cx)
+    }
+
+    fn is_secondary_editor_focused(&self, window: &Window, cx: &App) -> bool {
+        self.composer
+            .read(cx)
+            .compact_editor()
+            .read(cx)
+            .is_focused(window)
+            || self.sidebar.read(cx).has_focused_editor(window, cx)
+            || self.approval_card.read(cx).has_focused_editor(window, cx)
+            || self.question_card.read(cx).has_focused_editor(window, cx)
+            || self.inspector.read(cx).has_focused_editor(window, cx)
     }
 
     fn can_run_global_shortcut(&self, cx: &App) -> bool {
@@ -1496,6 +1684,9 @@ impl MainShell {
     fn clear_busy_banner(&mut self, cx: &mut Context<Self>) {
         if let Some(runtime) = &mut self.runtime {
             runtime.busy_banner = None;
+        }
+        if let Some(session) = self.active_session(cx) {
+            session.update(cx, SessionViewModel::clear_session_busy_error);
         }
         self.sidebar
             .update(cx, |s, cx| s.set_session_busy_banner(None, cx));
@@ -1602,10 +1793,14 @@ impl MainShell {
             SidebarEvent::NewSession if self.active_session(cx).is_none() => {
                 Self::open_workspace_folder_picker(window, cx);
             }
-            SidebarEvent::NewSession => self.start_new_chat(cx),
+            SidebarEvent::NewSession => self.start_new_chat_in_window(window, cx),
             SidebarEvent::NewSessionInWorkspace(ws) => {
                 let canonical = canonicalize_or_keep(ws);
-                if canonical == self.workspace_root {
+                let bridge_alive = self
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|rt| !rt.bridge.is_closed());
+                if canonical == self.workspace_root && bridge_alive {
                     self.start_new_chat(cx);
                 } else if canonical.is_dir() {
                     self.clear_busy_banner(cx);
@@ -1619,9 +1814,14 @@ impl MainShell {
                 }
             }
             SidebarEvent::OpenSession { id, workspace } => {
-                if self
-                    .active_session(cx)
-                    .is_some_and(|s| s.read(cx).model.session_id == Some(id))
+                let bridge_alive = self
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|rt| !rt.bridge.is_closed());
+                if bridge_alive
+                    && self
+                        .active_session(cx)
+                        .is_some_and(|s| s.read(cx).model.session_id == Some(id))
                 {
                     return;
                 }
@@ -1652,11 +1852,29 @@ impl MainShell {
 
                 if let Some(ws) = target_workspace {
                     let canonical = canonicalize_or_keep(ws);
-                    if canonical != self.workspace_root && canonical.is_dir() {
+                    if !canonical.is_dir() {
+                        // Never silently resume a session from a deleted/moved project inside
+                        // another workspace's sandbox and NativeHost.
+                        let msg = format!(
+                            "Cannot open session: project folder not found ({})",
+                            canonical.display()
+                        );
+                        self.sidebar.update(cx, |s, cx| {
+                            s.set_session_busy_banner(Some((id, msg.clone())), cx);
+                        });
+                        self.push_active_notice(msg, true, cx);
+                        return;
+                    }
+                    if canonical != self.workspace_root || !bridge_alive {
                         self.clear_busy_banner(cx);
                         self.switch_workspace(canonical, Some(id), window, cx);
                         return;
                     }
+                } else if !bridge_alive {
+                    // Unbound landing window clicking a legacy session with no recorded workspace:
+                    // prompt the user to pick a project folder instead of silently dropping it.
+                    Self::open_workspace_folder_picker(window, cx);
+                    return;
                 }
 
                 self.clear_busy_banner(cx);
@@ -1892,8 +2110,13 @@ impl MainShell {
                 | UiCommand::Steer { text, attachments } = &cmd
                     && let Some(session) = self.active_session(cx)
                 {
+                    let is_prompt = matches!(cmd, UiCommand::Prompt { .. });
                     session.update(cx, |vm, cx| {
                         let _ = vm.submit_user_prompt(text.clone(), attachments, cx);
+                        if is_prompt && !vm.model.is_busy {
+                            vm.model.is_busy = true;
+                            vm.model.recompute_tab_status();
+                        }
                     });
                 }
                 self.send_to_active_bridge(cmd, cx);
@@ -2303,7 +2526,9 @@ impl MainShell {
         }
 
         if key == "tab" && mods.shift && !mods.platform && !mods.control && !mods.alt {
-            if self.app_state.read(cx).active_modal.is_none() {
+            if self.app_state.read(cx).active_modal.is_none()
+                && !self.is_secondary_editor_focused(window, cx)
+            {
                 cx.stop_propagation();
                 self.cycle_policy_mode(cx);
             }
@@ -2512,7 +2737,7 @@ impl Render for MainShell {
                     if this.active_session(cx).is_none() {
                         Self::open_workspace_folder_picker(window, cx);
                     } else {
-                        this.start_new_chat(cx);
+                        this.start_new_chat_in_window(window, cx);
                     }
                 }
             }))
@@ -2830,8 +3055,7 @@ mod tests {
 
         let all_bridges = captured_bridges
             .lock()
-            .map(|list| list.clone())
-            .unwrap_or_default();
+            .map_or_else(|_| Vec::new(), |list| list.clone());
         assert_eq!(all_bridges.len(), 2);
         for bridge in &all_bridges {
             assert!(
@@ -2842,9 +3066,9 @@ mod tests {
 
         shell.update(vcx, |s, _cx| {
             for bridge in &all_bridges {
-                s.track_closing_bridge(bridge.clone());
+                s.track_closing_bridge(bridge.clone().into_shutdown_handle());
             }
-            assert!(s.closing_bridges.is_empty());
+            assert_eq!(s.closing_bridges.len(), 0);
         });
     }
 
@@ -2875,7 +3099,14 @@ mod tests {
 
     #[gpui::test]
     fn narrow_window_keeps_composer_controls_visible_with_both_panels(cx: &mut TestAppContext) {
-        let TestShellFixture { rt, shell, vcx, .. } = setup_test_shell(cx).unwrap();
+        let TestShellFixture {
+            _ws,
+            _session_dir,
+            rt,
+            shell,
+            vcx,
+            ..
+        } = setup_test_shell(cx).unwrap();
         vcx.simulate_resize(size(
             px(metrics::WINDOW_MIN_WIDTH),
             px(metrics::WINDOW_MIN_HEIGHT),
@@ -2904,7 +3135,14 @@ mod tests {
     #[gpui::test]
     fn composer_footer_keeps_long_names_separate_from_clickable_usage(cx: &mut TestAppContext) {
         let fixture = setup_test_shell(cx).unwrap();
-        let TestShellFixture { rt, shell, vcx, .. } = fixture;
+        let TestShellFixture {
+            _ws,
+            _session_dir,
+            rt,
+            shell,
+            vcx,
+            ..
+        } = fixture;
         vcx.simulate_resize(size(
             px(metrics::WINDOW_MIN_WIDTH),
             px(metrics::WINDOW_MIN_HEIGHT),
@@ -2953,7 +3191,14 @@ mod tests {
 
     #[gpui::test]
     fn composer_popover_turn_hover_and_settings_scroll_are_independent(cx: &mut TestAppContext) {
-        let TestShellFixture { rt, shell, vcx, .. } = setup_test_shell(cx).unwrap();
+        let TestShellFixture {
+            _ws,
+            _session_dir,
+            rt,
+            shell,
+            vcx,
+            ..
+        } = setup_test_shell(cx).unwrap();
         wait_until(vcx, "session ready", |vcx| {
             shell.read_with(vcx, |s, cx| {
                 s.active_session(cx)
@@ -3037,7 +3282,14 @@ mod tests {
         let Some(fixture) = setup_test_shell(cx) else {
             return;
         };
-        let TestShellFixture { rt, shell, vcx, .. } = fixture;
+        let TestShellFixture {
+            _ws,
+            _session_dir,
+            rt,
+            shell,
+            vcx,
+            ..
+        } = fixture;
 
         wait_until(vcx, "configured session opened", |vcx| {
             shell.read_with(vcx, |s, cx| {
@@ -3121,7 +3373,14 @@ mod tests {
         let Some(fixture) = setup_test_shell(cx) else {
             return;
         };
-        let TestShellFixture { rt, shell, vcx, .. } = fixture;
+        let TestShellFixture {
+            _ws,
+            _session_dir,
+            rt,
+            shell,
+            vcx,
+            ..
+        } = fixture;
 
         wait_until(vcx, "configured session opened", |vcx| {
             shell.read_with(vcx, |s, cx| {
@@ -3215,7 +3474,14 @@ mod tests {
         let Some(fixture) = setup_test_shell(cx) else {
             return;
         };
-        let TestShellFixture { rt, shell, vcx, .. } = fixture;
+        let TestShellFixture {
+            _ws,
+            _session_dir,
+            rt,
+            shell,
+            vcx,
+            ..
+        } = fixture;
 
         let prefs_dir = tempdir();
         assert!(prefs_dir.is_ok(), "failed to create preferences tempdir");
@@ -3243,9 +3509,7 @@ mod tests {
         });
 
         wait_until(vcx, "notifications_enabled=false persisted to disk", |_| {
-            load_preferences(&prefs_path)
-                .ok()
-                .is_some_and(|prefs| !prefs.notifications_enabled)
+            load_preferences(&prefs_path).is_ok_and(|prefs| !prefs.notifications_enabled)
         });
 
         shell.update(vcx, |s, cx| {
@@ -3256,9 +3520,7 @@ mod tests {
         });
 
         wait_until(vcx, "notifications_enabled=true persisted to disk", |_| {
-            load_preferences(&prefs_path)
-                .ok()
-                .is_some_and(|prefs| prefs.notifications_enabled)
+            load_preferences(&prefs_path).is_ok_and(|prefs| prefs.notifications_enabled)
         });
 
         // Verify sidebar workspace collapse toggles persist cleanly to disk via AppState observer.
@@ -3271,9 +3533,8 @@ mod tests {
 
         let collapsed_for_check = collapsed_ws.clone();
         wait_until(vcx, "collapsed_workspaces persisted to disk", |_| {
-            load_preferences(&prefs_path).ok().is_some_and(|prefs| {
-                prefs.collapsed_workspaces == vec![collapsed_for_check.clone()]
-            })
+            load_preferences(&prefs_path)
+                .is_ok_and(|prefs| prefs.collapsed_workspaces == vec![collapsed_for_check.clone()])
         });
 
         shell.update(vcx, |s, cx| {
@@ -3287,8 +3548,7 @@ mod tests {
             "expanded collapsed_workspaces persisted to disk",
             |_| {
                 load_preferences(&prefs_path)
-                    .ok()
-                    .is_some_and(|prefs| prefs.collapsed_workspaces.is_empty())
+                    .is_ok_and(|prefs| prefs.collapsed_workspaces.is_empty())
             },
         );
 

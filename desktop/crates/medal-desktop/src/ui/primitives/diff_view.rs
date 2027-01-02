@@ -51,11 +51,15 @@ pub struct ParsedDiff {
 
 /// Return `true` if `text` resembles a standard unified diff snippet.
 pub fn looks_like_unified_diff(text: &str) -> bool {
-    for line in text.lines().take(60) {
-        if line.starts_with("@@ ")
-            || line.starts_with("--- ")
-            || line.starts_with("+++ ")
-            || line.starts_with("diff --git")
+    let mut lines = text.lines().take(60).peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with("diff --git ") || parse_hunk_header(line).is_some() {
+            return true;
+        }
+        if (line.starts_with("--- ") || line.starts_with("---\t"))
+            && lines
+                .peek()
+                .is_some_and(|next| next.starts_with("+++ ") || next.starts_with("+++\t"))
         {
             return true;
         }
@@ -81,7 +85,7 @@ pub fn compute_unified_diff(path: &str, old: &str, new: &str) -> String {
 pub fn parse_hunk_header(header: &str) -> Option<(usize, usize, usize, usize)> {
     let rest = header.strip_prefix("@@ -")?;
     let (old_part, after_old) = rest.split_once(' ')?;
-    let new_part = after_old.strip_prefix('+')?.split_whitespace().next()?;
+    let (new_part, _) = after_old.strip_prefix('+')?.split_once(" @@")?;
     let (old_start, old_count) = match old_part.split_once(',') {
         Some((start, count)) => (start.parse().ok()?, count.parse().ok()?),
         None => (old_part.parse().ok()?, 1),
@@ -417,9 +421,9 @@ impl HunkCursor {
 /// Parse `diff_text` into dual-gutter, word-diff-annotated [`ParsedDiff`] lines bounded by
 /// optional `max_lines`.
 pub fn parse_unified_diff(diff_text: &str, max_lines: Option<usize>) -> ParsedDiff {
-    let (total_lines, Some(max_no)) = diff_stats(diff_text) else {
-        let (total, _) = diff_stats(diff_text);
-        return parse_plain_diff(diff_text, total, max_lines);
+    let (total_lines, max_no_opt) = diff_stats(diff_text);
+    let Some(max_no) = max_no_opt else {
+        return parse_plain_diff(diff_text, total_lines, max_lines);
     };
 
     let limit = max_lines.unwrap_or(total_lines);
@@ -764,8 +768,8 @@ fn render_diff_content_row(
 
     row.child(
         div()
-            .flex_1()
-            .min_w_0()
+            .flex_shrink_0()
+            .whitespace_nowrap()
             .pr(MedalTheme::space_3())
             .child(body),
     )
@@ -814,7 +818,7 @@ mod tests {
     #[test]
     fn computes_unified_diff_and_returns_empty_when_unchanged() {
         let identical = compute_unified_diff("src/lib.rs", "let a = 1;\n", "let a = 1;\n");
-        assert!(identical.is_empty());
+        assert_eq!(identical, "");
 
         let diff = compute_unified_diff(
             "src/lib.rs",
@@ -846,8 +850,8 @@ mod tests {
         assert_eq!(added.old_line, None);
         assert_eq!(added.new_line, Some(2));
 
-        assert!(!removed.word_highlights.is_empty());
-        assert!(!added.word_highlights.is_empty());
+        assert_ne!(removed.word_highlights, Vec::<Range<usize>>::new());
+        assert_ne!(added.word_highlights, Vec::<Range<usize>>::new());
         let del_word = &removed.text[removed.word_highlights[0].clone()];
         let add_word = &added.text[added.word_highlights[0].clone()];
         assert!(del_word.contains("old_user"));
@@ -906,13 +910,13 @@ mod tests {
         let long_old = "word ".repeat(140);
         let long_new = format!("{}changed", "word ".repeat(140));
         let (del_line, add_line) = compute_word_diff_pair(&long_old, &long_new, 1, 1);
-        assert!(del_line.word_highlights.is_empty());
-        assert!(add_line.word_highlights.is_empty());
+        assert_eq!(del_line.word_highlights, Vec::<Range<usize>>::new());
+        assert_eq!(add_line.word_highlights, Vec::<Range<usize>>::new());
 
         let (cjk_del, cjk_add) = compute_word_diff_pair("\t你好 旧世界", "\t你好 新世界", 5, 5);
         assert!(cjk_del.text.starts_with("    你好"));
-        assert!(!cjk_del.word_highlights.is_empty());
-        assert!(!cjk_add.word_highlights.is_empty());
+        assert_ne!(cjk_del.word_highlights, Vec::<Range<usize>>::new());
+        assert_ne!(cjk_add.word_highlights, Vec::<Range<usize>>::new());
 
         let theme = MedalTheme::dark();
         let mono = font(MedalTheme::mono_font());

@@ -378,10 +378,12 @@ impl ComposerView {
 
         let compact_input =
             cx.new(|cx| TextEditor::single_line("Optional focus instructions…", cx));
-        let compact_sub = cx.subscribe(&compact_input, |this, _, event, cx| {
-            if matches!(event, TextEditorEvent::Submit) {
-                this.trigger_compact(cx);
+        let compact_sub = cx.subscribe(&compact_input, |this, _, event, cx| match event {
+            TextEditorEvent::Submit => this.trigger_compact(cx),
+            TextEditorEvent::Cancel => {
+                let _ = this.close_context(cx);
             }
+            _ => {}
         });
         let mut view = Self {
             context_open: false,
@@ -659,8 +661,17 @@ impl ComposerView {
         }
     }
 
-    fn refresh_at_popup(&mut self, cx: &mut Context<Self>) {
+    /// Recompute `@path` popup matches against the current workspace index.
+    pub fn refresh_at_popup(&mut self, cx: &mut Context<Self>) {
         if self.editor.read(cx).is_composing() {
+            // Dismiss any open popup when IME composition starts so stale byte ranges cannot
+            // overwrite preedit text out from under AppKit.
+            if self.at_popup.read(cx).is_open() {
+                self.at_popup.update(cx, |popup, cx| {
+                    popup.dismiss();
+                    cx.notify();
+                });
+            }
             return;
         }
 
@@ -1583,7 +1594,7 @@ fn attachment_chip_meta(draft: &AttachmentDraft) -> (&'static str, BadgeTone, Op
             ..
         } => {
             let size = byte_len.map(format_byte_size);
-            if mime_type.as_deref() == Some("inode/directory") || path.is_dir() {
+            if mime_type.as_deref() == Some("inode/directory") {
                 return ("DIR", BadgeTone::Accent, None);
             }
             if draft.is_image() {
@@ -1841,7 +1852,7 @@ mod tests {
         composer.read_with(vcx, |view, cx| {
             assert_eq!(view.editor().read(cx).text(), "");
         });
-        session.read_with(vcx, |s, _| assert!(s.attachments.is_empty()));
+        session.read_with(vcx, |s, _| assert_eq!(s.attachments, Vec::new()));
 
         session.update(vcx, |s, cx| {
             s.model.is_busy = true;

@@ -81,8 +81,25 @@ pub(super) fn render_terminal_tab(
     let restart =
         state.shell_error.is_some() || state.shell.as_ref().is_some_and(|t| t.read(cx).exited);
     let mut panel = div().size_full().flex().flex_col().overflow_hidden();
+    let mut header_bar = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(MedalTheme::space_2())
+        .px(MedalTheme::space_3())
+        .py(px(4.0))
+        .border_b_1()
+        .border_color(theme.border_subtle)
+        .child(
+            div()
+                .text_size(MedalTheme::text_xs())
+                .text_color(theme.text_muted)
+                .child("Local host shell · runs outside Medal OS sandbox"),
+        );
     if restart {
-        panel = panel.child(
+        header_bar = header_bar.child(
             chrome::button(
                 "shell-new",
                 "New shell",
@@ -91,12 +108,12 @@ pub(super) fn render_terminal_tab(
                 theme,
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.terminal_state.shell = None;
-                this.terminal_state.shell_error = None;
+                this.close_terminal(cx);
                 cx.notify();
             })),
         );
     }
+    panel = panel.child(header_bar);
     let terminal = state.shell.clone();
     let error = state.shell_error.clone();
     let model = &view.session().read(cx).model;

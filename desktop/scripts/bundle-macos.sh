@@ -84,7 +84,9 @@ cleanup() {
     rm -rf "$TMP_DIR"
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 need_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -181,19 +183,7 @@ if [ -z "$VERSION" ]; then
   exit 1
 fi
 
-BUILD="${MEDAL_BUNDLE_BUILD:-}"
-if [ -z "$BUILD" ]; then
-  if command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || true)"
-  else
-    GIT_SHA=""
-  fi
-  if [ -n "$GIT_SHA" ]; then
-    BUILD="${VERSION}+${GIT_SHA}"
-  else
-    BUILD="$VERSION"
-  fi
-fi
+BUILD="${MEDAL_BUNDLE_BUILD:-$VERSION}"
 
 TARGET_DIR="${CARGO_TARGET_DIR:-${DESKTOP_DIR}/target}"
 BINARY_PATH="${TARGET_DIR}/${PROFILE}/medal-desktop"
@@ -247,17 +237,34 @@ chmod 755 "${MACOS_DIR}/medal-desktop"
 printf 'APPL????' > "${CONTENTS_DIR}/PkgInfo"
 render_plist "$PLIST_TMPL" "${CONTENTS_DIR}/Info.plist" "$VERSION" "$BUILD"
 
+ICON_GENERATED=0
 ICON_SRC="${REPO_ROOT}/docs/assets/icon.png"
 if [ ! -f "$ICON_SRC" ]; then
   printf 'warning: icon source not found at %s; skipping Medal.icns generation\n' "$ICON_SRC" >&2
 elif command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   ensure_tmp_dir
-  if ! generate_icns; then
+  if generate_icns; then
+    ICON_GENERATED=1
+  else
     printf 'warning: failed to generate Medal.icns via sips/iconutil; continuing without app icon\n' >&2
     rm -f "${RESOURCES_DIR}/Medal.icns"
   fi
 else
   printf 'warning: sips or iconutil not available; skipping Medal.icns generation\n' >&2
+fi
+
+if [ "$ICON_GENERATED" -eq 0 ]; then
+  awk '
+    /<key>CFBundleIconFile<\/key>/ { skip_next = 1; next }
+    skip_next { skip_next = 0; next }
+    { print }
+  ' "${CONTENTS_DIR}/Info.plist" > "${CONTENTS_DIR}/Info.plist.tmp"
+  mv "${CONTENTS_DIR}/Info.plist.tmp" "${CONTENTS_DIR}/Info.plist"
+fi
+
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || \
+    printf 'warning: ad-hoc codesign failed; continuing unsigned\n' >&2
 fi
 
 DMG_PATH=""

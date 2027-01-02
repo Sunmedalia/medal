@@ -439,8 +439,11 @@ impl<'a> MarkdownAstBuilder<'a> {
             Event::Text(text) => self.on_text(&text),
             Event::Code(code) => self.on_code(&code),
             Event::TaskListMarker(checked) => {
-                if let Some(Container::Item { task_checked, .. }) = self.stack.last_mut() {
-                    *task_checked = Some(checked);
+                for container in self.stack.iter_mut().rev() {
+                    if let Container::Item { task_checked, .. } = container {
+                        *task_checked = Some(checked);
+                        break;
+                    }
                 }
             }
             Event::SoftBreak => {
@@ -469,6 +472,7 @@ impl<'a> MarkdownAstBuilder<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn on_start(&mut self, tag: Tag<'_>) {
         match tag {
             Tag::Heading { level, .. } => {
@@ -482,9 +486,24 @@ impl<'a> MarkdownAstBuilder<'a> {
                 self.flush_item_inline();
                 self.stack.push(Container::Paragraph(Vec::new()));
             }
-            Tag::BlockQuote(_) => {
+            Tag::BlockQuote(kind) => {
                 self.flush_item_inline();
-                self.stack.push(Container::BlockQuote(Vec::new()));
+                let mut blocks = Vec::new();
+                if let Some(alert) = kind {
+                    let label = match alert {
+                        pulldown_cmark::BlockQuoteKind::Note => "Note",
+                        pulldown_cmark::BlockQuoteKind::Tip => "Tip",
+                        pulldown_cmark::BlockQuoteKind::Important => "Important",
+                        pulldown_cmark::BlockQuoteKind::Warning => "Warning",
+                        pulldown_cmark::BlockQuoteKind::Caution => "Caution",
+                    };
+                    blocks.push(MarkdownBlock::Paragraph(vec![InlineSpan {
+                        text: label.to_owned(),
+                        style: InlineStyle::default().with_bold(),
+                        link_url: None,
+                    }]));
+                }
+                self.stack.push(Container::BlockQuote(blocks));
             }
             Tag::CodeBlock(kind) => {
                 self.flush_item_inline();
@@ -646,7 +665,7 @@ impl<'a> MarkdownAstBuilder<'a> {
             }
             TagEnd::CodeBlock => {
                 if let Some(Container::CodeBlock { lang, code }) = self.stack.pop() {
-                    let highlighted = syntax::highlight_code_to_runs(
+                    let highlighted = syntax::highlight_code_to_runs_cached(
                         &code,
                         &lang,
                         self.theme.is_dark,
@@ -707,7 +726,9 @@ impl<'a> MarkdownAstBuilder<'a> {
                     } else {
                         format!("[image: {trimmed}]")
                     };
-                    let link = (!url.trim().is_empty()).then_some(url);
+                    let link = self
+                        .active_link()
+                        .or_else(|| (!url.trim().is_empty()).then_some(url));
                     self.push_inline_span(&label, self.current_style(), link);
                 }
             }
@@ -874,7 +895,7 @@ fn build_inline_runs(
             run_font.style = FontStyle::Italic;
         }
 
-        let is_link = span.link_url.is_some();
+        let is_link = span.link_url.as_deref().is_some_and(is_allowed_link_url);
         let color = if is_link {
             theme.info
         } else if span.style.is_code() {
@@ -905,7 +926,9 @@ fn build_inline_runs(
             strikethrough,
         });
 
-        if let Some(url) = &span.link_url {
+        if let Some(url) = &span.link_url
+            && is_allowed_link_url(url)
+        {
             link_ranges.push(start..end);
             link_urls.push(url.clone());
         }
@@ -917,6 +940,12 @@ fn build_inline_runs(
         link_ranges,
         link_urls,
     }
+}
+
+fn is_allowed_link_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
 }
 
 fn child_element_id(parent: &ElementId, suffix: impl Into<SharedString>) -> ElementId {
@@ -942,11 +971,9 @@ fn render_inline_spans(
     InteractiveText::new(id, styled)
         .on_click(built.link_ranges, move |range_ix, _window, cx| {
             if let Some(url) = urls.get(range_ix)
-                && (url.starts_with("http://")
-                    || url.starts_with("https://")
-                    || url.starts_with("mailto:"))
+                && is_allowed_link_url(url)
             {
-                cx.open_url(url);
+                cx.open_url(url.trim());
             }
         })
         .into_any_element()
@@ -1048,6 +1075,18 @@ pub fn render_selectable_plain_text(
     container.into_any_element()
 }
 
+/// Render actively streaming Markdown without inserting transient prefixes into the global
+/// document LRU cache (preventing streaming tokens from evicting committed historical messages).
+pub fn render_streaming_markdown_blocks(
+    id: impl Into<ElementId>,
+    markdown: &str,
+    theme: &MedalTheme,
+) -> AnyElement {
+    let root_id: ElementId = id.into();
+    let parsed = parse_markdown(markdown, theme);
+    render_parsed_markdown_root(&root_id, &parsed, theme, None)
+}
+
 /// Render cached Markdown blocks into bare-GPUI elements with built-in 1-click clipboard copy on
 /// fenced code blocks.
 pub fn render_markdown_blocks(
@@ -1068,6 +1107,15 @@ pub fn render_markdown_blocks_with_copy(
 ) -> AnyElement {
     let root_id: ElementId = id.into();
     let parsed = parse_markdown_cached(markdown, theme);
+    render_parsed_markdown_root(&root_id, &parsed, theme, on_copy_code)
+}
+
+fn render_parsed_markdown_root(
+    root_id: &ElementId,
+    parsed: &ParsedMarkdown,
+    theme: &MedalTheme,
+    on_copy_code: Option<&CopyCodeHandler>,
+) -> AnyElement {
     let mut root = div()
         .id(root_id.clone())
         .w_full()
@@ -1079,7 +1127,7 @@ pub fn render_markdown_blocks_with_copy(
         .text_color(theme.text_primary);
 
     for (idx, block) in parsed.blocks.iter().enumerate() {
-        let block_id = child_element_id(&root_id, format!("blk-{idx}"));
+        let block_id = child_element_id(root_id, format!("blk-{idx}"));
         root = root.child(render_block(&block_id, block, 0, theme, on_copy_code));
     }
 
@@ -1340,7 +1388,7 @@ fn render_code_block(
                         .child(SharedString::from(format!("{line_no:>gutter_digits$}"))),
                 );
             }
-            row = row.child(div().flex_1().min_w_0().child(content_el));
+            row = row.child(div().flex_shrink_0().whitespace_nowrap().child(content_el));
             body = body.child(row);
         }
     }
@@ -1663,7 +1711,7 @@ Hello **bold**, *italic*, ~~strike~~, `code()`, and [Medal](https://example.com)
         assert_eq!(lang, "rust");
         assert!(code.contains('\t'), "raw copy payload must keep tabs");
         assert_eq!(highlighted.len(), 3);
-        assert!(!highlighted[0].highlights.is_empty());
+        assert_ne!(highlighted[0].highlights, Vec::new());
         assert!(highlighted[1].text.starts_with("    println!"));
     }
 

@@ -24,7 +24,8 @@ use medal_bootstrap::attachments::{
 };
 use medal_bootstrap::auth::default_auth_path;
 use medal_bootstrap::catalog_cache::{
-    default_catalog_cache_path, default_medal_home, load_catalog_with_diagnostic,
+    default_catalog_cache_path, default_medal_home, fetch_and_cache_catalog,
+    load_catalog_with_diagnostic,
 };
 use medal_bootstrap::client::{Client, Launch, NativeHost};
 use medal_bootstrap::config::{
@@ -42,7 +43,8 @@ use medal_provider::{
     probe_provider_connection,
 };
 use medal_tools::multimodal::{MAX_IPYNB_BYTES, parse_ipynb_notebook};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::runtime::TokioRuntime;
@@ -65,6 +67,42 @@ const MAX_ATTACHED_TOTAL_TEXT_BYTES: usize = 256 * 1024;
 const MAX_ATTACHED_DIR_ENTRIES: usize = 200;
 const MAX_ATTACHED_MEDIA_BYTES: usize = 16 * 1024 * 1024;
 
+/// Lightweight shutdown tracker that does not retain the [`BridgeEvent`] channel receiver.
+///
+/// Storing this handle while a session bridge winds down ensures `event_tx` never blocks on a
+/// full bounded buffer with zero readers.
+#[derive(Debug, Clone)]
+pub struct BridgeShutdownHandle {
+    shutdown_tx: watch::Sender<bool>,
+    closed_rx: watch::Receiver<bool>,
+}
+
+impl BridgeShutdownHandle {
+    /// Return `true` once the background bridge actor has released its session lock and exited.
+    pub fn is_closed(&self) -> bool {
+        *self.closed_rx.borrow()
+    }
+
+    /// Re-signal non-blocking shutdown.
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Wait until the background bridge actor finishes shutting down.
+    pub async fn shutdown_and_wait(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let mut rx = self.closed_rx.clone();
+        let _ = rx.wait_for(|&closed| closed).await;
+    }
+}
+
+struct ClosedGuard(watch::Sender<bool>);
+impl Drop for ClosedGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 /// Handle owned by GPUI views to drive a background [`Client`] session actor.
 ///
 /// Commands are dispatched over a bounded Tokio `mpsc` channel, while events arrive over an
@@ -73,6 +111,8 @@ const MAX_ATTACHED_MEDIA_BYTES: usize = 16 * 1024 * 1024;
 pub struct SessionBridgeHandle {
     cmd_tx: mpsc::Sender<UiCommand>,
     event_rx: async_channel::Receiver<BridgeEvent>,
+    shutdown_tx: watch::Sender<bool>,
+    closed_rx: watch::Receiver<bool>,
 }
 
 impl SessionBridgeHandle {
@@ -103,22 +143,31 @@ impl SessionBridgeHandle {
 
     /// Return `true` when the background bridge actor has terminated.
     pub fn is_closed(&self) -> bool {
-        self.cmd_tx.is_closed()
+        *self.closed_rx.borrow() || self.cmd_tx.is_closed()
     }
 
-    /// Best-effort non-blocking shutdown request (for synchronous UI tab close handlers).
+    /// Best-effort non-blocking shutdown request (succeeds even when `cmd_tx` is full).
     pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
         let _ = self.cmd_tx.try_send(UiCommand::Shutdown);
     }
 
-    /// Request graceful shutdown and wait until [`BridgeEvent::BridgeClosed`] is observed.
-    pub async fn shutdown_and_wait(&self) {
-        let _ = self.cmd_tx.send(UiCommand::Shutdown).await;
-        while let Ok(event) = self.event_rx.recv().await {
-            if matches!(event, BridgeEvent::BridgeClosed) {
-                break;
-            }
+    /// Request graceful shutdown, immediately drop `event_rx` so the actor cannot stall on a
+    /// full event channel, and return a lightweight [`BridgeShutdownHandle`] for quit awaiting.
+    pub fn into_shutdown_handle(self) -> BridgeShutdownHandle {
+        self.request_shutdown();
+        BridgeShutdownHandle {
+            shutdown_tx: self.shutdown_tx,
+            closed_rx: self.closed_rx,
         }
+    }
+
+    /// Request graceful shutdown and wait until the bridge actor exits and releases its lock.
+    pub async fn shutdown_and_wait(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.cmd_tx.try_send(UiCommand::Shutdown);
+        let mut rx = self.closed_rx.clone();
+        let _ = rx.wait_for(|&closed| closed).await;
     }
 }
 
@@ -216,13 +265,25 @@ pub fn spawn_session_bridge(
 ) -> SessionBridgeHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
     let (event_tx, event_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (closed_tx, closed_rx) = watch::channel(false);
 
     drop(rt.spawn(async move {
+        let _closed_guard = ClosedGuard(closed_tx);
+        if *shutdown_rx.borrow() {
+            let _ = event_tx.try_send(BridgeEvent::BridgeClosed);
+            return;
+        }
         let ws_for_load = workspace_root.clone();
         let loaded = tokio::task::spawn_blocking(move || build_desktop_launch(&ws_for_load, false))
             .await
             .map_err(|err| CliError::Config(format!("launch preparation task failed: {err}")))
             .and_then(|res| res);
+
+        if *shutdown_rx.borrow() {
+            let _ = event_tx.try_send(BridgeEvent::BridgeClosed);
+            return;
+        }
 
         match loaded {
             Ok((launch, startup_warnings)) => {
@@ -233,23 +294,27 @@ pub fn spawn_session_bridge(
                     startup_warnings,
                     strategy,
                     cmd_rx,
+                    shutdown_rx,
                     event_tx,
                 ))
                 .await;
             }
             Err(err) => {
-                let _ = event_tx
-                    .send(BridgeEvent::Notice {
-                        text: format!("Failed to load Medal configuration: {err}"),
-                        is_error: true,
-                    })
-                    .await;
-                let _ = event_tx.send(BridgeEvent::BridgeClosed).await;
+                let _ = event_tx.try_send(BridgeEvent::Notice {
+                    text: format!("Failed to load Medal configuration: {err}"),
+                    is_error: true,
+                });
+                let _ = event_tx.try_send(BridgeEvent::BridgeClosed);
             }
         }
     }));
 
-    SessionBridgeHandle { cmd_tx, event_rx }
+    SessionBridgeHandle {
+        cmd_tx,
+        event_rx,
+        shutdown_tx,
+        closed_rx,
+    }
 }
 
 /// Spawn a background session bridge actor with an explicit [`Launch`] bundle.
@@ -263,6 +328,8 @@ pub fn spawn_session_bridge_with_launch(
 ) -> SessionBridgeHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
     let (event_tx, event_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (closed_tx, closed_rx) = watch::channel(false);
 
     let strategy = LaunchStrategy::Custom {
         template_config: Box::new(launch.config.clone()),
@@ -272,18 +339,25 @@ pub fn spawn_session_bridge_with_launch(
     };
 
     drop(rt.spawn(async move {
+        let _closed_guard = ClosedGuard(closed_tx);
         Box::pin(run_bridge_actor(
             launch,
             resume,
             Vec::new(),
             strategy,
             cmd_rx,
+            shutdown_rx,
             event_tx,
         ))
         .await;
     }));
 
-    SessionBridgeHandle { cmd_tx, event_rx }
+    SessionBridgeHandle {
+        cmd_tx,
+        event_rx,
+        shutdown_tx,
+        closed_rx,
+    }
 }
 
 /// Collect live model picker candidates with auth readiness & badges from a running [`NativeHost`].
@@ -437,8 +511,7 @@ fn catalog_choice_from_entry(
 /// Collect redacted provider credential summaries from a running [`NativeHost`].
 pub fn collect_auth_summaries(host: &NativeHost) -> Vec<ProviderAuthSummary> {
     host.auth_store()
-        .map(collect_auth_summaries_from_store)
-        .unwrap_or_default()
+        .map_or_else(Vec::new, collect_auth_summaries_from_store)
 }
 
 /// Collect redacted [`ProviderAuthSummary`] entries from an [`AuthStore`].
@@ -459,7 +532,7 @@ pub fn collect_auth_summaries_from_store(auth: &AuthStore) -> Vec<ProviderAuthSu
 pub fn collect_config_snapshot(host: &NativeHost) -> ConfigSnapshot {
     let cfg = host.config();
     let global = host.global_config();
-    let custom_models = global.map(|g| g.models.clone()).unwrap_or_default();
+    let custom_models = global.map_or_else(BTreeMap::new, |g| g.models.clone());
     let runtime = RuntimePrefsView {
         default_provider: global.and_then(|g| g.provider.clone()),
         default_model: global.and_then(|g| g.model.clone()),
@@ -471,10 +544,12 @@ pub fn collect_config_snapshot(host: &NativeHost) -> ConfigSnapshot {
         strict_read_before_edit: cfg.strict_read_before_edit,
         synthesize_on_max_steps: cfg.synthesize_on_max_steps,
         max_tokens: cfg.max_tokens,
+        saved_max_tokens: global.and_then(|g| g.max_tokens),
         max_turn_steps: cfg.max_turn_steps,
         max_subagent_steps: cfg.max_subagent_steps,
         max_turn_duration_secs: cfg.max_turn_duration_secs,
         subagent_timeout_secs: cfg.subagent_timeout_secs,
+        saved_subagent_timeout_secs: global.and_then(|g| g.subagent_timeout_secs),
         max_provider_retries: cfg.max_provider_retries,
         resume: cfg.resume,
     };
@@ -756,14 +831,76 @@ async fn emit_notice(
     .await
 }
 
+#[derive(Default)]
+struct BridgeTasks {
+    git_refresh: Option<JoinHandle<()>>,
+    git_diff: Option<JoinHandle<()>>,
+    pr_create: Option<JoinHandle<()>>,
+    code_review: Option<JoinHandle<()>>,
+    probe: Option<JoinHandle<()>>,
+    approver_test: Option<JoinHandle<()>>,
+    compact: Option<JoinHandle<()>>,
+    models_sync: Option<JoinHandle<()>>,
+}
+
+impl BridgeTasks {
+    fn replace(slot: &mut Option<JoinHandle<()>>, next: JoinHandle<()>) {
+        if let Some(prev) = slot.replace(next) {
+            prev.abort();
+        }
+    }
+
+    fn abort_git_dependent(&mut self) {
+        for slot in [
+            &mut self.git_refresh,
+            &mut self.git_diff,
+            &mut self.pr_create,
+            &mut self.code_review,
+        ] {
+            if let Some(task) = slot.take() {
+                task.abort();
+            }
+        }
+    }
+
+    fn abort_all(&mut self) {
+        self.abort_git_dependent();
+        for slot in [
+            &mut self.probe,
+            &mut self.approver_test,
+            &mut self.compact,
+            &mut self.models_sync,
+        ] {
+            if let Some(task) = slot.take() {
+                task.abort();
+            }
+        }
+    }
+}
+
+enum InternalTaskDone {
+    ModelsDevFetched(Result<ModelCatalog, String>),
+    CodeReviewPromptReady {
+        label: String,
+        result: Result<String, String>,
+    },
+    CompactFinished(Result<AgentEvent, String>),
+}
+
 async fn run_bridge_actor(
     launch: Launch,
     resume: Option<SessionId>,
     startup_warnings: Vec<String>,
     strategy: LaunchStrategy,
     mut cmd_rx: mpsc::Receiver<UiCommand>,
+    mut shutdown_rx: watch::Receiver<bool>,
     event_tx: async_channel::Sender<BridgeEvent>,
 ) {
+    if *shutdown_rx.borrow() {
+        let _ = event_tx.try_send(BridgeEvent::BridgeClosed);
+        return;
+    }
+
     let client_res = match resume {
         Some(session_id) => Box::pin(Client::resume(launch, session_id)).await,
         None => Box::pin(Client::new_session(launch)).await,
@@ -772,29 +909,29 @@ async fn run_bridge_actor(
         Ok(client) => client,
         Err(err) => {
             if let Some(session_id) = extract_session_busy(&err) {
-                let _ = send_event(
-                    &event_tx,
-                    BridgeEvent::SessionBusy {
-                        session_id,
-                        message: format_session_busy_message(session_id),
-                    },
-                )
-                .await;
+                let _ = event_tx.try_send(BridgeEvent::SessionBusy {
+                    session_id,
+                    message: format_session_busy_message(session_id),
+                });
             } else {
-                let _ =
-                    emit_notice(&event_tx, format!("Failed to open session: {err}"), true).await;
+                let _ = event_tx.try_send(BridgeEvent::Notice {
+                    text: format!("Failed to open session: {err}"),
+                    is_error: true,
+                });
             }
-            let _ = send_event(&event_tx, BridgeEvent::BridgeClosed).await;
+            let _ = event_tx.try_send(BridgeEvent::BridgeClosed);
             return;
         }
     };
 
-    if !emit_session_opened(&client, &startup_warnings, &event_tx).await {
+    if *shutdown_rx.borrow() || !emit_session_opened(&client, &startup_warnings, &event_tx).await {
         client.shutdown().await;
+        let _ = event_tx.try_send(BridgeEvent::BridgeClosed);
         return;
     }
 
-    let mut git_refresh = None;
+    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalTaskDone>();
+    let mut tasks = BridgeTasks::default();
     let mut pending = PendingStreamBatch::default();
     let mut coalesce_tick = tokio::time::interval(STREAM_COALESCE_INTERVAL);
     coalesce_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -802,14 +939,20 @@ async fn run_bridge_actor(
         tokio::select! {
             biased;
 
-            maybe_cmd = cmd_rx.recv() => {
-                if !flush_pending(&mut pending, &event_tx).await {
+            _ = shutdown_rx.changed(), if !*shutdown_rx.borrow() => {
+                if *shutdown_rx.borrow() {
                     break;
                 }
+            }
+
+            maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     break;
                 };
                 if matches!(cmd, UiCommand::Shutdown) {
+                    break;
+                }
+                if !flush_pending(&mut pending, &event_tx).await {
                     break;
                 }
                 if !handle_ui_command(
@@ -817,11 +960,21 @@ async fn run_bridge_actor(
                     &mut client,
                     &strategy,
                     &mut pending,
-                    &mut git_refresh,
+                    &mut tasks,
+                    &internal_tx,
                     &event_tx,
                 )
                 .await
                 {
+                    break;
+                }
+            }
+
+            maybe_internal = internal_rx.recv() => {
+                let Some(done) = maybe_internal else {
+                    continue;
+                };
+                if !handle_internal_task_done(done, &mut client, &event_tx).await {
                     break;
                 }
             }
@@ -844,12 +997,64 @@ async fn run_bridge_actor(
         }
     }
 
-    if let Some(task) = git_refresh {
-        task.abort();
+    tasks.abort_all();
+    // Never block on `event_tx.send().await` while tearing down: callers may have already
+    // dropped their pump task (e.g. during `switch_workspace` or window close).
+    if let Some(batch) = pending.take_event() {
+        let _ = event_tx.try_send(batch);
     }
-    let _ = flush_pending(&mut pending, &event_tx).await;
     client.shutdown().await;
-    let _ = send_event(&event_tx, BridgeEvent::BridgeClosed).await;
+    let _ = event_tx.try_send(BridgeEvent::BridgeClosed);
+}
+
+async fn handle_internal_task_done(
+    done: InternalTaskDone,
+    client: &mut Client,
+    event_tx: &async_channel::Sender<BridgeEvent>,
+) -> bool {
+    match done {
+        InternalTaskDone::ModelsDevFetched(Ok(overlay)) => {
+            let count = client.host_mut().apply_models_dev_overlay(overlay);
+            if !send_event(event_tx, BridgeEvent::ModelsDevSynced(Ok(count))).await {
+                return false;
+            }
+            if !emit_catalog_updated(client.host(), event_tx).await {
+                return false;
+            }
+            emit_config_snapshot(client.host(), event_tx).await
+        }
+        InternalTaskDone::ModelsDevFetched(Err(err)) => {
+            send_event(event_tx, BridgeEvent::ModelsDevSynced(Err(err))).await
+        }
+        InternalTaskDone::CodeReviewPromptReady { label, result } => match result {
+            Ok(prompt) => match client.prompt(prompt).await {
+                Ok(()) => send_event(event_tx, BridgeEvent::CodeReviewSubmitted { label }).await,
+                Err(err) => {
+                    emit_notice(
+                        event_tx,
+                        format!("Code review submission failed: {err}"),
+                        true,
+                    )
+                    .await
+                }
+            },
+            Err(err) => emit_notice(event_tx, format!("Code review failed: {err}"), true).await,
+        },
+        InternalTaskDone::CompactFinished(Ok(event)) => {
+            if !send_event(event_tx, BridgeEvent::Agent(event)).await {
+                return false;
+            }
+            if let Ok(status) = client.status().await
+                && !send_event(event_tx, BridgeEvent::StatusUpdated(status)).await
+            {
+                return false;
+            }
+            true
+        }
+        InternalTaskDone::CompactFinished(Err(err)) => {
+            emit_notice(event_tx, format!("Compaction failed: {err}"), true).await
+        }
+    }
 }
 
 async fn handle_agent_event(
@@ -871,10 +1076,7 @@ async fn handle_agent_event(
             }
             pending.turn_id = Some(turn_id);
             pending.text_delta.push_str(&delta);
-            if pending.should_flush_now() && !flush_pending(pending, event_tx).await {
-                return false;
-            }
-            true
+            !pending.should_flush_now() || flush_pending(pending, event_tx).await
         }
         AgentEvent::ModelThinkingDelta { turn_id, delta } => {
             if pending.turn_id.is_some_and(|existing| existing != turn_id)
@@ -888,10 +1090,7 @@ async fn handle_agent_event(
             }
             pending.turn_id = Some(turn_id);
             pending.thinking_delta.push_str(&delta);
-            if pending.should_flush_now() && !flush_pending(pending, event_tx).await {
-                return false;
-            }
-            true
+            !pending.should_flush_now() || flush_pending(pending, event_tx).await
         }
         boundary => {
             if !flush_pending(pending, event_tx).await {
@@ -908,7 +1107,8 @@ async fn handle_ui_command(
     client: &mut Client,
     strategy: &LaunchStrategy,
     pending: &mut PendingStreamBatch,
-    git_refresh: &mut Option<tokio::task::JoinHandle<()>>,
+    tasks: &mut BridgeTasks,
+    internal_tx: &mpsc::UnboundedSender<InternalTaskDone>,
     event_tx: &async_channel::Sender<BridgeEvent>,
 ) -> bool {
     match cmd {
@@ -973,20 +1173,21 @@ async fn handle_ui_command(
             }
             Err(err) => emit_notice(event_tx, format!("Failed to switch model: {err}"), true).await,
         },
-        UiCommand::Compact { instructions } => match client.compact(instructions).await {
-            Ok(event) => {
-                if !send_event(event_tx, BridgeEvent::Agent(event)).await {
-                    return false;
-                }
-                if let Ok(status) = client.status().await
-                    && !send_event(event_tx, BridgeEvent::StatusUpdated(status)).await
-                {
-                    return false;
-                }
-                true
-            }
-            Err(err) => emit_notice(event_tx, format!("Compaction failed: {err}"), true).await,
-        },
+        UiCommand::Compact { instructions } => {
+            let handle = client.handle().clone();
+            let done_tx = internal_tx.clone();
+            BridgeTasks::replace(
+                &mut tasks.compact,
+                tokio::spawn(async move {
+                    let result = handle
+                        .compact_confirmed(instructions)
+                        .await
+                        .map_err(|err| err.to_string());
+                    let _ = done_tx.send(InternalTaskDone::CompactFinished(result));
+                }),
+            );
+            true
+        }
         UiCommand::RenameSession { title } => match client.rename(title).await {
             Ok(Some(renamed)) => {
                 send_event(
@@ -1001,10 +1202,14 @@ async fn handle_ui_command(
             }
         },
         UiCommand::SwitchSession { target } => {
-            handle_switch_session(client, strategy, target, pending, event_tx).await
+            handle_switch_session(client, strategy, target, pending, tasks, event_tx).await
         }
         UiCommand::Fork { target } => match client.fork(target).await {
             Ok(new_head_id) => {
+                tasks.abort_all();
+                if !emit_session_opened(client, &[], event_tx).await {
+                    return false;
+                }
                 if !send_event(
                     event_tx,
                     BridgeEvent::Agent(AgentEvent::SessionForked {
@@ -1014,9 +1219,6 @@ async fn handle_ui_command(
                 )
                 .await
                 {
-                    return false;
-                }
-                if !emit_session_opened(client, &[], event_tx).await {
                     return false;
                 }
                 if let Ok(points) = client.handle().rewind_points().await
@@ -1067,8 +1269,50 @@ async fn handle_ui_command(
                 }
             }
         }
-        UiCommand::RestoreChange { from_turn, index } => {
+        UiCommand::RestoreChange {
+            from_turn,
+            index,
+            expected_path,
+        } => {
             let from = from_turn.max(1);
+            if let (Some(idx), Some(expected)) = (index, expected_path.as_ref()) {
+                match client.changes(from).await {
+                    Ok(current) => {
+                        let actual = idx
+                            .checked_sub(1)
+                            .and_then(|pos| current.rows.get(pos))
+                            .map(|row| &row.change.edit.path);
+                        if actual != Some(expected) {
+                            let summary = report_to_changes_summary(&current);
+                            let _ = send_event(
+                                event_tx,
+                                BridgeEvent::ChangesUpdated {
+                                    from_turn: from,
+                                    summary,
+                                },
+                            )
+                            .await;
+                            return emit_notice(
+                                event_tx,
+                                format!(
+                                    "Restore cancelled: tracked file list changed before restoring '{}'. Please review and retry.",
+                                    expected.display()
+                                ),
+                                true,
+                            )
+                            .await;
+                        }
+                    }
+                    Err(err) => {
+                        return emit_notice(
+                            event_tx,
+                            format!("Failed to verify file before restore: {err}"),
+                            true,
+                        )
+                        .await;
+                    }
+                }
+            }
             match client.restore(from, index).await {
                 Ok(report) => {
                     let restored = report.restored;
@@ -1333,7 +1577,7 @@ async fn handle_ui_command(
             api_key,
             protocol,
         } => {
-            spawn_provider_probe(
+            let task = spawn_provider_probe(
                 client.host(),
                 &provider_id,
                 base_url.as_deref(),
@@ -1341,6 +1585,7 @@ async fn handle_ui_command(
                 protocol,
                 event_tx.clone(),
             );
+            BridgeTasks::replace(&mut tasks.probe, task);
             true
         }
         UiCommand::AddPermissionRule { rule } => {
@@ -1473,7 +1718,8 @@ async fn handle_ui_command(
             }
         }
         UiCommand::TestApprover { target } => {
-            spawn_approver_test(client.host(), *target, event_tx.clone());
+            let task = spawn_approver_test(client.host(), *target, event_tx.clone());
+            BridgeTasks::replace(&mut tasks.approver_test, task);
             true
         }
         UiCommand::UpsertCustomModel { id, config } => {
@@ -1549,20 +1795,20 @@ async fn handle_ui_command(
                 }
             }
         }
-        UiCommand::SyncModelsDev => match Box::pin(client.host_mut().sync_models_dev()).await {
-            Ok(count) => {
-                if !send_event(event_tx, BridgeEvent::ModelsDevSynced(Ok(count))).await {
-                    return false;
-                }
-                if !emit_catalog_updated(client.host(), event_tx).await {
-                    return false;
-                }
-                emit_config_snapshot(client.host(), event_tx).await
-            }
-            Err(err) => {
-                send_event(event_tx, BridgeEvent::ModelsDevSynced(Err(err.to_string()))).await
-            }
-        },
+        UiCommand::SyncModelsDev => {
+            let cache_path = client.host().config().cache_path.clone();
+            let done_tx = internal_tx.clone();
+            BridgeTasks::replace(
+                &mut tasks.models_sync,
+                tokio::spawn(async move {
+                    let result = fetch_and_cache_catalog(&cache_path)
+                        .await
+                        .map_err(|err| err.to_string());
+                    let _ = done_tx.send(InternalTaskDone::ModelsDevFetched(result));
+                }),
+            );
+            true
+        }
         UiCommand::SaveRuntimePreferences { patch } => {
             match Box::pin(client.host_mut().save_runtime_preferences(*patch)).await {
                 Ok(message) => {
@@ -1589,86 +1835,102 @@ async fn handle_ui_command(
                 }
             }
         }
-        UiCommand::RefreshGitOverview | UiCommand::SwitchGitBranch { .. } => {
-            // A pending GitHub lookup may still hold a snapshot of the previous branch.
-            if let Some(task) = git_refresh.take() {
-                task.abort();
-            }
+        UiCommand::RefreshGitOverview => {
             let ws = client.host().workspace_root().to_path_buf();
-            let switched = if let UiCommand::SwitchGitBranch { name, create } = cmd {
-                let result = git_ops::switch_local_branch(&ws, name, create).await;
-                let switched = result.is_ok();
-                if !send_event(event_tx, BridgeEvent::GitBranchFinished(result)).await {
-                    return false;
-                }
-                switched
-            } else {
-                false
-            };
             let tx = event_tx.clone();
-            *git_refresh = Some(tokio::spawn(async move {
-                if !switched {
+            BridgeTasks::replace(
+                &mut tasks.git_refresh,
+                tokio::spawn(async move {
                     let overview = git_ops::local_overview(&ws).await;
                     let has_git = overview.is_git_repo;
                     if !send_event(&tx, BridgeEvent::GitOverviewUpdated(overview)).await || !has_git
                     {
                         return;
                     }
-                }
-                let pr = git_ops::query_github_pr(&ws).await;
-                let _ = tx.send(BridgeEvent::GitPrUpdated(pr)).await;
-            }));
+                    let pr = git_ops::query_github_pr(&ws).await;
+                    let _ = tx.send(BridgeEvent::GitPrUpdated(pr)).await;
+                }),
+            );
+            true
+        }
+        UiCommand::SwitchGitBranch { name, create } => {
+            // Abort any in-flight Git refresh, diff preview, PR creation, or review prompt from
+            // the previous branch so stale responses cannot overwrite the new branch state.
+            tasks.abort_git_dependent();
+            let ws = client.host().workspace_root().to_path_buf();
+            let tx = event_tx.clone();
+            BridgeTasks::replace(
+                &mut tasks.git_refresh,
+                tokio::spawn(async move {
+                    let result = git_ops::switch_local_branch(&ws, name, create).await;
+                    let switched = result.is_ok();
+                    if !send_event(&tx, BridgeEvent::GitBranchFinished(result)).await {
+                        return;
+                    }
+                    if !switched {
+                        return;
+                    }
+                    let pr = git_ops::query_github_pr(&ws).await;
+                    let _ = tx.send(BridgeEvent::GitPrUpdated(pr)).await;
+                }),
+            );
             true
         }
         UiCommand::LoadGitFileDiff { path, staged } => {
             let ws = client.host().workspace_root().to_path_buf();
             let tx = event_tx.clone();
-            drop(tokio::spawn(async move {
-                match git_ops::load_git_file_diff(&ws, &path, staged).await {
-                    Ok(diff_text) => {
-                        let _ = tx
-                            .send(BridgeEvent::GitDiffLoaded {
-                                title: path,
-                                diff_text,
-                            })
-                            .await;
+            BridgeTasks::replace(
+                &mut tasks.git_diff,
+                tokio::spawn(async move {
+                    match git_ops::load_git_file_diff(&ws, &path, staged).await {
+                        Ok(diff_text) => {
+                            let _ = tx
+                                .send(BridgeEvent::GitDiffLoaded {
+                                    title: path,
+                                    diff_text,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(BridgeEvent::Notice {
+                                    text: format!("Failed to load git diff: {err}"),
+                                    is_error: true,
+                                })
+                                .await;
+                        }
                     }
-                    Err(err) => {
-                        let _ = tx
-                            .send(BridgeEvent::Notice {
-                                text: format!("Failed to load git diff: {err}"),
-                                is_error: true,
-                            })
-                            .await;
-                    }
-                }
-            }));
+                }),
+            );
             true
         }
         UiCommand::LoadGitCommitDiff { sha } => {
             let ws = client.host().workspace_root().to_path_buf();
             let tx = event_tx.clone();
-            drop(tokio::spawn(async move {
-                match git_ops::load_git_commit_diff(&ws, &sha).await {
-                    Ok(diff_text) => {
-                        let short: String = sha.chars().take(10).collect();
-                        let _ = tx
-                            .send(BridgeEvent::GitDiffLoaded {
-                                title: format!("commit {short}"),
-                                diff_text,
-                            })
-                            .await;
+            BridgeTasks::replace(
+                &mut tasks.git_diff,
+                tokio::spawn(async move {
+                    match git_ops::load_git_commit_diff(&ws, &sha).await {
+                        Ok(diff_text) => {
+                            let short: String = sha.chars().take(10).collect();
+                            let _ = tx
+                                .send(BridgeEvent::GitDiffLoaded {
+                                    title: format!("commit {short}"),
+                                    diff_text,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(BridgeEvent::Notice {
+                                    text: format!("Failed to load commit diff: {err}"),
+                                    is_error: true,
+                                })
+                                .await;
+                        }
                     }
-                    Err(err) => {
-                        let _ = tx
-                            .send(BridgeEvent::Notice {
-                                text: format!("Failed to load commit diff: {err}"),
-                                is_error: true,
-                            })
-                            .await;
-                    }
-                }
-            }));
+                }),
+            );
             true
         }
         UiCommand::CreateGitHubPr {
@@ -1679,16 +1941,19 @@ async fn handle_ui_command(
         } => {
             let ws = client.host().workspace_root().to_path_buf();
             let tx = event_tx.clone();
-            drop(tokio::spawn(async move {
-                let result =
-                    git_ops::create_github_pr(&ws, &title, &body, base.as_deref(), draft).await;
-                let ok = result.is_ok();
-                let _ = tx.send(BridgeEvent::PrCreated(result)).await;
-                if ok {
-                    let overview = git_ops::collect_git_overview(&ws).await;
-                    let _ = tx.send(BridgeEvent::GitOverviewUpdated(overview)).await;
-                }
-            }));
+            BridgeTasks::replace(
+                &mut tasks.pr_create,
+                tokio::spawn(async move {
+                    let result =
+                        git_ops::create_github_pr(&ws, &title, &body, base.as_deref(), draft).await;
+                    let ok = result.is_ok();
+                    let _ = tx.send(BridgeEvent::PrCreated(result)).await;
+                    if ok {
+                        let overview = git_ops::collect_git_overview(&ws).await;
+                        let _ = tx.send(BridgeEvent::GitOverviewUpdated(overview)).await;
+                    }
+                }),
+            );
             true
         }
         UiCommand::RunCodeReview {
@@ -1697,23 +1962,17 @@ async fn handle_ui_command(
         } => {
             let ws = client.host().workspace_root().to_path_buf();
             let label = format!("Code review: {}", scope.display_label());
-            match git_ops::build_code_review_prompt(&ws, scope, instructions.as_deref()).await {
-                Ok(prompt) => {
-                    if !send_event(event_tx, BridgeEvent::CodeReviewSubmitted { label }).await {
-                        return false;
-                    }
-                    if let Err(err) = client.prompt(prompt).await {
-                        return emit_notice(
-                            event_tx,
-                            format!("Code review submission failed: {err}"),
-                            true,
-                        )
-                        .await;
-                    }
-                    true
-                }
-                Err(err) => emit_notice(event_tx, format!("Code review failed: {err}"), true).await,
-            }
+            let done_tx = internal_tx.clone();
+            BridgeTasks::replace(
+                &mut tasks.code_review,
+                tokio::spawn(async move {
+                    let result =
+                        git_ops::build_code_review_prompt(&ws, scope, instructions.as_deref())
+                            .await;
+                    let _ = done_tx.send(InternalTaskDone::CodeReviewPromptReady { label, result });
+                }),
+            );
+            true
         }
         UiCommand::RefreshBgJobs => {
             let jobs: Vec<BgJobView> = client
@@ -1790,6 +2049,7 @@ async fn handle_switch_session(
     strategy: &LaunchStrategy,
     target: Option<SessionId>,
     pending: &mut PendingStreamBatch,
+    tasks: &mut BridgeTasks,
     event_tx: &async_channel::Sender<BridgeEvent>,
 ) -> bool {
     let (next_launch, warnings) = match strategy.build_switch_launch(client.host()).await {
@@ -1806,6 +2066,7 @@ async fn handle_switch_session(
 
     match Box::pin(client.switch_session(next_launch, target)).await {
         Ok(()) => {
+            tasks.abort_all();
             pending.clear();
             emit_session_opened(client, &warnings, event_tx).await
         }
@@ -1858,6 +2119,9 @@ async fn submit_blocks(
     }
 
     if blocks.is_empty() {
+        if !steer {
+            return emit_notice(event_tx, "Nothing to send.".to_owned(), true).await;
+        }
         return true;
     }
 
@@ -1965,13 +2229,13 @@ fn spawn_approver_test(
     host: &NativeHost,
     target: ApproverTestTarget,
     event_tx: async_channel::Sender<BridgeEvent>,
-) {
+) -> JoinHandle<()> {
     let cfg = host.config().clone();
     let catalog = host
         .catalog()
         .cloned()
         .unwrap_or_else(ModelCatalog::builtin);
-    drop(tokio::spawn(async move {
+    tokio::spawn(async move {
         let outcome = match target {
             ApproverTestTarget::Saved(name) => dry_run_saved_verbose(&cfg, &catalog, name.trim())
                 .await
@@ -2008,7 +2272,7 @@ fn spawn_approver_test(
         let _ = event_tx
             .send(BridgeEvent::ApproverTestFinished(outcome))
             .await;
-    }));
+    })
 }
 
 fn spawn_provider_probe(
@@ -2018,9 +2282,9 @@ fn spawn_provider_probe(
     api_key: Option<String>,
     protocol: Option<WireProtocol>,
     event_tx: async_channel::Sender<BridgeEvent>,
-) {
+) -> JoinHandle<()> {
     let prepared = prepare_probe_request(host, provider_id, base_url, api_key, protocol);
-    drop(tokio::spawn(async move {
+    tokio::spawn(async move {
         let outcome = match prepared {
             Ok(req) => {
                 let probe = probe_provider_connection(
@@ -2039,7 +2303,7 @@ fn spawn_provider_probe(
             Err(err) => Err(err),
         };
         let _ = event_tx.send(BridgeEvent::ProbeFinished(outcome)).await;
-    }));
+    })
 }
 
 fn default_probe_base_url(provider_id: &str) -> Option<&'static str> {
@@ -2122,9 +2386,26 @@ pub(crate) fn build_user_content_blocks(
         })
         .collect();
 
+    let had_expanded_context = !expanded.attachments.is_empty();
     let mut extra_appendix = String::new();
-    let mut total_text_bytes = 0usize;
-    let mut total_media_bytes = 0usize;
+    let mut total_text_bytes: usize = expanded
+        .attachments
+        .iter()
+        .fold(0usize, |acc, item| acc.saturating_add(item.bytes));
+    let mut total_media_bytes: usize = media_blocks.iter().fold(0usize, |acc, block| {
+        let b64_len = match block {
+            ContentBlock::Image {
+                source: medal_protocol::MediaSource::Base64 { data },
+                ..
+            }
+            | ContentBlock::Document {
+                source: medal_protocol::MediaSource::Base64 { data },
+                ..
+            } => (data.len() / 4).saturating_mul(3),
+            _ => 0,
+        };
+        acc.saturating_add(b64_len)
+    });
 
     for draft in attachments {
         match draft {
@@ -2168,7 +2449,7 @@ pub(crate) fn build_user_content_blocks(
     if !extra_appendix.is_empty() {
         const CLOSE_TAG: &str = "</attached_workspace_context>";
         let trimmed = text_prompt.trim_end();
-        if let Some(prefix) = trimmed.strip_suffix(CLOSE_TAG) {
+        if had_expanded_context && let Some(prefix) = trimmed.strip_suffix(CLOSE_TAG) {
             text_prompt = format!("{prefix}{extra_appendix}{CLOSE_TAG}");
         } else if trimmed.is_empty() {
             text_prompt = format!("<attached_workspace_context>\n{extra_appendix}{CLOSE_TAG}");
@@ -2934,6 +3215,7 @@ mod tests {
                 .send(UiCommand::RestoreChange {
                     from_turn: 1,
                     index: Some(1),
+                    expected_path: Some(PathBuf::from("hello.txt")),
                 })
                 .await
                 .expect("restore change");
@@ -3325,7 +3607,7 @@ mod tests {
         assert_eq!(gw.masked_secret, "keychain:customgw");
 
         let choices = collect_catalog_models_with_env(&cfg, &catalog, &auth, &|_| None);
-        assert!(!choices.is_empty());
+        assert_ne!(choices, Vec::new());
         let claude = choices
             .iter()
             .find(|c| c.provider_id == "anthropic" && c.model_id == "claude-sonnet-5-6")
@@ -3456,6 +3738,49 @@ mod tests {
             assert!(saw_custom);
 
             bridge.shutdown_and_wait().await;
+        });
+    }
+
+    #[test]
+    fn into_shutdown_handle_completes_without_deadlock_when_event_rx_dropped() {
+        let rt = TokioRuntime::new().expect("create tokio runtime");
+        let ws = tempdir().expect("workspace tempdir");
+        let sessions = tempdir().expect("session tempdir");
+
+        let step: StepSpec = Box::new(|_req| {
+            Box::pin(stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta("hello".to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ]))
+        });
+        let provider = Arc::new(OfflineProvider::with_steps(vec![step]));
+        let launch = make_offline_launch(ws.path(), sessions.path(), provider);
+        let bridge = spawn_session_bridge_with_launch(&rt, launch, None);
+
+        rt.handle().block_on(async move {
+            let opened = recv_event(&bridge).await;
+            let session_id = match opened {
+                BridgeEvent::SessionOpened { session_id, .. } => session_id,
+                other => panic!("expected SessionOpened, got {other:?}"),
+            };
+
+            // Convert directly into a shutdown handle (drops event_rx immediately without
+            // draining remaining startup events) and verify shutdown finishes quickly and
+            // releases the session write lock.
+            let shutdown = bridge.into_shutdown_handle();
+            tokio::time::timeout(Duration::from_secs(5), shutdown.shutdown_and_wait())
+                .await
+                .expect("into_shutdown_handle must not deadlock when event_rx is dropped");
+            assert!(shutdown.is_closed());
+
+            let store = JsonlSessionStore::new(sessions.path());
+            let lock = store
+                .acquire_write_lock(&session_id)
+                .await
+                .expect("session write lock released after shutdown");
+            drop(lock);
         });
     }
 }

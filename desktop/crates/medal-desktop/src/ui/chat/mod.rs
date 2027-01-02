@@ -2,7 +2,8 @@
 //!
 //! Renders committed [`DesktopTranscriptItem`] rows and the active
 //! [`crate::state::types::StreamingDraft`] tail inside a bottom-aligned [`ListState`] with
-//! incremental prefix/suffix splicing, cached Markdown documents keyed by [`MarkdownCacheKey`],
+//! incremental prefix/suffix splicing, cached Markdown documents keyed by
+//! [`crate::ui::primitives::MarkdownCacheKey`],
 //! smart sticky-to-bottom auto-follow with a floating `↓ Jump to latest` pill, instant tab
 //! switching via [`ChatView::set_session`], and a polished empty-state welcome screen.
 
@@ -39,7 +40,7 @@ use crate::ui::chat::message::{
 use crate::ui::chat::tool_card::{
     SpillOutputState, ToolCardActions, ToolCardRenderContext, read_spill_preview, render_tool_card,
 };
-use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, MarkdownCacheKey, chrome};
+use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, chrome};
 
 /// Default pixel overdraw passed to [`ListState::new`] for smooth high-refresh-rate scrolling.
 const LIST_OVERDRAW_PX: f32 = 320.0;
@@ -428,10 +429,17 @@ fn checkpoint_for_row(model: &SessionModel, ix: usize) -> Option<&medal_core::Re
         .iter()
         .filter(|item| matches!(item, DesktopTranscriptItem::UserMessage { .. }))
         .count();
-    model
-        .rewind_points
-        .get(ordinal)
-        .filter(|p| p.raw_input.trim() == text.trim())
+    let trimmed = text.trim();
+    model.rewind_points.get(ordinal).filter(|p| {
+        let raw = p.raw_input.trim();
+        raw == trimmed
+            || (!trimmed.is_empty()
+                && raw.starts_with(trimmed)
+                && raw[trimmed.len()..]
+                    .trim_start()
+                    .starts_with("<attached_workspace_context>"))
+            || (trimmed.starts_with("Code review:") && raw.contains("```diff"))
+    })
 }
 
 /// Virtualized GPUI chat conversation view bound to a [`SessionViewModel`] entity.
@@ -440,12 +448,12 @@ pub struct ChatView {
     list_state: ListState,
     row_fingerprints: Vec<RowFingerprint>,
     last_session_id: Option<SessionId>,
+    last_hydration_generation: u64,
     pinned_to_bottom: bool,
     scroll_pinned_mirror: Rc<Cell<bool>>,
     live_thinking_expanded: bool,
     active_thinking_start: Option<(TurnId, i64)>,
     thinking_durations_ms: HashMap<u64, u64>,
-    markdown_cache_keys: HashMap<u64, MarkdownCacheKey>,
     last_theme_is_dark: bool,
     image_cache: HashMap<(u64, usize), Option<Arc<Image>>>,
     spill_outputs: HashMap<ToolCallId, SpillOutputState>,
@@ -461,7 +469,7 @@ impl fmt::Debug for ChatView {
             .field("rows", &self.row_fingerprints.len())
             .field("pinned_to_bottom", &self.pinned_to_bottom)
             .field("last_session_id", &self.last_session_id)
-            .field("cached_markdown_items", &self.markdown_cache_keys.len())
+            .field("last_hydration_generation", &self.last_hydration_generation)
             .field("cached_images", &self.image_cache.len())
             .field("loaded_spills", &self.spill_outputs.len())
             .finish_non_exhaustive()
@@ -483,10 +491,15 @@ impl ChatView {
         );
 
         let spill_outputs = HashMap::new();
-        let (initial_rows, last_session_id, initial_pinned) = {
+        let (initial_rows, last_session_id, last_hydration_generation, initial_pinned) = {
             let vm = session.read(cx);
             let rows = build_row_fingerprints(&vm.model, &spill_outputs, false);
-            (rows, vm.model.session_id, vm.pinned_to_bottom)
+            (
+                rows,
+                vm.model.session_id,
+                vm.model.hydration_generation,
+                vm.pinned_to_bottom,
+            )
         };
 
         let list_state = ListState::new(
@@ -513,26 +526,24 @@ impl ChatView {
 
         let session_subscription = cx.observe(&session, Self::on_session_changed);
 
-        let mut view = Self {
+        Self {
             session,
             list_state,
             row_fingerprints: initial_rows,
             last_session_id,
+            last_hydration_generation,
             pinned_to_bottom: initial_pinned,
             scroll_pinned_mirror,
             live_thinking_expanded: false,
             active_thinking_start: None,
             thinking_durations_ms: HashMap::new(),
-            markdown_cache_keys: HashMap::new(),
             last_theme_is_dark: is_dark,
             image_cache: HashMap::new(),
             spill_outputs,
             session_generation: 1,
             preview: None,
             session_subscription,
-        };
-        view.refresh_markdown_keys(cx);
-        view
+        }
     }
 
     /// Rebind this [`ChatView`] to a different workspace tab's [`SessionViewModel`] instantaneously.
@@ -545,19 +556,20 @@ impl ChatView {
         self.session_generation = self.session_generation.wrapping_add(1);
         self.clear_ephemeral_caches();
 
-        let (rows, session_id) = {
+        let (rows, session_id, hydration_gen) = {
             let vm = self.session.read(cx);
             (
                 build_row_fingerprints(&vm.model, &self.spill_outputs, false),
                 vm.model.session_id,
+                vm.model.hydration_generation,
             )
         };
         self.last_session_id = session_id;
+        self.last_hydration_generation = hydration_gen;
         self.row_fingerprints = rows;
         self.list_state.reset(self.row_fingerprints.len());
         self.pinned_to_bottom = true;
         self.scroll_pinned_mirror.set(true);
-        self.refresh_markdown_keys(cx);
 
         let needs_vm_pin_sync = !self.session.read(cx).pinned_to_bottom;
         if needs_vm_pin_sync {
@@ -610,7 +622,6 @@ impl ChatView {
         self.live_thinking_expanded = false;
         self.active_thinking_start = None;
         self.thinking_durations_ms.clear();
-        self.markdown_cache_keys.clear();
         self.image_cache.clear();
         self.spill_outputs.clear();
     }
@@ -637,6 +648,7 @@ impl ChatView {
     fn sync_from_session(&mut self, cx: &mut Context<Self>) {
         let (
             session_id,
+            hydration_gen,
             vm_pinned,
             streaming_thinking_turn,
             has_streaming_thinking,
@@ -649,6 +661,7 @@ impl ChatView {
             });
             (
                 vm.model.session_id,
+                vm.model.hydration_generation,
                 vm.pinned_to_bottom,
                 vm.model.streaming.turn_id.or(vm.model.active_turn_id),
                 !vm.model.streaming.thinking.is_empty(),
@@ -656,9 +669,11 @@ impl ChatView {
             )
         };
 
-        let session_switched = self.last_session_id != session_id;
+        let session_switched =
+            self.last_session_id != session_id || self.last_hydration_generation != hydration_gen;
         if session_switched {
             self.last_session_id = session_id;
+            self.last_hydration_generation = hydration_gen;
             self.session_generation = self.session_generation.wrapping_add(1);
             self.clear_ephemeral_caches();
         }
@@ -700,12 +715,25 @@ impl ChatView {
                 old_range,
                 new_count,
             } => {
+                // GPUI's `ListState::splice` zeroes `offset_in_item` whenever `old_range`
+                // contains `logical_scroll_top.item_ix`, which would violently snap a scrolled-up
+                // reader back to the top of a tall streaming message every 16ms. Preserve the
+                // reader's anchor whenever the spliced item is updated in place (`len == new_count`).
+                let preserved_scroll = if !self.pinned_to_bottom && old_range.len() == new_count {
+                    let top = self.list_state.logical_scroll_top();
+                    (old_range.contains(&top.item_ix) && top.offset_in_item > px(0.0))
+                        .then_some(top)
+                } else {
+                    None
+                };
                 self.list_state.splice(old_range, new_count);
+                if let Some(top) = preserved_scroll {
+                    self.list_state.scroll_to(top);
+                }
             }
         }
 
         self.row_fingerprints = next_rows;
-        self.refresh_markdown_keys(cx);
 
         // If the view model forced bottom pinning (e.g. submitting a new prompt while scrolled up),
         // snap the list cleanly back to bottom.
@@ -716,18 +744,6 @@ impl ChatView {
                 item_ix: self.row_fingerprints.len(),
                 offset_in_item: px(0.0),
             });
-        }
-    }
-
-    fn refresh_markdown_keys(&mut self, cx: &mut Context<Self>) {
-        let is_dark = self.last_theme_is_dark;
-        let vm = self.session.read(cx);
-        for item in &vm.model.items {
-            if let DesktopTranscriptItem::AssistantText { id, markdown, .. } = item {
-                self.markdown_cache_keys
-                    .entry(*id)
-                    .or_insert_with(|| MarkdownCacheKey::new(markdown, is_dark));
-            }
         }
     }
 
@@ -940,9 +956,6 @@ impl ChatView {
                 )
             }
             DesktopTranscriptItem::AssistantText { id, markdown, .. } => {
-                self.markdown_cache_keys
-                    .entry(id)
-                    .or_insert_with(|| MarkdownCacheKey::new(&markdown, theme.is_dark));
                 render_assistant_text(id, &markdown, theme)
             }
             DesktopTranscriptItem::ToolCall(card) => self.render_tool_card_row(&card, theme, cx),
@@ -1543,8 +1556,6 @@ impl ChatView {
             .unwrap_or_else(|| MedalTheme::for_appearance(window.appearance()));
         if theme.is_dark != self.last_theme_is_dark {
             self.last_theme_is_dark = theme.is_dark;
-            self.markdown_cache_keys.clear();
-            self.refresh_markdown_keys(cx);
         }
         theme
     }
@@ -1614,6 +1625,7 @@ mod tests {
     use super::*;
     use crate::runtime::protocol::BridgeEvent;
     use crate::state::types::TabId;
+    use crate::ui::primitives::MarkdownCacheKey;
 
     #[test]
     fn checkpoint_resolution_respects_entry_ids_and_live_prompt_order() {

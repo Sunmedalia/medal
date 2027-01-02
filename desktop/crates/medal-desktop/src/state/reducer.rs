@@ -120,6 +120,9 @@ pub struct SessionModel {
     pub items: Vec<DesktopTranscriptItem>,
     /// Next monotonic item ID allocated for new transcript items and tool cards.
     pub next_item_id: u64,
+    /// Monotonic counter bumped on every `SessionOpened` (including same-session `Fork`/`Rewind`)
+    /// so UI caches keyed by item ID invalidate even when `session_id` is unchanged.
+    pub hydration_generation: u64,
 
     /// Currently executing turn ID, if a turn is active.
     pub active_turn_id: Option<TurnId>,
@@ -226,6 +229,7 @@ impl SessionModel {
             head_entry_id: None,
             items: Vec::new(),
             next_item_id: 1,
+            hydration_generation: 0,
             active_turn_id: None,
             is_busy: false,
             tab_status: TabStatus::Idle,
@@ -358,36 +362,68 @@ impl SessionModel {
         effects
     }
 
-    /// Dismiss the current pending approval (if `call_id` matches or is `None`) and promote the
-    /// next queued approval if one exists.
+    /// Dismiss the current pending approval (if `call_id` matches or is `None`) or evict a
+    /// matching queued approval out of order, promoting the next queued approval when the head
+    /// is removed.
     pub fn clear_pending_approval(&mut self, call_id: Option<&ToolCallId>) -> bool {
-        let matches = match (&self.pending_approval, call_id) {
+        let head_matches = match (&self.pending_approval, call_id) {
             (Some(pending), Some(target)) => pending.call_id == *target,
             (Some(_), None) => true,
             (None, _) => false,
         };
-        if !matches {
-            return false;
+        if head_matches {
+            self.pending_approval = self.approval_queue.pop_front();
+            self.recompute_tab_status();
+            return true;
         }
-        self.pending_approval = self.approval_queue.pop_front();
-        self.recompute_tab_status();
-        true
+        if let Some(target) = call_id
+            && let Some(pos) = self
+                .approval_queue
+                .iter()
+                .position(|queued| queued.call_id == *target)
+        {
+            let _ = self.approval_queue.remove(pos);
+            self.recompute_tab_status();
+            return true;
+        }
+        false
     }
 
-    /// Dismiss the current pending `ask_user` question (if `call_id` matches or is `None`) and
-    /// promote the next queued question if one exists.
+    /// Dismiss the current pending `ask_user` question (if `call_id` matches or is `None`) or
+    /// evict a matching queued question out of order, promoting the next queued question when the
+    /// head is removed.
     pub fn clear_pending_question(&mut self, call_id: Option<&ToolCallId>) -> bool {
-        let matches = match (&self.pending_question, call_id) {
+        let head_matches = match (&self.pending_question, call_id) {
             (Some(pending), Some(target)) => pending.call_id == *target,
             (Some(_), None) => true,
             (None, _) => false,
         };
-        if !matches {
-            return false;
+        if head_matches {
+            self.pending_question = self.question_queue.pop_front();
+            self.recompute_tab_status();
+            return true;
         }
-        self.pending_question = self.question_queue.pop_front();
-        self.recompute_tab_status();
-        true
+        if let Some(target) = call_id
+            && let Some(pos) = self
+                .question_queue
+                .iter()
+                .position(|queued| queued.call_id == *target)
+        {
+            let _ = self.question_queue.remove(pos);
+            self.recompute_tab_status();
+            return true;
+        }
+        false
+    }
+
+    /// Dismiss any `SessionBusy` diagnostic and recompute [`Self::tab_status`].
+    pub fn clear_session_busy_error(&mut self) -> bool {
+        if self.session_busy_error.take().is_some() {
+            self.recompute_tab_status();
+            true
+        } else {
+            false
+        }
     }
 
     /// Recompute [`Self::tab_status`] from current approval/question queues and execution state.
@@ -457,9 +493,53 @@ impl SessionModel {
     }
 
     fn find_tool_card_index(&self, call_id: &ToolCallId) -> Option<usize> {
+        // Restrict matching to in-flight cards so providers that reuse synthetic wire IDs across
+        // steps/turns (e.g. `ollama_call_1`, `gemini_call_1`) never clobber completed history.
         self.items.iter().rposition(|item| {
-            matches!(item, DesktopTranscriptItem::ToolCall(card) if card.call_id == *call_id)
+            matches!(
+                item,
+                DesktopTranscriptItem::ToolCall(card)
+                    if card.call_id == *call_id
+                        && matches!(
+                            card.status,
+                            ToolStatus::StreamingArgs
+                                | ToolStatus::PendingApproval
+                                | ToolStatus::Running
+                        )
+            )
         })
+    }
+
+    fn finalize_inflight_tools(&mut self, reason: &str, effects: &mut ReducerEffects) {
+        let active_tools = std::mem::take(&mut self.streaming.active_tools);
+        for mut card in active_tools {
+            card.status = ToolStatus::Failed;
+            card.is_error = true;
+            card.progress_message = None;
+            if card.output_preview.is_none() {
+                card.output_preview = Some(reason.to_owned());
+            }
+            let idx = self.items.len();
+            self.items
+                .push(DesktopTranscriptItem::ToolCall(Box::new(card)));
+            effects.record_item_change(idx);
+        }
+        for (idx, item) in self.items.iter_mut().enumerate() {
+            if let DesktopTranscriptItem::ToolCall(card) = item
+                && matches!(
+                    card.status,
+                    ToolStatus::StreamingArgs | ToolStatus::PendingApproval | ToolStatus::Running
+                )
+            {
+                card.status = ToolStatus::Failed;
+                card.is_error = true;
+                card.progress_message = None;
+                if card.output_preview.is_none() {
+                    card.output_preview = Some(reason.to_owned());
+                }
+                effects.record_item_change(idx);
+            }
+        }
     }
 
     fn push_system_notice(&mut self, text: String, is_error: bool, effects: &mut ReducerEffects) {
@@ -497,8 +577,7 @@ impl SessionModel {
         if let Some(choice) = self.catalog_models.iter().find(|m| {
             m.model_id == self.model_id
                 && (self.provider_id.is_empty() || m.provider_id == self.provider_id)
-        }) && choice.pricing.is_some()
-        {
+        }) {
             self.pricing = choice.pricing;
             self.estimated_cost_usd = self
                 .pricing
@@ -589,6 +668,7 @@ pub fn apply_bridge_event_at(
         BridgeEvent::ChangesUpdated { from_turn, summary } => {
             model.changes_from_turn = from_turn;
             model.changes = summary;
+            model.loaded_change_diff = None;
         }
         BridgeEvent::ChangeDiffLoaded { path, diff_text } => {
             model.loaded_change_diff = Some((path, diff_text));
@@ -665,7 +745,7 @@ pub fn apply_bridge_event_at(
             }
         }
         BridgeEvent::GitOverviewUpdated(overview) => {
-            if overview.branch.is_some() && model.git_branch != overview.branch {
+            if model.git_branch != overview.branch {
                 model.git_branch.clone_from(&overview.branch);
                 effects.tab_meta_changed = true;
             }
@@ -704,10 +784,14 @@ pub fn apply_bridge_event_at(
             session_id,
             message,
         } => {
+            let switching_away_from_live =
+                model.session_id.is_some() && model.session_id != Some(session_id);
             model.session_busy_error = Some(message.clone());
             model.last_error = Some(message.clone());
-            model.is_busy = false;
-            model.tab_status = TabStatus::Error;
+            if !switching_away_from_live {
+                model.is_busy = false;
+                model.tab_status = TabStatus::Error;
+            }
             model.push_system_notice(
                 format!("Session {session_id} is busy: {message}"),
                 true,
@@ -718,10 +802,18 @@ pub fn apply_bridge_event_at(
         BridgeEvent::Notice { text, is_error } => {
             if is_error {
                 model.last_error = Some(text.clone());
+                // If the UI set optimistic `is_busy = true` before `TurnStarted` arrived and
+                // prompt/review submission failed with an error notice, restore idle state.
+                if model.is_busy && model.active_turn_id.is_none() {
+                    model.is_busy = false;
+                    model.recompute_tab_status();
+                    effects.tab_meta_changed = true;
+                }
             }
             model.push_system_notice(text, is_error, &mut effects);
         }
         BridgeEvent::BridgeClosed => {
+            model.finalize_inflight_tools("Session closed before tool completed", &mut effects);
             model.branch_pending = false;
             model.bridge_closed = true;
             model.is_busy = false;
@@ -766,6 +858,7 @@ fn on_session_opened(
     input: SessionOpenedInput,
     effects: &mut ReducerEffects,
 ) {
+    model.hydration_generation = model.hydration_generation.wrapping_add(1);
     model.next_item_id = 1;
     let mut items =
         hydrate_entries_with_id_start(&input.entries, input.pricing, &mut model.next_item_id);
@@ -827,7 +920,20 @@ fn on_session_opened(
     model.approval_queue.clear();
     model.pending_question = None;
     model.question_queue.clear();
+    model.status = None;
+    model.changes_from_turn = 1;
+    model.changes = ChangesSummaryView::default();
     model.loaded_change_diff = None;
+    model.rewind_points.clear();
+    model.pending_composer_prefill = None;
+    model.last_probe_result = None;
+    model.last_approver_test = None;
+    model.branch_pending = false;
+    model.branch_error = None;
+    model.loaded_git_diff = None;
+    model.last_pr_result = None;
+    model.bg_jobs.clear();
+    model.bg_job_output = None;
     model.session_busy_error = None;
     model.last_error = None;
     model.bridge_closed = false;
@@ -897,6 +1003,7 @@ fn on_status_updated(
     model.policy_mode = status.policy_mode;
     model.thinking = status.thinking.clone();
     model.cumulative_usage = status.cumulative_usage;
+    model.refresh_pricing_from_catalog();
     model.estimated_cost_usd = model
         .pricing
         .map(|p| p.estimate_cost_usd(status.cumulative_usage));
@@ -1155,6 +1262,7 @@ fn apply_agent_event(
             model.last_error = Some(message.clone());
             if !recoverable {
                 model.flush_streaming_buffers(effects);
+                model.finalize_inflight_tools("Turn aborted due to error", effects);
                 model.streaming = StreamingDraft::default();
                 model.active_turn_id = None;
                 model.is_busy = false;
@@ -1211,7 +1319,10 @@ fn on_model_tool_call_delta(
         if !args_delta.is_empty() {
             existing.raw_args.push_str(args_delta);
         }
-        if let Ok(parsed) = serde_json::from_str::<Value>(&existing.raw_args) {
+        if existing.raw_args.len() <= 32 * 1024
+            && existing.raw_args.trim_end().ends_with('}')
+            && let Ok(parsed) = serde_json::from_str::<Value>(&existing.raw_args)
+        {
             existing.summary_target = format_tool_target(&existing.tool_name, Some(&parsed));
             existing.input = Some(parsed);
         }
@@ -1221,7 +1332,10 @@ fn on_model_tool_call_delta(
             ToolCardState::new_streaming(item_id, turn_id, call_id, name.unwrap_or_default());
         if !args_delta.is_empty() {
             card.raw_args.push_str(args_delta);
-            if let Ok(parsed) = serde_json::from_str::<Value>(&card.raw_args) {
+            if card.raw_args.len() <= 32 * 1024
+                && card.raw_args.trim_end().ends_with('}')
+                && let Ok(parsed) = serde_json::from_str::<Value>(&card.raw_args)
+            {
                 card.summary_target = format_tool_target(&card.tool_name, Some(&parsed));
                 card.input = Some(parsed);
             }
@@ -1325,10 +1439,20 @@ fn on_approval_requested(
         sandbox_retry,
     };
 
-    if model.pending_approval.is_none() {
-        model.pending_approval = Some(view);
-    } else {
-        model.approval_queue.push_back(view);
+    let already_queued = model
+        .pending_approval
+        .as_ref()
+        .is_some_and(|p| p.call_id == view.call_id)
+        || model
+            .approval_queue
+            .iter()
+            .any(|q| q.call_id == view.call_id);
+    if !already_queued {
+        if model.pending_approval.is_none() {
+            model.pending_approval = Some(view);
+        } else {
+            model.approval_queue.push_back(view);
+        }
     }
     model.is_busy = true;
     model.recompute_tab_status();
@@ -1409,10 +1533,20 @@ fn on_user_question_requested(
         call_id,
         request,
     };
-    if model.pending_question.is_none() {
-        model.pending_question = Some(view);
-    } else {
-        model.question_queue.push_back(view);
+    let already_queued = model
+        .pending_question
+        .as_ref()
+        .is_some_and(|p| p.call_id == view.call_id)
+        || model
+            .question_queue
+            .iter()
+            .any(|q| q.call_id == view.call_id);
+    if !already_queued {
+        if model.pending_question.is_none() {
+            model.pending_question = Some(view);
+        } else {
+            model.question_queue.push_back(view);
+        }
     }
     model.is_busy = true;
     model.recompute_tab_status();
@@ -1456,6 +1590,7 @@ fn on_tool_started(
             card.tool_name = tool_name;
             if input.is_some() {
                 card.input = input;
+                card.raw_args.clear();
             }
             if summary_target.is_some() {
                 card.summary_target = summary_target;
@@ -1466,7 +1601,11 @@ fn on_tool_started(
         let item_id = streamed
             .as_ref()
             .map_or_else(|| model.alloc_item_id(), |c| c.item_id);
-        let raw_args = streamed.map_or_else(String::new, |c| c.raw_args);
+        let raw_args = if input.is_some() {
+            String::new()
+        } else {
+            streamed.map_or_else(String::new, |c| c.raw_args)
+        };
         let card = ToolCardState {
             item_id,
             call_id,
@@ -1534,6 +1673,9 @@ fn on_tool_progress(
     let joined = tail.iter().cloned().collect::<Vec<_>>().join("\n");
     if let Some(idx) = model.find_tool_card_index(call_id) {
         if let DesktopTranscriptItem::ToolCall(card) = &mut model.items[idx] {
+            if card.status == ToolStatus::PendingApproval {
+                card.status = ToolStatus::Running;
+            }
             card.progress_message = Some(joined);
         }
         effects.record_item_change(idx);
@@ -1602,6 +1744,9 @@ fn on_tool_finished(
             card.status = status;
             card.tool_name = fin.tool_name;
             card.is_error = fin.is_error;
+            if card.input.is_some() {
+                card.raw_args.clear();
+            }
             card.output_preview = preview;
             card.output = fin.output;
             card.diff_text = diff_text;
@@ -1674,6 +1819,12 @@ fn on_turn_completed(
     effects: &mut ReducerEffects,
 ) {
     model.flush_streaming_buffers(effects);
+    let cancel_reason = if stop_reason == StopReason::Cancelled {
+        "Cancelled"
+    } else {
+        "Turn ended before tool completed"
+    };
+    model.finalize_inflight_tools(cancel_reason, effects);
 
     let duration_ms = model
         .streaming
@@ -2765,10 +2916,12 @@ mod tests {
                 strict_read_before_edit: true,
                 synthesize_on_max_steps: true,
                 max_tokens: 16_384,
+                saved_max_tokens: None,
                 max_turn_steps: None,
                 max_subagent_steps: None,
                 max_turn_duration_secs: None,
                 subagent_timeout_secs: Some(600),
+                saved_subagent_timeout_secs: None,
                 max_provider_retries: 5,
                 resume: ResumeConfig::default(),
             },
@@ -2821,5 +2974,190 @@ mod tests {
             300,
         );
         assert_eq!(model.bg_jobs.len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reused_tool_call_id_out_of_order_approval_cancel_and_unpriced_model_regressions() {
+        let mut model = SessionModel::new(PathBuf::from("/tmp"));
+        let shared_id = ToolCallId::new("ollama_call_1").expect("valid tool call id");
+        let turn1 = TurnId::new();
+        let turn2 = TurnId::new();
+
+        // 1. Reused synthetic ToolCallId across turns must not overwrite completed history.
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::TurnStarted { turn_id: turn1 }),
+            10,
+        );
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::ToolStarted {
+                turn_id: turn1,
+                call_id: shared_id.clone(),
+                tool_name: "read_file".to_owned(),
+                input: Some(json!({ "path": "first.rs" })),
+            }),
+            20,
+        );
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::ToolFinished {
+                turn_id: turn1,
+                call_id: shared_id.clone(),
+                tool_name: "read_file".to_owned(),
+                is_error: false,
+                output_preview: "first output".to_owned(),
+                output: Some("first output".to_owned()),
+                spill_path: None,
+                original_output_bytes: Some(12),
+            }),
+            30,
+        );
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::TurnCompleted {
+                turn_id: turn1,
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::EndTurn,
+            }),
+            40,
+        );
+
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::TurnStarted { turn_id: turn2 }),
+            50,
+        );
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::ToolStarted {
+                turn_id: turn2,
+                call_id: shared_id,
+                tool_name: "read_file".to_owned(),
+                input: Some(json!({ "path": "second.rs" })),
+            }),
+            60,
+        );
+
+        let tool_cards: Vec<&ToolCardState> = model
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DesktopTranscriptItem::ToolCall(card) => Some(card.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_cards.len(), 2);
+        assert_eq!(tool_cards[0].status, ToolStatus::Succeeded);
+        assert_eq!(tool_cards[0].output.as_deref(), Some("first output"));
+        assert_eq!(tool_cards[1].status, ToolStatus::Running);
+
+        // 2. Cancelling a turn finalizes in-flight tool cards instead of leaving spinners stuck.
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::TurnCompleted {
+                turn_id: turn2,
+                usage: TokenUsage::default(),
+                stop_reason: StopReason::Cancelled,
+            }),
+            70,
+        );
+        let second_card = model
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DesktopTranscriptItem::ToolCall(card) => Some(card.as_ref()),
+                _ => None,
+            })
+            .nth(1)
+            .expect("second tool card");
+        assert_eq!(second_card.status, ToolStatus::Failed);
+        assert!(!model.is_busy);
+
+        // 3. Out-of-order clear_pending_approval evicts a queued item without clobbering front.
+        let call_a = ToolCallId::new("call_a").expect("call_a");
+        let call_b = ToolCallId::new("call_b").expect("call_b");
+        for cid in [&call_a, &call_b] {
+            let _ = apply_bridge_event_at(
+                &mut model,
+                BridgeEvent::Agent(AgentEvent::ApprovalRequested {
+                    turn_id: turn2,
+                    call_id: cid.clone(),
+                    tool_name: "shell_exec".to_owned(),
+                    input: json!({ "command": "echo hi" }),
+                    capability: CapabilityKind::ProcessExec,
+                    reason: "needs approval".to_owned(),
+                    options: ApprovalOptions::default(),
+                }),
+                80,
+            );
+        }
+        assert_eq!(
+            model.pending_approval.as_ref().map(|a| &a.call_id),
+            Some(&call_a)
+        );
+        assert_eq!(model.approval_queue.len(), 1);
+        assert!(model.clear_pending_approval(Some(&call_b)));
+        assert_eq!(
+            model.pending_approval.as_ref().map(|a| &a.call_id),
+            Some(&call_a)
+        );
+        assert_eq!(model.approval_queue.len(), 0);
+
+        // 4. Switching to an unpriced local model clears stale pricing from the previous model.
+        let priced = ModelPricing {
+            input_per_mtok: 3.0,
+            output_per_mtok: 15.0,
+            cache_read_per_mtok: Some(0.3),
+            cache_write_per_mtok: Some(3.75),
+        };
+        model.catalog_models.push(CatalogModelChoice {
+            provider_id: "anthropic".to_owned(),
+            model_id: "claude-sonnet-5-6".to_owned(),
+            display_name: "Claude Sonnet".to_owned(),
+            protocol: WireProtocol::AnthropicMessages,
+            context_window: 200_000,
+            max_output_tokens: 16_384,
+            supports_thinking: true,
+            pricing: Some(priced),
+            auth_ready: true,
+            auth_tag: None,
+        });
+        model.catalog_models.push(CatalogModelChoice {
+            provider_id: "ollama".to_owned(),
+            model_id: "qwen3-local-unpriced".to_owned(),
+            display_name: "Qwen3 Local".to_owned(),
+            protocol: WireProtocol::OllamaNative,
+            context_window: 65_536,
+            max_output_tokens: 8_192,
+            supports_thinking: false,
+            pricing: None,
+            auth_ready: true,
+            auth_tag: None,
+        });
+        model.pricing = Some(priced);
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::ModelChanged {
+                previous: "claude-sonnet-5-6".to_owned(),
+                current: "qwen3-local-unpriced".to_owned(),
+            }),
+            90,
+        );
+        assert_eq!(model.pricing, None);
+
+        // 5. Optimistic `is_busy` set before `TurnStarted` resets cleanly on error Notice.
+        model.is_busy = true;
+        model.active_turn_id = None;
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Notice {
+                text: "Submission failed: offline".to_owned(),
+                is_error: true,
+            },
+            100,
+        );
+        assert!(!model.is_busy);
     }
 }

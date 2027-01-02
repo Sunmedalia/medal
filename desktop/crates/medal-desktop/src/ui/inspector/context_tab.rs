@@ -58,8 +58,8 @@ impl TodoProgressSummary {
 
     /// Fractional completion progress in `0.0..=1.0`.
     ///
-    /// Cancelled tasks are excluded from the active denominator; if every task is cancelled,
-    /// returns `1.0`. Returns `0.0` when the task list is empty.
+    /// Cancelled tasks are excluded from the active denominator; if every task is cancelled (zero
+    /// completed), returns `0.0` so the bar matches `"0/N"`. Returns `0.0` when empty.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn completion_ratio(&self) -> f32 {
         if self.total == 0 {
@@ -67,7 +67,7 @@ impl TodoProgressSummary {
         }
         let active = self.active_total();
         if active == 0 {
-            return 1.0;
+            return 0.0;
         }
         ((self.completed as f64) / (active as f64)).clamp(0.0, 1.0) as f32
     }

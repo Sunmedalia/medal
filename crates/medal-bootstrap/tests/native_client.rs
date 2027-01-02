@@ -2257,6 +2257,21 @@ printf '{"version":1,"approval_id":"%s","decision":"approve_once","reason":"nati
             .is_none()
     );
 
+    // Reject persisting unsafe sandbox paths (e.g. '/') into config.toml.
+    assert!(
+        client
+            .host_mut()
+            .save_runtime_preferences(RuntimePreferencesPatch {
+                sandbox_policy: Some(SandboxPolicyConfig {
+                    extra_writable_paths: vec![std::path::PathBuf::from("/")],
+                    ..SandboxPolicyConfig::default()
+                }),
+                ..RuntimePreferencesPatch::default()
+            })
+            .await
+            .is_err()
+    );
+
     // 4. Runtime preferences persistence + live reload.
     let prefs_msg = client
         .host_mut()

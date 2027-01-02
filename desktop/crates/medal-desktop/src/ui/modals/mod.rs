@@ -132,7 +132,12 @@ impl ModalHostView {
             Some(ActiveDialog::Settings(modal)) => {
                 modal.update(cx, |m, cx| m.set_session(session, cx));
             }
-            Some(ActiveDialog::Confirm(_)) | None => {}
+            Some(ActiveDialog::Confirm(_)) => {
+                // Dismiss any session-scoped confirmation dialog (such as RestoreSingleFile)
+                // when switching workspaces so it cannot target the newly bound workspace.
+                self.dismiss(cx);
+            }
+            None => {}
         }
         cx.notify();
     }
@@ -195,7 +200,11 @@ impl ModalHostView {
                     });
                     this.sync_active_modal(cx);
                 }
-                SettingsModalEvent::Close => this.dismiss(cx),
+                SettingsModalEvent::Close => {
+                    if this.can_dismiss(cx) {
+                        this.dismiss(cx);
+                    }
+                }
             },
         );
         self.active_dialog = Some(ActiveDialog::Settings(entity));

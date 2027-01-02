@@ -263,18 +263,31 @@ impl QuestionCardView {
         );
     }
 
+    /// Whether the inline freeform answer editor currently has active IME preedit text.
+    pub fn is_composing(&self, cx: &App) -> bool {
+        self.freeform_editor.read(cx).is_composing()
+    }
+
+    /// Whether the freeform answer editor currently holds window focus.
+    pub fn has_focused_editor(&self, window: &Window, cx: &App) -> bool {
+        self.freeform_editor.read(cx).is_focused(window)
+    }
+
     fn finish_question(
         &mut self,
         call_id: ToolCallId,
         response: UserQuestionResponse,
         cx: &mut Context<Self>,
     ) {
+        let clear_id = call_id.clone();
+        let cleared = self.session.update(cx, |session, cx| {
+            session.clear_pending_question(Some(&clear_id), cx)
+        });
+        if !cleared {
+            return;
+        }
         self.selection.clear();
         self.freeform_editor.update(cx, TextEditor::clear);
-        let clear_id = call_id.clone();
-        self.session.update(cx, |session, cx| {
-            let _ = session.clear_pending_question(Some(&clear_id), cx);
-        });
         cx.emit(QuestionCardEvent::Respond { call_id, response });
         cx.notify();
     }
@@ -720,7 +733,7 @@ mod tests {
         // Cancelled response
         let cancelled = QuestionSelectionState::build_cancelled_response();
         assert!(cancelled.cancelled);
-        assert!(cancelled.selected_options.is_empty());
+        assert_eq!(cancelled.selected_options, Vec::<String>::new());
         assert_eq!(cancelled.freeform_text, None);
     }
 

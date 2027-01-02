@@ -50,6 +50,7 @@ pub fn hydrate_entries(
 
 /// Reconstruct [`DesktopTranscriptItem`] rows starting item IDs from `*next_id` and advancing it
 /// monotonically so subsequent live streaming items never collide with hydrated IDs.
+#[allow(clippy::too_many_lines)]
 pub fn hydrate_entries_with_id_start(
     entries: &[SessionEntry],
     pricing: Option<ModelPricing>,
@@ -58,10 +59,39 @@ pub fn hydrate_entries_with_id_start(
     let mut out = Vec::new();
     let mut pending_tools: HashMap<ToolCallId, PendingHydratedTool> = HashMap::new();
     let mut turn_usage: HashMap<TurnId, TokenUsage> = HashMap::new();
+    let mut open_turn: Option<(TurnId, StopReason)> = None;
+
+    let flush_open_turn = |open_turn: &mut Option<(TurnId, StopReason)>,
+                           turn_usage: &mut HashMap<TurnId, TokenUsage>,
+                           out: &mut Vec<DesktopTranscriptItem>,
+                           next_id: &mut u64| {
+        if let Some((turn_id, stop_reason)) = open_turn.take() {
+            let total_usage = turn_usage.remove(&turn_id).unwrap_or_default();
+            let estimated_cost_usd = pricing.map(|p| p.estimate_cost_usd(total_usage));
+            let resolved_stop = if stop_reason == StopReason::ToolUse {
+                StopReason::Cancelled
+            } else {
+                stop_reason
+            };
+            out.push(DesktopTranscriptItem::TurnFooter {
+                id: alloc_id(next_id),
+                turn_id,
+                usage: total_usage,
+                stop_reason: resolved_stop,
+                duration_ms: None,
+                estimated_cost_usd,
+            });
+        }
+    };
 
     for entry in entries {
         match &entry.payload {
             EntryPayload::UserMessage { content } => {
+                // Only flush an active turn if the next message is not an intra-turn steer
+                // (or whenever a turn already reached a terminal stop reason before a new turn).
+                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 hydrate_user_message(&mut out, entry, content, next_id);
             }
             EntryPayload::AssistantMessage {
@@ -70,6 +100,9 @@ pub fn hydrate_entries_with_id_start(
                 usage,
                 stop_reason,
             } => {
+                if open_turn.is_some_and(|(prev_turn, _)| prev_turn != *turn_id) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 hydrate_assistant_message(
                     &mut out,
                     &mut pending_tools,
@@ -77,14 +110,20 @@ pub fn hydrate_entries_with_id_start(
                     *turn_id,
                     content,
                     *usage,
-                    *stop_reason,
-                    pricing,
                     next_id,
                 );
+                open_turn = Some((*turn_id, *stop_reason));
             }
             EntryPayload::ToolResults {
-                turn_id, results, ..
+                turn_id,
+                results,
+                delegated_usage,
+                ..
             } => {
+                turn_usage
+                    .entry(*turn_id)
+                    .or_default()
+                    .accumulate(delegated_usage);
                 hydrate_tool_results(&mut out, &mut pending_tools, *turn_id, results, next_id);
             }
             EntryPayload::CompactionCheckpoint {
@@ -92,6 +131,7 @@ pub fn hydrate_entries_with_id_start(
                 estimated_tokens,
                 ..
             } => {
+                flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
                 let preview = collapse_whitespace_preview(summary, MAX_COMPACTION_PREVIEW_CHARS);
                 out.push(DesktopTranscriptItem::CompactionDivider {
                     id: alloc_id(next_id),
@@ -154,6 +194,7 @@ pub fn hydrate_entries_with_id_start(
         }
     }
 
+    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
     out
 }
 
@@ -315,7 +356,14 @@ pub fn extract_unified_diff(text: &str) -> Option<(String, usize, usize)> {
         return None;
     }
 
-    let diff_slice = text[start..].trim_end_matches(['\r', '\n']);
+    let raw_slice = text[start..].trim_end_matches(['\r', '\n']);
+    if raw_slice.is_empty() {
+        return None;
+    }
+    // Strip trailing non-diff truncation marker appended by tool output collection.
+    let diff_slice = raw_slice.rfind("\n[truncated:").map_or(raw_slice, |pos| {
+        raw_slice[..pos].trim_end_matches(['\r', '\n'])
+    });
     if diff_slice.is_empty() {
         return None;
     }
@@ -335,7 +383,11 @@ pub fn count_unified_diff_stats(diff: &str) -> (usize, usize) {
     let mut new_rem = 0usize;
 
     for line in diff.lines() {
-        if line.starts_with("diff --git ") {
+        if line.starts_with("diff --git ")
+            || (old_rem == 0
+                && new_rem == 0
+                && (line.starts_with("--- ") || line.starts_with("+++ ")))
+        {
             in_hunk = false;
             old_rem = 0;
             new_rem = 0;
@@ -405,7 +457,7 @@ pub fn attachment_draft_to_chip(draft: &AttachmentDraft) -> UserAttachmentChip {
 pub(crate) fn parse_hunk_header(header: &str) -> Option<(usize, usize, usize, usize)> {
     let rest = header.strip_prefix("@@ -")?;
     let (old_part, after_old) = rest.split_once(' ')?;
-    let new_part = after_old.strip_prefix('+')?.split_whitespace().next()?;
+    let (new_part, _) = after_old.strip_prefix('+')?.split_once(" @@")?;
     let (old_start, old_count) = match old_part.split_once(',') {
         Some((s, c)) => (s.parse().ok()?, c.parse().ok()?),
         None => (old_part.parse().ok()?, 1),
@@ -591,7 +643,6 @@ fn infer_mime_type(path: &Path, is_image: bool) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn hydrate_assistant_message(
     out: &mut Vec<DesktopTranscriptItem>,
     pending_tools: &mut HashMap<ToolCallId, PendingHydratedTool>,
@@ -599,8 +650,6 @@ fn hydrate_assistant_message(
     turn_id: TurnId,
     content: &[ContentBlock],
     usage: TokenUsage,
-    stop_reason: StopReason,
-    pricing: Option<ModelPricing>,
     next_id: &mut u64,
 ) {
     turn_usage.entry(turn_id).or_default().accumulate(&usage);
@@ -645,19 +694,6 @@ fn hydrate_assistant_message(
             }
             _ => {}
         }
-    }
-
-    if stop_reason != StopReason::ToolUse {
-        let total_usage = turn_usage.remove(&turn_id).unwrap_or(usage);
-        let estimated_cost_usd = pricing.map(|p| p.estimate_cost_usd(total_usage));
-        out.push(DesktopTranscriptItem::TurnFooter {
-            id: alloc_id(next_id),
-            turn_id,
-            usage: total_usage,
-            stop_reason,
-            duration_ms: None,
-            estimated_cost_usd,
-        });
     }
 }
 
@@ -980,7 +1016,7 @@ applied 1 edit(s) to 'src/main.rs':
             DesktopTranscriptItem::UserMessage {
                 text, attachments, ..
             } => {
-                assert!(text.is_empty());
+                assert_eq!(text, "");
                 assert_eq!(attachments.len(), 1);
                 assert_eq!(attachments[0].label, "fail.jpg");
                 assert!(attachments[0].is_image);

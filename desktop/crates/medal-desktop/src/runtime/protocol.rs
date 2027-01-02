@@ -178,7 +178,8 @@ pub struct SessionListItem {
 
 impl From<SessionMeta> for SessionListItem {
     fn from(meta: SessionMeta) -> Self {
-        let fallback_title = format!("Session {}", &meta.id.to_string()[..8]);
+        let short_id: String = meta.id.to_string().chars().take(8).collect();
+        let fallback_title = format!("Session {short_id}");
         let title = meta
             .title
             .filter(|t| !t.trim().is_empty())
@@ -347,6 +348,8 @@ pub struct RuntimePrefsView {
     pub synthesize_on_max_steps: bool,
     /// Active max output tokens per model step.
     pub max_tokens: u32,
+    /// Explicitly saved `max_tokens` override in global `config.toml`, if any.
+    pub saved_max_tokens: Option<u32>,
     /// Active max reasoning steps per turn (`None` = unlimited).
     pub max_turn_steps: Option<usize>,
     /// Active max reasoning steps per subagent (`None` = unlimited).
@@ -355,6 +358,8 @@ pub struct RuntimePrefsView {
     pub max_turn_duration_secs: Option<u64>,
     /// Active subagent timeout in seconds (`None` = unlimited).
     pub subagent_timeout_secs: Option<u64>,
+    /// Explicitly saved `subagent_timeout_secs` override in global `config.toml`, if any.
+    pub saved_subagent_timeout_secs: Option<u64>,
     /// Maximum provider retry attempts on transient errors.
     pub max_provider_retries: u32,
     /// Effective `[resume]` restoration preferences.
@@ -749,6 +754,8 @@ pub enum UiCommand {
         from_turn: usize,
         /// Optional 1-based row index; `None` restores all tracked files in range.
         index: Option<usize>,
+        /// Expected workspace-relative path confirmed by the user (guards against index shift).
+        expected_path: Option<PathBuf>,
     },
     /// Rewind the conversation to `point`, optionally restoring workspace files atomically.
     Rewind {
@@ -966,10 +973,15 @@ impl fmt::Debug for UiCommand {
                 .field("from_turn", from_turn)
                 .field("index", index)
                 .finish(),
-            Self::RestoreChange { from_turn, index } => f
+            Self::RestoreChange {
+                from_turn,
+                index,
+                expected_path,
+            } => f
                 .debug_struct("RestoreChange")
                 .field("from_turn", from_turn)
                 .field("index", index)
+                .field("expected_path", expected_path)
                 .finish(),
             Self::Rewind {
                 point,

@@ -573,7 +573,7 @@ mod tests {
             serde_json::from_str(&encoded).expect("deserialize default preferences");
         assert_eq!(prefs, decoded);
         assert_eq!(decoded.version, 1);
-        assert!(decoded.collapsed_workspaces.is_empty());
+        assert_eq!(decoded.collapsed_workspaces, Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -597,7 +597,7 @@ mod tests {
             decoded.recent_workspaces,
             vec![PathBuf::from("/work/medal")]
         );
-        assert!(decoded.collapsed_workspaces.is_empty());
+        assert_eq!(decoded.collapsed_workspaces, Vec::<PathBuf>::new());
     }
 
     #[test]

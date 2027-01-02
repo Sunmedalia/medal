@@ -456,12 +456,14 @@ impl AppState {
         workspace_root: PathBuf,
         session: Option<Entity<SessionViewModel>>,
     ) -> TabId {
-        self.expand_workspace_pure(&workspace_root);
-        self.record_recent_workspace(workspace_root.clone());
-        let id = self
-            .active_tab
-            .or_else(|| self.tabs.first().map(|t| t.id))
-            .unwrap_or_default();
+        if !workspace_root.as_os_str().is_empty() {
+            self.expand_workspace_pure(&workspace_root);
+            self.record_recent_workspace(workspace_root.clone());
+        }
+        // Always mint a fresh TabId on workspace/session binding so child observers
+        // (`SidebarView`, `TitlebarView`) re-subscribe to the new `SessionViewModel` and
+        // `MainShell::handle_bridge_event` can reliably discard events from the prior runtime.
+        let id = TabId::new();
         let entry = TabEntry::new(id, workspace_root, session);
         self.tabs.clear();
         self.tabs.push(entry);
@@ -845,6 +847,9 @@ impl AppState {
     /// Record a workspace directory at the front of [`DesktopPreferences::recent_workspaces`],
     /// deduplicating existing entries and capping the list length.
     pub fn record_recent_workspace(&mut self, path: PathBuf) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
         self.preferences
             .recent_workspaces
             .retain(|existing| *existing != path);
@@ -1149,7 +1154,7 @@ mod tests {
         assert_eq!(app.tabs.len(), 1);
 
         let id2 = app.set_active_session_pure(PathBuf::from("/work/second"), None);
-        assert_eq!(id1, id2);
+        assert_ne!(id1, id2);
         assert_eq!(app.workspace_root(), Some(Path::new("/work/second")));
         assert_eq!(app.tabs.len(), 1);
 
@@ -1185,7 +1190,7 @@ mod tests {
 
         assert!(!app.is_workspace_collapsed(ws_a));
         assert!(!app.toggle_workspace_collapsed_pure(Path::new("")));
-        assert!(app.preferences.collapsed_workspaces.is_empty());
+        assert_eq!(app.preferences.collapsed_workspaces, Vec::<PathBuf>::new());
 
         // Collapse ws_a and verify trailing-slash equivalence.
         assert!(app.toggle_workspace_collapsed_pure(ws_a));
@@ -1195,7 +1200,7 @@ mod tests {
         // Toggling again expands ws_a cleanly.
         assert!(!app.toggle_workspace_collapsed_pure(Path::new("/work/alpha/")));
         assert!(!app.is_workspace_collapsed(ws_a));
-        assert!(app.preferences.collapsed_workspaces.is_empty());
+        assert_eq!(app.preferences.collapsed_workspaces, Vec::<PathBuf>::new());
 
         // Collapse both ws_a and ws_b; switching active session to ws_b auto-expands ws_b only.
         assert!(app.toggle_workspace_collapsed_pure(ws_a));

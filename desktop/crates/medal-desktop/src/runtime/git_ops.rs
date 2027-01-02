@@ -2,8 +2,9 @@
 //! and AI code-review prompt preparation helpers for Medal Desktop.
 
 use std::fmt::Write as _;
-use std::io::ErrorKind;
-use std::path::{Component, Path};
+use std::io::{ErrorKind, Read as _};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use medal_app::review::{prepare_review_prompt, run_git_capture};
@@ -79,7 +80,7 @@ pub async fn create_github_pr(
         .map(validate_git_ref)
         .transpose()?;
 
-    let mut cmd = Command::new("gh");
+    let mut cmd = Command::new(resolve_gh_program());
     cmd.args(["pr", "create", "--title", clean_title, "--body", body]);
     if let Some(base_ref) = clean_base.as_deref() {
         cmd.args(["--base", base_ref]);
@@ -87,7 +88,10 @@ pub async fn create_github_pr(
     if draft {
         cmd.arg("--draft");
     }
-    cmd.current_dir(workspace).kill_on_drop(true);
+    cmd.current_dir(workspace)
+        .stdin(Stdio::null())
+        .env("GH_PROMPT_DISABLED", "1")
+        .kill_on_drop(true);
 
     let output = tokio::time::timeout(GH_CREATE_TIMEOUT, cmd.output())
         .await
@@ -196,7 +200,14 @@ fn collect_local_git_overview(workspace: &Path) -> GitOverviewView {
 
     if let Ok(status_raw) = run_git_capture(
         workspace,
-        &["status", "--porcelain=v2", "--branch", "-uall"],
+        &[
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-uall",
+        ],
     ) {
         parse_porcelain_v2(&status_raw, &mut overview);
     }
@@ -281,10 +292,10 @@ pub(crate) fn parse_porcelain_v2(raw: &str, overview: &mut GitOverviewView) {
                 });
             }
         } else if let Some(path) = line.strip_prefix("? ") {
-            let trimmed = path.trim();
-            if !trimmed.is_empty() {
+            let clean = path.trim_end_matches(['\r', '\n']);
+            if !clean.is_empty() {
                 overview.files.push(GitFileEntry {
-                    path: trimmed.to_owned(),
+                    path: clean.to_owned(),
                     code: "??".to_owned(),
                     kind: GitFileChangeKind::Untracked,
                     staged: false,
@@ -407,7 +418,26 @@ fn load_git_file_diff_blocking(
         return Ok(diff);
     }
 
-    // Fallback for untracked files: synthesize a clean unified diff preview if readable UTF-8.
+    // Fallback for untracked files: confirm the file is actually untracked, stays within
+    // the canonical workspace root (blocking intermediate directory symlink escapes), and
+    // read at most `MAX_UNTRACKED_PREVIEW_BYTES + 1` bytes so large files cannot cause OOM.
+    let untracked = run_git_capture(
+        workspace,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            rel_path,
+        ],
+    )
+    .is_ok_and(|out| !out.trim().is_empty());
+    if !untracked {
+        return Ok(diff);
+    }
+
     let full = workspace.join(rel_path);
     let Ok(meta) = std::fs::symlink_metadata(&full) else {
         return Ok(diff);
@@ -415,12 +445,27 @@ fn load_git_file_diff_blocking(
     if meta.is_symlink() || !meta.is_file() {
         return Ok(diff);
     }
-    let bytes =
-        std::fs::read(&full).map_err(|err| format!("failed to read '{rel_path}': {err}"))?;
+    let canon_ws = std::fs::canonicalize(workspace)
+        .map_err(|err| format!("failed to canonicalize workspace: {err}"))?;
+    let canon_full = std::fs::canonicalize(&full)
+        .map_err(|err| format!("failed to canonicalize '{rel_path}': {err}"))?;
+    if !canon_full.starts_with(&canon_ws) {
+        return Err(format!(
+            "refusing to read '{rel_path}': resolved path escapes workspace"
+        ));
+    }
+
+    let file = std::fs::File::open(&canon_full)
+        .map_err(|err| format!("failed to read '{rel_path}': {err}"))?;
+    let cap = (MAX_UNTRACKED_PREVIEW_BYTES as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read '{rel_path}': {err}"))?;
     if bytes.iter().take(8192).any(|&b| b == 0) {
         return Ok(format!(
             "diff --git a/{rel_path} b/{rel_path}\nnew file (untracked binary file, {} bytes)\n",
-            bytes.len()
+            meta.len()
         ));
     }
     let truncated = bytes.len() > MAX_UNTRACKED_PREVIEW_BYTES;
@@ -450,7 +495,7 @@ fn load_git_file_diff_blocking(
 }
 
 pub(crate) async fn query_github_pr(workspace: &Path) -> GhPrState {
-    let mut cmd = Command::new("gh");
+    let mut cmd = Command::new(resolve_gh_program());
     cmd.args([
         "pr",
         "view",
@@ -458,6 +503,8 @@ pub(crate) async fn query_github_pr(workspace: &Path) -> GhPrState {
         "number,title,state,url,headRefName,baseRefName,isDraft,reviewDecision,statusCheckRollup",
     ])
     .current_dir(workspace)
+    .stdin(Stdio::null())
+    .env("GH_PROMPT_DISABLED", "1")
     .kill_on_drop(true);
 
     let output = match tokio::time::timeout(GH_VIEW_TIMEOUT, cmd.output()).await {
@@ -594,6 +641,24 @@ pub(crate) fn parse_gh_pr_json(raw: &str) -> Result<PullRequestView, String> {
         checks_failed,
         checks_pending,
     })
+}
+
+fn resolve_gh_program() -> PathBuf {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("gh");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    for fallback in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"] {
+        let candidate = Path::new(fallback);
+        if candidate.is_file() {
+            return candidate.to_path_buf();
+        }
+    }
+    PathBuf::from("gh")
 }
 
 fn validate_relative_git_path(path: &str) -> Result<String, String> {
@@ -825,5 +890,70 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn untracked_preview_handles_cjk_rejects_symlink_escape_and_bounds_large_files() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let outside_secret = outside.path().join("secret.txt");
+        std::fs::write(&outside_secret, "TOP_SECRET_VALUE\n").expect("write outside secret");
+
+        let git = |args: &[&str]| {
+            let status = StdCommand::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "user.name", "Dev"]);
+        std::fs::write(dir.path().join("init.txt"), "init\n").expect("write init");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // 1. Non-ASCII CJK filename must not be octal-escaped in git overview or diff.
+        let cjk_name = "中文说明.txt";
+        std::fs::write(dir.path().join(cjk_name), "你好世界\n").expect("write cjk");
+        let overview = collect_git_overview(dir.path()).await;
+        assert!(
+            overview
+                .files
+                .iter()
+                .any(|f| f.path == cjk_name && f.untracked),
+            "expected unquoted CJK filename in {:?}",
+            overview.files
+        );
+        let cjk_diff = load_git_file_diff(dir.path(), cjk_name, false)
+            .await
+            .expect("cjk untracked diff");
+        assert!(cjk_diff.contains("+你好世界"), "{cjk_diff}");
+
+        // 2. Intermediate directory symlink escaping workspace must be rejected.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("escape_dir"))
+                .expect("create dir symlink");
+            let escape_res = load_git_file_diff(dir.path(), "escape_dir/secret.txt", false).await;
+            assert!(
+                escape_res.is_err()
+                    || !escape_res
+                        .as_ref()
+                        .is_ok_and(|s| s.contains("TOP_SECRET_VALUE")),
+                "symlink escape must not leak outside file: {escape_res:?}"
+            );
+        }
+
+        // 3. Large untracked file preview must be bounded instead of reading unbounded bytes.
+        let large_name = "large.log";
+        let large_body = "x".repeat(MAX_UNTRACKED_PREVIEW_BYTES + 64 * 1024);
+        std::fs::write(dir.path().join(large_name), large_body).expect("write large");
+        let large_diff = load_git_file_diff(dir.path(), large_name, false)
+            .await
+            .expect("large untracked diff");
+        assert!(large_diff.contains("preview truncated at"), "{large_diff}");
+        assert!(large_diff.len() < MAX_UNTRACKED_PREVIEW_BYTES + 4096);
     }
 }

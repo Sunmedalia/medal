@@ -19,6 +19,7 @@ use crate::theme::MedalTheme;
 use crate::ui::chat::tool_card::{format_bytes_u64, format_duration_ms};
 use crate::ui::primitives::markdown::{
     copy_text_button, render_markdown_blocks, render_selectable_plain_text,
+    render_streaming_markdown_blocks,
 };
 use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, chrome};
 
@@ -738,6 +739,12 @@ fn render_assistant_text_inner(
         .child(header_left)
         .child(copy_btn);
 
+    let rendered_md = if is_streaming {
+        render_streaming_markdown_blocks(("assistant-md", id), markdown, theme)
+    } else {
+        render_markdown_blocks(("assistant-md", id), markdown, theme)
+    };
+
     let mut body = div()
         .w_full()
         .group(group_name)
@@ -746,11 +753,7 @@ fn render_assistant_text_inner(
         .flex()
         .flex_col()
         .child(header)
-        .child(render_markdown_blocks(
-            ("assistant-md", id),
-            markdown,
-            theme,
-        ));
+        .child(rendered_md);
 
     if is_streaming {
         let caret_color = theme.accent;

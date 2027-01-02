@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight,
+    App, AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
@@ -17,6 +17,7 @@ use medal_protocol::SessionId;
 use time::OffsetDateTime;
 
 use crate::runtime::protocol::SessionListItem;
+use crate::state::SessionViewModel;
 use crate::state::app_state::AppState;
 use crate::state::types::{SettingsSection, TabId};
 use crate::theme::{MedalTheme, metrics};
@@ -232,6 +233,24 @@ impl SidebarView {
             .update(cx, |state, cx| state.set_session_search(String::new(), cx));
     }
 
+    /// Whether any editor inside the sidebar (search or inline rename) has active IME preedit.
+    pub fn has_composing_editor(&self, cx: &App) -> bool {
+        self.search_editor.read(cx).is_composing()
+            || self
+                .renaming
+                .as_ref()
+                .is_some_and(|r| r.editor.read(cx).is_composing())
+    }
+
+    /// Whether any editor inside the sidebar currently holds window focus.
+    pub fn has_focused_editor(&self, window: &Window, cx: &App) -> bool {
+        self.search_editor.read(cx).is_focused(window)
+            || self
+                .renaming
+                .as_ref()
+                .is_some_and(|r| r.editor.read(cx).is_focused(window))
+    }
+
     /// Enter inline rename mode for `session_id`, prefilling and focusing a single-line
     /// [`TextEditor`] directly on the target row.
     pub fn begin_rename(
@@ -445,6 +464,9 @@ impl SidebarView {
                 })
                 .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
                     this.set_session_busy_banner(None, cx);
+                    if let Some(session) = this.app_state.read(cx).active_session() {
+                        session.update(cx, SessionViewModel::clear_session_busy_error);
+                    }
                 }))
                 .child("×")
         });
@@ -458,6 +480,9 @@ impl SidebarView {
         )
         .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
             this.session_busy_banner = None;
+            if let Some(session) = this.app_state.read(cx).active_session() {
+                session.update(cx, SessionViewModel::clear_session_busy_error);
+            }
             cx.emit(SidebarEvent::RefreshSessions);
             cx.notify();
         }));
@@ -1156,7 +1181,7 @@ impl Render for SidebarView {
         } else {
             active_busy_error
                 .as_deref()
-                .map(|msg| Self::render_session_busy_banner(msg, false, &theme, cx))
+                .map(|msg| Self::render_session_busy_banner(msg, true, &theme, cx))
         };
 
         let list_args = SessionListRenderArgs {
@@ -1959,7 +1984,7 @@ mod tests {
             groups[0].workspace_root,
             Some(PathBuf::from("/work/empty-active"))
         );
-        assert!(groups[0].sessions.is_empty());
+        assert_eq!(groups[0].sessions, Vec::<&SessionListItem>::new());
 
         // Trailing slash normalized and sessions ordered descending by updated_at_ms.
         assert_eq!(groups[2].label, "acme/api");

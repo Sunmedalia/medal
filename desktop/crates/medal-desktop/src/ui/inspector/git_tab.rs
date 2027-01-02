@@ -101,6 +101,8 @@ pub(super) enum PrFormMode {
 pub(super) struct GitTabState {
     pub(super) sub_section: GitSubSection,
     pub(super) review_scope: GitReviewScopeChoice,
+    pub(super) review_submitting: bool,
+    pub(super) review_error_baseline: Option<String>,
     pub(super) pr_form_mode: PrFormMode,
     pub(super) pr_draft: bool,
     pub(super) copied_pr_url: Option<String>,
@@ -124,6 +126,8 @@ impl GitTabState {
         Self {
             sub_section: GitSubSection::Files,
             review_scope: GitReviewScopeChoice::Uncommitted,
+            review_submitting: false,
+            review_error_baseline: None,
             pr_form_mode: PrFormMode::Closed,
             pr_draft: false,
             copied_pr_url: None,
@@ -145,11 +149,21 @@ impl GitTabState {
             || self.review_base_input.read(cx).is_composing()
     }
 
+    pub(super) fn has_focused_editor(&self, window: &gpui::Window, cx: &App) -> bool {
+        self.branch_input.read(cx).is_focused(window)
+            || self.pr_title_input.read(cx).is_focused(window)
+            || self.pr_base_input.read(cx).is_focused(window)
+            || self.pr_body_input.read(cx).is_focused(window)
+            || self.review_base_input.read(cx).is_focused(window)
+    }
+
     pub(super) fn reset_for_session(&mut self, cx: &mut Context<InspectorView>) {
         self.branch_input.update(cx, TextEditor::clear);
         self.switch_requested = false;
         self.sub_section = GitSubSection::Files;
         self.review_scope = GitReviewScopeChoice::Uncommitted;
+        self.review_submitting = false;
+        self.review_error_baseline = None;
         self.pr_form_mode = PrFormMode::Closed;
         self.pr_draft = false;
         self.copied_pr_url = None;
@@ -944,8 +958,17 @@ fn render_review_strip(
         );
     }
 
-    let review_btn: AnyElement = if is_busy {
-        disabled_button("Review with AI", ButtonSize::Sm, theme).into_any_element()
+    let review_btn: AnyElement = if is_busy || view.git_state().review_submitting {
+        disabled_button(
+            if view.git_state().review_submitting {
+                "Reviewing…"
+            } else {
+                "Review with AI"
+            },
+            ButtonSize::Sm,
+            theme,
+        )
+        .into_any_element()
     } else {
         chrome::button(
             "inspector-git-run-review",

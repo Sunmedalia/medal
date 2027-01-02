@@ -1,6 +1,7 @@
 //! Confirmation dialog for destructive and security-sensitive actions.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
@@ -170,15 +171,19 @@ pub fn confirm_event_for_action(action: &ConfirmAction) -> ConfirmModalEvent {
             ConfirmModalEvent::DeleteSession(*session_id)
         }
         ConfirmAction::RestoreSingleFile {
-            from_turn, index, ..
+            from_turn,
+            index,
+            path,
         } => ConfirmModalEvent::SendCommand(UiCommand::RestoreChange {
             from_turn: *from_turn,
             index: Some(*index),
+            expected_path: Some(PathBuf::from(path)),
         }),
         ConfirmAction::RestoreAllFiles { from_turn, .. } => {
             ConfirmModalEvent::SendCommand(UiCommand::RestoreChange {
                 from_turn: *from_turn,
                 index: None,
+                expected_path: None,
             })
         }
         ConfirmAction::RewindWithRestore { point } => {
@@ -454,7 +459,8 @@ mod tests {
             confirm_event_for_action(&restore_one),
             ConfirmModalEvent::SendCommand(UiCommand::RestoreChange {
                 from_turn: 3,
-                index: Some(2)
+                index: Some(2),
+                expected_path: Some(_),
             })
         ));
 
@@ -469,7 +475,8 @@ mod tests {
             confirm_event_for_action(&restore_all),
             ConfirmModalEvent::SendCommand(UiCommand::RestoreChange {
                 from_turn: 1,
-                index: None
+                index: None,
+                expected_path: None,
             })
         ));
 

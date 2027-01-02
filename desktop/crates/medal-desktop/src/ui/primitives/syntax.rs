@@ -319,6 +319,119 @@ fn highlight_diff_lines(code: &str, theme: &MedalTheme) -> Vec<HighlightedCodeLi
 }
 
 /// Highlight `code` line-by-line into GPUI [`HighlightStyle`] runs bounded to
+/// [`MAX_SYNTECT_HIGHLIGHT_LINES`] lines and [`MAX_SYNTECT_LINE_BYTES`] bytes per line, using a
+/// bounded process-wide cache so streaming re-parses reuse completed code blocks in O(1).
+///
+/// Outside tests, if [`prewarm_syntax_highlighter`] has not finished loading yet, returns plain
+/// unhighlighted lines immediately instead of blocking the UI thread.
+pub fn highlight_code_to_runs_cached(
+    code: &str,
+    lang: &str,
+    is_dark: bool,
+    theme: &MedalTheme,
+) -> Vec<HighlightedCodeLine> {
+    use std::collections::HashMap;
+    use std::hash::{Hash as _, Hasher as _};
+    use std::sync::Mutex;
+
+    const MAX_CODE_BLOCK_CACHE: usize = 128;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct CodeKey {
+        hash: u64,
+        len: usize,
+        is_dark: bool,
+    }
+
+    struct CachedBlock {
+        lang: String,
+        code: String,
+        lines: Vec<HighlightedCodeLine>,
+        last_used: u64,
+    }
+
+    struct BlockCache {
+        tick: u64,
+        entries: HashMap<CodeKey, CachedBlock>,
+    }
+
+    static CODE_CACHE: OnceLock<Mutex<BlockCache>> = OnceLock::new();
+
+    if code.is_empty() {
+        return Vec::new();
+    }
+
+    let norm = normalize_lang_token(lang);
+    if matches!(norm.as_str(), "diff" | "patch") {
+        return highlight_diff_lines(code, theme);
+    }
+
+    if !cfg!(test) && !is_syntax_engine_ready() {
+        prewarm_syntax_highlighter();
+        return code
+            .lines()
+            .map(|raw| HighlightedCodeLine {
+                text: expand_tabs(raw),
+                highlights: Vec::new(),
+            })
+            .collect();
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    norm.hash(&mut hasher);
+    code.hash(&mut hasher);
+    let key = CodeKey {
+        hash: hasher.finish(),
+        len: code.len(),
+        is_dark,
+    };
+
+    let cache = CODE_CACHE.get_or_init(|| {
+        Mutex::new(BlockCache {
+            tick: 0,
+            entries: HashMap::with_capacity(MAX_CODE_BLOCK_CACHE),
+        })
+    });
+    if let Ok(mut guard) = cache.lock() {
+        guard.tick = guard.tick.wrapping_add(1);
+        let now = guard.tick;
+        if let Some(hit) = guard.entries.get_mut(&key)
+            && hit.lang == norm
+            && hit.code == code
+        {
+            hit.last_used = now;
+            return hit.lines.clone();
+        }
+    }
+
+    let lines = highlight_code_to_runs(code, lang, is_dark, theme);
+    if let Ok(mut guard) = cache.lock() {
+        guard.tick = guard.tick.wrapping_add(1);
+        let now = guard.tick;
+        if guard.entries.len() >= MAX_CODE_BLOCK_CACHE
+            && !guard.entries.contains_key(&key)
+            && let Some(evict) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| *k)
+        {
+            guard.entries.remove(&evict);
+        }
+        guard.entries.insert(
+            key,
+            CachedBlock {
+                lang: norm,
+                code: code.to_owned(),
+                lines: lines.clone(),
+                last_used: now,
+            },
+        );
+    }
+    lines
+}
+
+/// Highlight `code` line-by-line into GPUI [`HighlightStyle`] runs bounded to
 /// [`MAX_SYNTECT_HIGHLIGHT_LINES`] lines and [`MAX_SYNTECT_LINE_BYTES`] bytes per line.
 ///
 /// Lines beyond the highlighting cap are still returned verbatim without styling so large outputs
@@ -546,8 +659,8 @@ mod tests {
         assert_eq!(dark_lines.len(), 3);
         assert_eq!(light_lines.len(), 3);
         assert!(dark_lines[1].text.starts_with("    format!"));
-        assert!(!dark_lines[0].highlights.is_empty());
-        assert!(!light_lines[0].highlights.is_empty());
+        assert_ne!(dark_lines[0].highlights, Vec::new());
+        assert_ne!(light_lines[0].highlights, Vec::new());
         assert_ne!(dark_lines[0].highlights, light_lines[0].highlights);
 
         let mono = font(MedalTheme::mono_font());
@@ -586,7 +699,7 @@ mod tests {
         }
 
         let flat = highlight_code(code, Some("rs"), true);
-        assert!(!flat.is_empty());
+        assert_ne!(flat, Vec::new());
         for (range, _) in &flat {
             assert!(range.start < range.end);
             assert!(range.end <= code.len());
@@ -603,18 +716,17 @@ mod tests {
         let highlighted = highlight_code_to_runs(&many_lines, "rs", true, &theme);
 
         assert_eq!(highlighted.len(), total_lines);
-        assert!(!highlighted[0].highlights.is_empty());
-        assert!(
-            highlighted[MAX_SYNTECT_HIGHLIGHT_LINES]
-                .highlights
-                .is_empty()
+        assert_ne!(highlighted[0].highlights, Vec::new());
+        assert_eq!(
+            highlighted[MAX_SYNTECT_HIGHLIGHT_LINES].highlights,
+            Vec::new()
         );
 
         let long_line = format!("let s = \"{}\";", "a".repeat(MAX_SYNTECT_LINE_BYTES + 64));
         let long_result = highlight_code_to_runs(&long_line, "rs", true, &theme);
         assert_eq!(long_result.len(), 1);
         assert_eq!(long_result[0].text, long_line);
-        assert!(long_result[0].highlights.is_empty());
+        assert_eq!(long_result[0].highlights, Vec::new());
     }
 
     #[test]
@@ -626,6 +738,6 @@ mod tests {
         assert_eq!(lines[2].highlights[0].1.color, Some(theme.diff_hunk_fg));
         assert_eq!(lines[3].highlights[0].1.color, Some(theme.diff_del_fg));
         assert_eq!(lines[4].highlights[0].1.color, Some(theme.diff_add_fg));
-        assert!(lines[5].highlights.is_empty());
+        assert_eq!(lines[5].highlights, Vec::new());
     }
 }

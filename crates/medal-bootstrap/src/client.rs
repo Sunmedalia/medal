@@ -506,9 +506,10 @@ impl NativeHost {
                 project_cfg: &mut self.launch.options.project_cfg,
                 startup_issues: &self.issues,
             };
-            let mut file_cfg = store.load_writable(&self.launch.config)?;
+            let (mut file_cfg, edit) = store.writable_edit(&self.launch.config)?;
             file_cfg.models.insert(model_id.clone(), cfg);
-            store.save_field(&self.launch.config, "models", Some(&model_id), &file_cfg)?;
+            let saved = edit.save_fields(&[("models", Some(&model_id))], &file_cfg)?;
+            store.store_saved(&self.launch.config, saved);
             store.settings_path(&self.launch.config).to_path_buf()
         };
         self.sync_custom_models_into_catalog();
@@ -550,11 +551,12 @@ impl NativeHost {
             project_cfg: &mut self.launch.options.project_cfg,
             startup_issues: &self.issues,
         };
-        let mut file_cfg = store.load_writable(&self.launch.config)?;
+        let (mut file_cfg, edit) = store.writable_edit(&self.launch.config)?;
         if file_cfg.models.remove(model_id).is_none() {
             return Ok(false);
         }
-        store.save_field(&self.launch.config, "models", Some(model_id), &file_cfg)?;
+        let saved = edit.save_fields(&[("models", Some(model_id))], &file_cfg)?;
+        store.store_saved(&self.launch.config, saved);
         self.launch.options.catalog = Some(default_reload_catalog(&self.launch.config));
         self.sync_custom_models_into_catalog();
         if self.launch.config.model_id == model_id {
@@ -596,7 +598,7 @@ impl NativeHost {
                 project_cfg: &mut self.launch.options.project_cfg,
                 startup_issues: &self.issues,
             };
-            let mut file_cfg = store.load_writable(&self.launch.config)?;
+            let (mut file_cfg, edit) = store.writable_edit(&self.launch.config)?;
 
             if let Some(ref raw) = patch.provider {
                 let norm = normalize_provider_id(raw);
@@ -626,7 +628,8 @@ impl NativeHost {
             if edits.is_empty() {
                 return Ok("No default settings changed.".to_owned());
             }
-            store.save_fields(&self.launch.config, &edits, &file_cfg)?;
+            let saved = edit.save_fields(&edits, &file_cfg)?;
+            store.store_saved(&self.launch.config, saved);
         }
 
         if patch.cache_ttl.is_some() {
@@ -648,16 +651,20 @@ impl NativeHost {
     pub async fn sync_models_dev(&mut self) -> Result<usize, CliError> {
         let cache_path = self.launch.config.cache_path.clone();
         let overlay = fetch_and_cache_catalog(&cache_path).await?;
+        Ok(self.apply_models_dev_overlay(overlay))
+    }
+
+    /// Merge a fetched `models.dev` catalog overlay onto built-ins and custom models.
+    pub fn apply_models_dev_overlay(&mut self, overlay: ModelCatalog) -> usize {
         let mut merged = ModelCatalog::builtin();
         merged.merge_overlay(overlay);
         self.launch.options.catalog = Some(merged);
         self.sync_custom_models_into_catalog();
-        Ok(self
-            .launch
+        self.launch
             .options
             .catalog
             .as_ref()
-            .map_or(0, ModelCatalog::len))
+            .map_or(0, ModelCatalog::len)
     }
 
     /// Persist runtime guardrails, discovery toggles, `[resume]`, and `[sandbox_policy]` defaults
@@ -672,16 +679,24 @@ impl NativeHost {
             ));
         }
 
+        if let Some(ref sp) = patch.sandbox_policy {
+            validate_sandbox_policy_paths(&self.launch.config, sp)?;
+        }
+
         let global_config_path = self.launch.config.medal_home.join("config.toml");
+        let prev_global = self.launch.options.global_cfg.clone();
+        let prev_project = self.launch.options.project_cfg.clone();
         let mut edits: Vec<(&str, Option<&str>)> = Vec::new();
-        {
+        let (settings_path, prev_bytes) = {
             let mut store = ConfigStore {
                 global_config_path: &global_config_path,
                 global_cfg: &mut self.launch.options.global_cfg,
                 project_cfg: &mut self.launch.options.project_cfg,
                 startup_issues: &self.issues,
             };
-            let mut file_cfg = store.load_writable(&self.launch.config)?;
+            let settings_path = store.settings_path(&self.launch.config).to_path_buf();
+            let prev_bytes = std::fs::read(&settings_path).ok();
+            let (mut file_cfg, edit) = store.writable_edit(&self.launch.config)?;
 
             if let Some(v) = patch.load_skills {
                 file_cfg.load_skills = Some(v);
@@ -731,8 +746,10 @@ impl NativeHost {
             if edits.is_empty() {
                 return Ok("No runtime preferences changed.".to_owned());
             }
-            store.save_fields(&self.launch.config, &edits, &file_cfg)?;
-        }
+            let saved = edit.save_fields(&edits, &file_cfg)?;
+            store.store_saved(&self.launch.config, saved);
+            (settings_path, prev_bytes)
+        };
 
         let prev_load_memory = self.launch.config.load_project_memory;
         if let Some(enabled) = patch.load_project_memory {
@@ -740,6 +757,16 @@ impl NativeHost {
         }
         if let Err(err) = medal_app::session::ConfigurationHost::reload_config(self, None).await {
             self.launch.config.load_project_memory = prev_load_memory;
+            self.launch.options.global_cfg = prev_global;
+            self.launch.options.project_cfg = prev_project;
+            match prev_bytes {
+                Some(bytes) => {
+                    let _ = std::fs::write(&settings_path, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&settings_path);
+                }
+            }
             return Err(err);
         }
         Ok(format!(
@@ -749,25 +776,31 @@ impl NativeHost {
     }
 
     fn sync_custom_models_into_catalog(&mut self) {
-        let Some(global_cfg) = self.launch.options.global_cfg.as_ref() else {
-            return;
-        };
         let catalog = self
             .launch
             .options
             .catalog
             .get_or_insert_with(ModelCatalog::builtin);
-        for (model_id, custom) in &global_cfg.models {
-            let mut entry = build_effective_catalog_entry(
-                catalog,
-                custom.provider.as_deref(),
-                model_id,
-                Some(custom),
-            );
-            if custom.base_url.is_some() {
-                entry.base_url.clone_from(&custom.base_url);
+        let project_models = (self.launch.config.explicit_config_path.is_some()
+            || self.launch.config.trust_project_config)
+            .then_some(self.launch.options.project_cfg.as_ref())
+            .flatten();
+        for cfg in [self.launch.options.global_cfg.as_ref(), project_models]
+            .into_iter()
+            .flatten()
+        {
+            for (model_id, custom) in &cfg.models {
+                let mut entry = build_effective_catalog_entry(
+                    catalog,
+                    custom.provider.as_deref(),
+                    model_id,
+                    Some(custom),
+                );
+                if custom.base_url.is_some() {
+                    entry.base_url.clone_from(&custom.base_url);
+                }
+                catalog.insert(entry);
             }
-            catalog.insert(entry);
         }
     }
 
@@ -1195,4 +1228,59 @@ impl medal_app::session::CredentialHost for NativeHost {
         }
         Ok(true)
     }
+}
+
+fn validate_sandbox_policy_paths(
+    cfg: &ResolvedConfig,
+    policy: &SandboxPolicyConfig,
+) -> Result<(), CliError> {
+    for raw in &policy.extra_writable_paths {
+        let normalized = medal_sandbox::normalize_extra_writable_path(raw, &cfg.workspace_root)
+            .ok_or_else(|| {
+                CliError::Config(format!(
+                    "refusing unsafe writable path '{}' (must not be '/', $HOME, or an ancestor of $HOME)",
+                    raw.display()
+                ))
+            })?;
+        if crate::reviewer::exposes_active_reviewer(cfg, &normalized) {
+            return Err(CliError::Config(format!(
+                "refusing to allow sandbox writes to '{}' while active approver '{}' resides under it",
+                normalized.display(),
+                cfg.approval.provider
+            )));
+        }
+        if !cfg.ephemeral {
+            let sess_canon = cfg
+                .session_dir
+                .canonicalize()
+                .unwrap_or_else(|_| cfg.session_dir.clone());
+            let norm_canon = normalized
+                .canonicalize()
+                .unwrap_or_else(|_| normalized.clone());
+            if sess_canon.starts_with(&norm_canon) || cfg.session_dir.starts_with(&normalized) {
+                return Err(CliError::Config(format!(
+                    "refusing to allow sandbox writes to '{}' because it contains session storage '{}'",
+                    normalized.display(),
+                    cfg.session_dir.display()
+                )));
+            }
+        }
+    }
+    for raw in &policy.allow_read_paths {
+        if medal_sandbox::expand_allow_read_paths(raw, &cfg.workspace_root).is_empty() {
+            return Err(CliError::Config(format!(
+                "refusing unsafe allow-read path '{}' (must not be '/', $HOME, or an ancestor of $HOME)",
+                raw.display()
+            )));
+        }
+    }
+    for raw in &policy.allow_unix_sockets {
+        if medal_sandbox::expand_host_socket_paths(raw, &cfg.workspace_root).is_empty() {
+            return Err(CliError::Config(format!(
+                "refusing unsafe Unix socket path '{}' (must not be '/', $HOME, or an ancestor of $HOME)",
+                raw.display()
+            )));
+        }
+    }
+    Ok(())
 }

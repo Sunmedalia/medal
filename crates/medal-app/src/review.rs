@@ -407,6 +407,8 @@ pub fn run_git_capture(workspace_root: &Path, args: &[&str]) -> Result<String, A
     }
     let output = git
         .current_dir(workspace_root)
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .map_err(|err| AppError::Config(format!("failed to invoke git: {err}")))?;
     if !output.status.success() {

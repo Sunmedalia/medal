@@ -41,6 +41,17 @@ pub(super) struct Terminal {
     preedit: String,
     scroll_delta: f32,
     pub(super) exited: bool,
+    pump_task: Option<gpui::Task<()>>,
+}
+
+struct PendingRun {
+    row_y: f32,
+    start_col: usize,
+    next_col: usize,
+    fg: gpui::Hsla,
+    bold: bool,
+    italic: bool,
+    text: String,
 }
 impl Terminal {
     pub(super) fn new(
@@ -54,7 +65,7 @@ impl Terminal {
             &TermSize::new(80, 24),
             Replies(shell.input.clone()),
         );
-        cx.spawn(async move |weak, cx| {
+        let pump_task = cx.spawn(async move |weak, cx| {
             let mut parser: Processor = Processor::new();
             while let Ok(bytes) = output.recv().await {
                 if weak
@@ -82,8 +93,7 @@ impl Terminal {
                 cx.notify();
             });
             let _ = owner.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+        });
         Self {
             shell,
             grid,
@@ -95,7 +105,14 @@ impl Terminal {
             preedit: String::new(),
             scroll_delta: 0.,
             exited: false,
+            pump_task: Some(pump_task),
         }
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.pump_task = None;
+        self.shell.reap();
+        self.exited = true;
     }
     pub(super) fn is_composing(&self) -> bool {
         !self.preedit.is_empty()
@@ -139,9 +156,31 @@ impl Terminal {
                 _ => return,
             }
         } else {
-            // Printable text goes through GPUI's native text input path (including IME).
-            if !mods.alt
-                && !mods.control
+            // Support macOS Option+Backspace / Option+Left / Option+Right word editing.
+            if mods.alt && !mods.control {
+                match k.key.as_str() {
+                    "backspace" => {
+                        self.send(b"\x1b\x7f".to_vec(), cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "left" => {
+                        self.send(b"\x1bb".to_vec(), cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "right" => {
+                        self.send(b"\x1bf".to_vec(), cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            // Printable text (including Option-composed symbols like `|`, `\`, `[`, `]`, `{`,
+            // `}`, `~`, `@` on non-US macOS layouts and IME input) goes through GPUI's native
+            // `NSTextInputClient` path.
+            if !mods.control
                 && k.key_char.is_some()
                 && (k.key.chars().count() == 1 || k.key == "space")
             {
@@ -194,6 +233,7 @@ impl Terminal {
         }
     }
     #[allow(
+        clippy::too_many_lines,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
@@ -214,23 +254,63 @@ impl Terminal {
             .shape_line("M".into(), FONT, &[run], None)
             .width
             .max(px(1.));
-        let cols = ((bounds.size.width / self.width) as u16).max(2);
-        let rows = ((bounds.size.height / HEIGHT) as u16).max(1);
-        if self.grid.columns() != usize::from(cols) || self.grid.screen_lines() != usize::from(rows)
-        {
-            self.grid.resize(TermSize::new(cols.into(), rows.into()));
-            self.shell.resize(rows, cols);
+        if bounds.size.width >= px(20.) && bounds.size.height >= px(20.) {
+            let cols = ((bounds.size.width / self.width) as u16).max(2);
+            let rows = ((bounds.size.height / HEIGHT) as u16).max(1);
+            if self.grid.columns() != usize::from(cols)
+                || self.grid.screen_lines() != usize::from(rows)
+            {
+                self.grid.resize(TermSize::new(cols.into(), rows.into()));
+                self.shell.resize(rows, cols);
+            }
         }
         let focused = self.focus.is_focused(window);
         let content = self.grid.renderable_content();
+        let default_bg = self.palette.background();
+
+        // Batch adjacent cells on the same visual row with identical font style & foreground
+        // color so CoreText shapes per-run instead of per-cell.
+        let flush_run = |pending: &mut Option<PendingRun>,
+                         origin_base: Point<Pixels>,
+                         cell_w: Pixels,
+                         base_font: &gpui::Font,
+                         window: &mut Window,
+                         cx: &mut App| {
+            let Some(run_buf) = pending.take() else {
+                return;
+            };
+            if run_buf.text.is_empty() {
+                return;
+            }
+            let mut face = base_font.clone();
+            if run_buf.bold {
+                face.weight = FontWeight::BOLD;
+            }
+            if run_buf.italic {
+                face.style = gpui::FontStyle::Italic;
+            }
+            let tr = TextRun {
+                len: run_buf.text.len(),
+                font: face,
+                color: run_buf.fg,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let pos =
+                origin_base + point(cell_w * run_buf.start_col as f32, HEIGHT * run_buf.row_y);
+            let line = window
+                .text_system()
+                .shape_line(run_buf.text.into(), FONT, &[tr], None);
+            let _ = line.paint(pos, HEIGHT, window, cx);
+        };
+
+        let mut pending_run: Option<PendingRun> = None;
         for indexed in content.display_iter {
             let p = indexed.point;
             let cell = indexed.cell;
-            let origin = self.origin
-                + point(
-                    self.width * p.column.0 as f32,
-                    HEIGHT * (p.line.0 as f32 + content.display_offset as f32),
-                );
+            let row_y = p.line.0 as f32 + content.display_offset as f32;
+            let origin = self.origin + point(self.width * p.column.0 as f32, HEIGHT * row_y);
             let mut fg = self.palette.resolve(cell.fg, content.colors);
             let mut bg = self.palette.resolve(cell.bg, content.colors);
             let cursor =
@@ -239,7 +319,7 @@ impl Terminal {
             if cell.flags.contains(Flags::INVERSE) ^ (cursor || selected) {
                 std::mem::swap(&mut fg, &mut bg);
             }
-            if bg != self.palette.background() {
+            if bg != default_bg {
                 window.paint_quad(fill(Bounds::new(origin, size(self.width, HEIGHT)), bg));
             }
             if cell.flags.contains(Flags::UNDERLINE) {
@@ -251,41 +331,80 @@ impl Terminal {
                     fg,
                 ));
             }
-            let text = if cursor && !self.preedit.is_empty() {
-                self.preedit.clone()
-            } else {
-                if cell.c == ' '
-                    || cell
-                        .flags
-                        .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER)
-                {
-                    continue;
-                }
-                let mut text = cell.c.to_string();
+            if cell.c == ' '
+                || cell
+                    .flags
+                    .intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER)
+            {
+                flush_run(&mut pending_run, self.origin, self.width, &base, window, cx);
+                continue;
+            }
+            let bold = cell.flags.contains(Flags::BOLD);
+            let italic = cell.flags.contains(Flags::ITALIC);
+            let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let can_append = pending_run.as_ref().is_some_and(|r| {
+                !is_wide
+                    && (r.row_y - row_y).abs() < f32::EPSILON
+                    && r.next_col == p.column.0
+                    && r.fg == fg
+                    && r.bold == bold
+                    && r.italic == italic
+            });
+            if !can_append {
+                flush_run(&mut pending_run, self.origin, self.width, &base, window, cx);
+                pending_run = Some(PendingRun {
+                    row_y,
+                    start_col: p.column.0,
+                    next_col: p.column.0,
+                    fg,
+                    bold,
+                    italic,
+                    text: String::new(),
+                });
+            }
+            if let Some(r) = &mut pending_run {
+                r.text.push(cell.c);
                 if let Some(extra) = cell.zerowidth() {
-                    text.extend(extra);
+                    r.text.extend(extra);
                 }
-                text
-            };
-            let mut face = base.clone();
-            if cell.flags.contains(Flags::BOLD) {
-                face.weight = FontWeight::BOLD;
+                r.next_col = p.column.0 + if is_wide { 2 } else { 1 };
+                if is_wide {
+                    flush_run(&mut pending_run, self.origin, self.width, &base, window, cx);
+                }
             }
-            if cell.flags.contains(Flags::ITALIC) {
-                face.style = gpui::FontStyle::Italic;
-            }
+        }
+        flush_run(&mut pending_run, self.origin, self.width, &base, window, cx);
+
+        // Paint active IME preedit on top of the cursor with an opaque background so CJK
+        // composition never collides with underlying terminal cells.
+        if focused && !self.preedit.is_empty() {
+            let p = content.cursor.point;
+            let preedit_origin = self.origin
+                + point(
+                    self.width * p.column.0 as f32,
+                    HEIGHT * (p.line.0 as f32 + content.display_offset as f32),
+                );
             let run = TextRun {
-                len: text.len(),
-                font: face,
-                color: fg,
+                len: self.preedit.len(),
+                font: base,
+                color: self.palette.foreground(),
                 background_color: None,
-                underline: None,
+                underline: Some(gpui::UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(self.palette.foreground()),
+                    wavy: false,
+                }),
                 strikethrough: None,
             };
-            let line = window
-                .text_system()
-                .shape_line(text.into(), FONT, &[run], None);
-            let _ = line.paint(origin, HEIGHT, window, cx);
+            let line =
+                window
+                    .text_system()
+                    .shape_line(self.preedit.clone().into(), FONT, &[run], None);
+            window.paint_quad(fill(
+                Bounds::new(preedit_origin, size(line.width.max(self.width), HEIGHT)),
+                default_bg,
+            ));
+            let _ = line.paint(preedit_origin, HEIGHT, window, cx);
         }
     }
 }
@@ -474,8 +593,13 @@ impl EntityInputHandler for Terminal {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let p = self.grid.grid().cursor.point;
+        let offset = self.grid.grid().display_offset() as f32;
         Some(Bounds::new(
-            self.origin + point(self.width * p.column.0 as f32, HEIGHT * p.line.0 as f32),
+            self.origin
+                + point(
+                    self.width * p.column.0 as f32,
+                    HEIGHT * (p.line.0 as f32 + offset),
+                ),
             size(self.width, HEIGHT),
         ))
     }

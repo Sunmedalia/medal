@@ -75,10 +75,36 @@ pub fn range_to_utf16(text: &str, range: &Range<usize>) -> Range<usize> {
     if start <= end { start..end } else { end..start }
 }
 
+fn offset_from_utf16_floor(text: &str, utf16_offset: usize) -> usize {
+    let mut utf8 = 0;
+    let mut utf16 = 0;
+    for ch in text.chars() {
+        let next_utf16 = utf16 + ch.len_utf16();
+        if next_utf16 > utf16_offset {
+            break;
+        }
+        utf16 = next_utf16;
+        utf8 += ch.len_utf8();
+    }
+    utf8
+}
+
 /// Convert a UTF-16 code-unit range to an ordered, valid UTF-8 byte range.
+///
+/// Non-empty ranges whose start falls mid-surrogate floor `start` and ceil `end` so the returned
+/// UTF-8 range expands to cover the complete Unicode scalar value rather than dropping it.
 pub fn range_from_utf16(text: &str, range_utf16: &Range<usize>) -> Range<usize> {
-    let start = offset_from_utf16(text, range_utf16.start);
-    let end = offset_from_utf16(text, range_utf16.end);
+    let (lo, hi) = if range_utf16.start <= range_utf16.end {
+        (range_utf16.start, range_utf16.end)
+    } else {
+        (range_utf16.end, range_utf16.start)
+    };
+    if lo == hi {
+        let pos = offset_from_utf16(text, lo);
+        return pos..pos;
+    }
+    let start = offset_from_utf16_floor(text, lo);
+    let end = offset_from_utf16(text, hi);
     if start <= end { start..end } else { end..start }
 }
 

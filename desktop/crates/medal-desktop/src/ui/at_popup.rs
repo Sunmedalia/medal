@@ -211,7 +211,10 @@ pub fn format_at_replacement(relative_path: &str, is_dir: bool) -> String {
         trimmed.to_owned()
     };
 
-    if normalized.chars().any(char::is_whitespace) {
+    if normalized
+        .chars()
+        .any(|c| c.is_whitespace() || is_bare_at_terminator(c))
+    {
         format!("@\"{normalized}\" ")
     } else {
         format!("@{normalized} ")

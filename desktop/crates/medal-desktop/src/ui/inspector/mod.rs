@@ -89,7 +89,14 @@ impl InspectorView {
                 TextEditorEvent::Change(_) => cx.notify(),
                 TextEditorEvent::Submit => {
                     let name = input.read(cx).text().trim().to_owned();
-                    this.switch_branch(name, false, cx);
+                    let create = this
+                        .session
+                        .read(cx)
+                        .model
+                        .git_overview
+                        .as_ref()
+                        .is_some_and(|ov| !ov.branches.contains(&name));
+                    this.switch_branch(name, create, cx);
                 }
                 _ => {}
             },
@@ -111,6 +118,12 @@ impl InspectorView {
             }
         });
 
+        let pr_body_sub = cx.subscribe(&git_state.pr_body_input, |_this, editor, event, cx| {
+            if matches!(event, TextEditorEvent::Submit) {
+                editor.update(cx, |ed, cx| ed.insert_text("\n", cx));
+            }
+        });
+
         let review_base_sub =
             cx.subscribe(&git_state.review_base_input, |this, _editor, event, cx| {
                 if matches!(event, TextEditorEvent::Submit) {
@@ -128,7 +141,13 @@ impl InspectorView {
             git_state,
             terminal_state,
             session_subscription,
-            _editor_subscriptions: vec![branch_sub, pr_title_sub, pr_base_sub, review_base_sub],
+            _editor_subscriptions: vec![
+                branch_sub,
+                pr_title_sub,
+                pr_base_sub,
+                pr_body_sub,
+                review_base_sub,
+            ],
         }
     }
 
@@ -141,6 +160,11 @@ impl InspectorView {
             };
 
             let model = &session.read(cx).model;
+            if this.git_state.review_submitting
+                && (model.is_busy || model.last_error != this.git_state.review_error_baseline)
+            {
+                this.git_state.review_submitting = false;
+            }
             if this.git_state.switch_requested && !model.branch_pending {
                 this.git_state.switch_requested = false;
                 if model.branch_error.is_none() {
@@ -191,10 +215,22 @@ impl InspectorView {
         }
     }
 
+    pub(crate) fn close_terminal(&mut self, cx: &mut Context<Self>) {
+        if let Some(shell) = self.terminal_state.shell.take() {
+            shell.update(cx, |term, _cx| term.shutdown());
+        }
+        self.terminal_state.shell_error = None;
+    }
+
     pub(crate) fn focus_terminal(&self, window: &mut Window, cx: &App) {
         if let Some(shell) = &self.terminal_state.shell {
             shell.read(cx).focus(window);
         }
+    }
+
+    /// Return `true` if any editor input inside the inspector currently holds window focus.
+    pub fn has_focused_editor(&self, window: &Window, cx: &App) -> bool {
+        self.git_state.has_focused_editor(window, cx)
     }
 
     pub(crate) fn collapse(&mut self, cx: &mut Context<Self>) {
@@ -295,11 +331,15 @@ impl InspectorView {
     ) {
         if self.git_state.review_scope != scope {
             self.git_state.review_scope = scope;
+            self.git_state.review_submitting = false;
             cx.notify();
         }
     }
 
     pub(super) fn toggle_pr_form(&mut self, cx: &mut Context<Self>) {
+        if self.git_state.pr_form_mode == PrFormMode::Submitting {
+            return;
+        }
         if self.git_state.pr_form_mode == PrFormMode::Closed {
             self.git_state.pr_form_mode = PrFormMode::Open;
         } else {
@@ -366,7 +406,10 @@ impl InspectorView {
     }
 
     pub(super) fn trigger_code_review(&mut self, cx: &mut Context<Self>) {
-        let (is_busy, pr_base_ref) = {
+        if self.git_state.review_submitting {
+            return;
+        }
+        let (is_busy, last_error, pr_base_ref) = {
             let vm = self.session.read(cx);
             let pr_base = vm
                 .model
@@ -376,7 +419,7 @@ impl InspectorView {
                     GhAvailability::Ready(pr) => Some(pr.base_ref.clone()),
                     _ => None,
                 });
-            (vm.model.is_busy, pr_base)
+            (vm.model.is_busy, vm.model.last_error.clone(), pr_base)
         };
         if is_busy {
             return;
@@ -387,6 +430,9 @@ impl InspectorView {
             .git_state
             .review_scope
             .to_review_scope(&base_override, pr_base_ref.as_deref());
+
+        self.git_state.review_submitting = true;
+        self.git_state.review_error_baseline = last_error;
 
         cx.emit(InspectorEvent::SendCommand(UiCommand::RunCodeReview {
             scope,
@@ -405,6 +451,10 @@ impl InspectorView {
             path: path.clone(),
             staged,
         });
+        self.session.update(cx, |vm, cx| {
+            vm.model.loaded_git_diff = None;
+            cx.notify();
+        });
         cx.emit(InspectorEvent::SendCommand(UiCommand::LoadGitFileDiff {
             path,
             staged,
@@ -414,6 +464,10 @@ impl InspectorView {
 
     pub(super) fn select_git_commit_diff(&mut self, sha: String, cx: &mut Context<Self>) {
         self.git_state.selected_diff = Some(GitDiffSelection::Commit(sha.clone()));
+        self.session.update(cx, |vm, cx| {
+            vm.model.loaded_git_diff = None;
+            cx.notify();
+        });
         cx.emit(InspectorEvent::SendCommand(UiCommand::LoadGitCommitDiff {
             sha,
         }));

@@ -172,6 +172,13 @@ impl SessionViewModel {
         self.expanded_tool_calls.contains(call_id)
     }
 
+    /// Dismiss any `SessionBusy` diagnostic stored on [`SessionModel`] and notify observers.
+    pub fn clear_session_busy_error(&mut self, cx: &mut Context<Self>) {
+        if self.model.clear_session_busy_error() {
+            cx.notify();
+        }
+    }
+
     /// Toggle the expanded state of an [`DesktopTranscriptItem::AssistantThinking`] item by its
     /// transcript index and notify observers.
     pub fn toggle_thinking_expanded(&mut self, item_index: usize, cx: &mut Context<Self>) -> bool {
@@ -394,6 +401,8 @@ impl SessionViewModel {
         if effects.full_list_reset {
             self.expanded_tool_calls.clear();
             self.expanded_thinking_ids.clear();
+            self.attachments.clear();
+            self.composer_prefill = None;
             self.selected_change_index = None;
             self.pinned_to_bottom = true;
             self.unread_count = 0;
@@ -458,7 +467,7 @@ mod tests {
         assert_eq!(vm.attachments.len(), 1);
         let taken = vm.take_attachments_pure();
         assert_eq!(taken.len(), 1);
-        assert!(vm.attachments.is_empty());
+        assert_eq!(vm.attachments, Vec::new());
 
         // Tool expansion persists across ToolStarted -> ToolFinished
         let turn_id = TurnId::new();
