@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    div, px,
+    IntoElement, ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, div, point, px,
 };
 
 use crate::runtime::protocol::{
@@ -23,10 +23,10 @@ use crate::ui::inspector::{
     InspectorView, disabled_button, disabled_icon_label_button, icon_label_button,
 };
 use crate::ui::primitives::diff_view::{
-    DiffExpandHandler, parse_unified_diff_cached, render_parsed_diff_with_expand,
+    DiffExpandHandler, ScrollableDiffIds, parse_unified_diff_cached, render_scrollable_parsed_diff,
 };
 use crate::ui::primitives::{
-    BadgeTone, ButtonSize, ButtonVariant, IconName, TextEditor, chrome, icons,
+    BadgeTone, ButtonSize, ButtonVariant, IconName, ScrollbarState, TextEditor, chrome, icons,
 };
 
 /// Maximum diff lines displayed inside the Git inspector unified diff pane before clicking
@@ -132,6 +132,8 @@ pub(super) struct GitTabState {
     pub(super) pr_draft: bool,
     pub(super) selected_diff: Option<GitDiffSelection>,
     pub(super) diff_expanded: bool,
+    pub(super) diff_scroll: ScrollHandle,
+    pub(super) diff_scrollbar_state: ScrollbarState,
     pub(super) branch_dropdown_open: bool,
     pub(super) switch_requested: bool,
     pub(super) commit_requested: bool,
@@ -155,6 +157,8 @@ impl GitTabState {
             pr_draft: false,
             selected_diff: None,
             diff_expanded: false,
+            diff_scroll: ScrollHandle::new(),
+            diff_scrollbar_state: ScrollbarState::new(),
             branch_dropdown_open: false,
             switch_requested: false,
             commit_requested: false,
@@ -208,8 +212,14 @@ impl GitTabState {
         self.pr_draft = false;
         self.selected_diff = None;
         self.diff_expanded = false;
+        self.reset_diff_scroll();
         self.branch_dropdown_open = false;
         self.confirming_discard_path = None;
+    }
+
+    pub(super) fn reset_diff_scroll(&self) {
+        self.diff_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.diff_scrollbar_state.reset();
     }
 
     pub(super) fn close_and_clear_pr_form(&mut self, cx: &mut Context<InspectorView>) {
@@ -383,10 +393,12 @@ pub(super) fn render_git_tab(
         .id("inspector-git-scroll")
         .w_full()
         .overflow_y_scroll()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .flex()
         .flex_col()
         .gap(MedalTheme::space_2())
         .p(MedalTheme::space_2());
+    upper.style().restrict_scroll_to_axis = Some(true);
 
     if branch_open {
         upper = upper.child(render_branch_picker(view, overview, model, theme, cx));
@@ -593,7 +605,9 @@ fn render_local_branches(
         .id("git-branches")
         .w_full()
         .max_h(px(132.0))
-        .overflow_y_scroll();
+        .overflow_y_scroll()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+    list.style().restrict_scroll_to_axis = Some(true);
     let hover = theme.bg_surface_hover;
     for branch in overview
         .branches
@@ -2417,15 +2431,23 @@ fn render_git_diff_body(
             let _ = weak.update(cx, super::InspectorView::expand_git_diff);
         });
         return div()
-            .id("inspector-git-diff-scroll")
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .p(MedalTheme::space_2())
-            .child(render_parsed_diff_with_expand(
-                "git-diff",
+            .overflow_hidden()
+            .child(render_scrollable_parsed_diff(
+                ScrollableDiffIds {
+                    card: "git-diff",
+                    viewport: "inspector-git-diff-scroll",
+                    scrollbar_y: "inspector-git-diff-scrollbar-y",
+                    scrollbar_x: "inspector-git-diff-scrollbar-x",
+                },
                 parsed_diff,
+                &git_ui.diff_scroll,
+                &git_ui.diff_scrollbar_state,
                 theme,
                 Some(on_expand),
             ))
@@ -2868,5 +2890,189 @@ mod tests {
             assert_eq!(git.pr_form_mode, PrFormMode::Closed);
             assert_eq!(git.pr_title_input.read(cx).text(), "");
         });
+    }
+
+    fn seed_wide_long_git_diff(
+        session: &Entity<SessionViewModel>,
+        inspector: &Entity<InspectorView>,
+        vcx: &mut gpui::VisualTestContext,
+    ) {
+        use std::fmt::Write as _;
+
+        let mut wide_long_diff = String::from(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,120 @@\n",
+        );
+        let long_tail = "segment_value_".repeat(16);
+        for line_no in 1..=120 {
+            let _ = writeln!(wide_long_diff, "+let line_{line_no} = \"{long_tail}\";");
+        }
+
+        vcx.update(|_, cx| {
+            session.update(cx, |vm, cx| {
+                let _ = vm.apply_event(
+                    BridgeEvent::GitOverviewUpdated(GitOverviewView {
+                        is_git_repo: true,
+                        branch: Some("main".into()),
+                        upstream: None,
+                        ahead: 0,
+                        behind: 0,
+                        branches: vec!["main".into()],
+                        files: vec![
+                            GitFileEntry {
+                                path: "src/lib.rs".into(),
+                                code: " M".into(),
+                                kind: GitFileChangeKind::Modified,
+                                staged: false,
+                                untracked: false,
+                            },
+                            GitFileEntry {
+                                path: "src/other.rs".into(),
+                                code: " M".into(),
+                                kind: GitFileChangeKind::Modified,
+                                staged: false,
+                                untracked: false,
+                            },
+                        ],
+                        commits: Vec::new(),
+                        pr_state: GhAvailability::NoPr,
+                    }),
+                    cx,
+                );
+            });
+            inspector.update(cx, |view, cx| {
+                view.select_git_file_diff("src/lib.rs".into(), false, cx);
+            });
+        });
+
+        let req_id = vcx.update(|_, cx| session.read(cx).model.git_diff_request_id);
+        vcx.update(|_, cx| {
+            session.update(cx, |vm, cx| {
+                let _ = vm.apply_event(
+                    BridgeEvent::GitDiffResult {
+                        request_id: req_id,
+                        title: "src/lib.rs".into(),
+                        staged: Some(false),
+                        result: Ok(wide_long_diff),
+                    },
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn git_diff_scrolls_independently_on_both_axes_and_supports_scrollbar_drag(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta,
+            ScrollWheelEvent, TouchPhase,
+        };
+
+        cx.update(|cx| cx.set_global(MedalTheme::dark()));
+        let session =
+            cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/repo"), cx));
+        let (inspector, vcx) = cx.add_window_view(|_window, cx| {
+            InspectorView::new(session.clone(), InspectorTab::Git, cx)
+        });
+        seed_wide_long_git_diff(&session, &inspector, vcx);
+
+        let viewport_bounds = vcx
+            .debug_bounds("inspector-git-diff-scroll")
+            .expect("git diff viewport bounds");
+        let vertical_bar = vcx
+            .debug_bounds("inspector-git-diff-scrollbar-y")
+            .expect("vertical scrollbar bounds");
+        let horizontal_bar = vcx
+            .debug_bounds("inspector-git-diff-scrollbar-x")
+            .expect("horizontal scrollbar bounds");
+
+        let max_offset =
+            vcx.update(|_, cx| inspector.read(cx).git_state().diff_scroll.max_offset());
+        assert!(max_offset.height > px(50.0), "got {max_offset:?}");
+        assert!(max_offset.width > px(50.0), "got {max_offset:?}");
+
+        // Pure vertical wheel scroll must move only Y (never hijacked sideways).
+        vcx.simulate_event(ScrollWheelEvent {
+            position: viewport_bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-80.0))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        vcx.run_until_parked();
+        let after_vertical =
+            vcx.update(|_, cx| inspector.read(cx).git_state().diff_scroll.offset());
+        assert!(after_vertical.y < px(-10.0), "got {after_vertical:?}");
+        assert_eq!(after_vertical.x, px(0.0));
+
+        // Pure horizontal wheel scroll must move only X (never hijacked vertically).
+        vcx.simulate_event(ScrollWheelEvent {
+            position: viewport_bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(-60.0), px(0.0))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        vcx.run_until_parked();
+        let after_horizontal =
+            vcx.update(|_, cx| inspector.read(cx).git_state().diff_scroll.offset());
+        assert!(after_horizontal.x < px(-10.0), "got {after_horizontal:?}");
+        assert_eq!(after_horizontal.y, after_vertical.y);
+
+        // Dragging the vertical scrollbar thumb scrolls further down.
+        let drag_start = point(vertical_bar.center().x, vertical_bar.origin.y + px(10.0));
+        let drag_end = point(drag_start.x, vertical_bar.bottom() - px(25.0));
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: drag_start,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseMoveEvent {
+            position: drag_end,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: drag_end,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        vcx.run_until_parked();
+        let after_drag = vcx.update(|_, cx| inspector.read(cx).git_state().diff_scroll.offset());
+        assert!(after_drag.y < after_horizontal.y - px(20.0));
+
+        // Clicking near the right end of the horizontal scrollbar track jumps right.
+        let track_click = point(horizontal_bar.right() - px(24.0), horizontal_bar.center().y);
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: track_click,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: track_click,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        vcx.run_until_parked();
+        let after_jump = vcx.update(|_, cx| inspector.read(cx).git_state().diff_scroll.offset());
+        assert!(after_jump.x < after_drag.x - px(20.0));
+
+        // Switching to another file diff resets scroll offset back to top-left.
+        vcx.update(|_, cx| {
+            inspector.update(cx, |view, cx| {
+                view.select_git_file_diff("src/other.rs".into(), false, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| inspector.read(cx).git_state().diff_scroll.offset()),
+            point(px(0.0), px(0.0))
+        );
     }
 }
