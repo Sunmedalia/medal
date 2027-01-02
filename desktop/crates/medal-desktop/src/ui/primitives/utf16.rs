@@ -243,6 +243,60 @@ pub fn line_end_offset(text: &str, utf8_offset: usize) -> usize {
         .map_or(text.len(), |rel| offset + rel)
 }
 
+/// Step backward to the start of the current paragraph, or the previous non-empty paragraph if
+/// already at a line start (matching macOS `Option+Up` behavior).
+pub fn prev_paragraph_boundary(text: &str, utf8_offset: usize) -> usize {
+    let offset = clamp_char_boundary(text, utf8_offset);
+    if offset == 0 {
+        return 0;
+    }
+
+    let current_start = line_start_offset(text, offset);
+    if offset > current_start {
+        return current_start;
+    }
+
+    // Already at line start: step back past preceding newline(s) and empty lines.
+    let mut pos = current_start;
+    while pos > 0 {
+        let prev_end = pos.saturating_sub(1);
+        let prev_start = line_start_offset(text, prev_end);
+        let is_empty = text.get(prev_start..prev_end).is_some_and(str::is_empty);
+        if !is_empty || prev_start == 0 {
+            return prev_start;
+        }
+        pos = prev_start;
+    }
+    0
+}
+
+/// Step forward to the end of the current paragraph, or the next non-empty paragraph if already at
+/// a line end (matching macOS `Option+Down` behavior).
+pub fn next_paragraph_boundary(text: &str, utf8_offset: usize) -> usize {
+    let offset = clamp_char_boundary(text, utf8_offset);
+    if offset >= text.len() {
+        return text.len();
+    }
+
+    let current_end = line_end_offset(text, offset);
+    if offset < current_end {
+        return current_end;
+    }
+
+    // Already at line end: step forward past newline(s) and empty lines.
+    let mut pos = current_end;
+    while pos < text.len() {
+        let next_start = (pos + 1).min(text.len());
+        let next_end = line_end_offset(text, next_start);
+        let is_empty = text.get(next_start..next_end).is_some_and(str::is_empty);
+        if !is_empty || next_end >= text.len() {
+            return next_end;
+        }
+        pos = next_end;
+    }
+    text.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,5 +423,29 @@ mod tests {
         assert_eq!(line_end_offset(text, 999), text.len());
         assert_eq!(line_start_offset("", 0), 0);
         assert_eq!(line_end_offset("", 0), 0);
+    }
+
+    #[test]
+    fn paragraph_boundaries_handle_multiline_blank_lines_and_cjk() {
+        let text = "第一段\n\nsecond para\n😀第三段";
+        let p1_end = "第一段".len();
+        let p2_start = "第一段\n\n".len();
+        let p2_end = p2_start + "second para".len();
+        let p3_start = p2_end + 1;
+
+        // Forward stepping
+        assert_eq!(next_paragraph_boundary(text, 0), p1_end);
+        assert_eq!(next_paragraph_boundary(text, p1_end), p2_end);
+        assert_eq!(next_paragraph_boundary(text, p2_start + 3), p2_end);
+        assert_eq!(next_paragraph_boundary(text, p2_end), text.len());
+        assert_eq!(next_paragraph_boundary(text, text.len()), text.len());
+
+        // Backward stepping
+        assert_eq!(prev_paragraph_boundary(text, text.len()), p3_start);
+        assert_eq!(prev_paragraph_boundary(text, p3_start), p2_start);
+        assert_eq!(prev_paragraph_boundary(text, p2_start), 0);
+        assert_eq!(prev_paragraph_boundary(text, 0), 0);
+        assert_eq!(prev_paragraph_boundary("", 0), 0);
+        assert_eq!(next_paragraph_boundary("", 0), 0);
     }
 }
