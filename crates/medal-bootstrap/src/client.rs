@@ -26,6 +26,7 @@ use medal_app::{
 use medal_core::{ModelProvider, PolicyRule, SessionHandle};
 use medal_protocol::{AgentEvent, SessionId};
 use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
+use std::path::Path;
 use std::sync::Arc;
 pub async fn resolve_model(
     cfg: &ResolvedConfig,
@@ -135,6 +136,9 @@ pub struct Launch {
     pub config: ResolvedConfig,
     pub options: SessionWiringOptions,
     pub provider: Option<Arc<dyn ModelProvider>>,
+    /// Allow startup when provider credentials are missing by installing a placeholder provider
+    /// (`provider_ready() == false`) so interactive/GUI clients can recover via login.
+    pub allow_unconfigured: bool,
 }
 impl Launch {
     pub fn new(config: ResolvedConfig) -> Self {
@@ -142,6 +146,7 @@ impl Launch {
             config,
             options: SessionWiringOptions::default(),
             provider: None,
+            allow_unconfigured: false,
         }
     }
 }
@@ -149,6 +154,7 @@ impl std::fmt::Debug for Launch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Launch")
             .field("model", &self.config.model_id)
+            .field("allow_unconfigured", &self.allow_unconfigured)
             .finish_non_exhaustive()
     }
 }
@@ -174,12 +180,35 @@ impl NativeHost {
         self.provider_ready
     }
 
+    pub const fn catalog(&self) -> Option<&ModelCatalog> {
+        self.launch.options.catalog.as_ref()
+    }
+
+    pub const fn auth_store(&self) -> Option<&AuthStore> {
+        self.launch.options.auth_store.as_ref()
+    }
+
+    pub const fn sandbox_enabled(&self) -> bool {
+        self.launch.config.sandbox_enabled
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.launch.config.workspace_root
+    }
+
     async fn open(
         launch: Launch,
         resume: Option<SessionId>,
         current: Option<&Self>,
     ) -> Result<Self, CliError> {
         let custom_provider = launch.provider.is_some();
+        let fallback = if launch.allow_unconfigured {
+            crate::resume::Fallback::Interactive {
+                provider_ready: current.is_some_and(|host| host.provider_ready),
+            }
+        } else {
+            crate::resume::Fallback::Strict
+        };
         let sandbox = crate::resume::sandbox_baseline(
             &launch.config,
             launch.options.global_cfg.as_ref(),
@@ -190,7 +219,7 @@ impl NativeHost {
             current.map(|host| (&host.wired, &host.launch.config)),
             resume.map(|id| (id, None)),
             sandbox,
-            crate::resume::Fallback::Strict,
+            fallback,
         ))
         .await?;
         let yolo_confirmed = ready.launch.config.policy_mode == medal_protocol::PolicyMode::Yolo;
@@ -390,6 +419,8 @@ impl medal_app::session::ConfigurationHost for NativeHost {
             .unwrap_or_else(ModelCatalog::builtin);
         let provider_policy = if self.custom_provider {
             ReloadProviderPolicy::KeepInjected
+        } else if self.launch.allow_unconfigured {
+            ReloadProviderPolicy::AllowPlaceholder
         } else {
             ReloadProviderPolicy::RequireConfigured
         };
@@ -529,8 +560,12 @@ impl medal_app::session::CredentialHost for NativeHost {
                 project_cfg: &mut self.launch.options.project_cfg,
                 startup_issues: &self.issues,
             },
-            provider_policy: AuthProviderPolicy::Native {
-                custom_provider: self.custom_provider,
+            provider_policy: if self.launch.allow_unconfigured && !self.custom_provider {
+                AuthProviderPolicy::AllowPlaceholder
+            } else {
+                AuthProviderPolicy::Native {
+                    custom_provider: self.custom_provider,
+                }
             },
         };
         let change = Box::pin(save_provider_auth(&mut ctx, update, |_, _, _| {})).await?;

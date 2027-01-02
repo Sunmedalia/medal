@@ -1692,3 +1692,338 @@ async fn lost_provider_ack_reloads_committed_target_and_does_not_revive_revoked_
     client.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn allow_unconfigured_cold_start_and_credential_recovery() -> TestResult {
+    use medal_bootstrap::{
+        accounts::ProviderAuthUpdate,
+        auth::{AuthStore, StoredCredential, default_auth_path, save_auth_store},
+    };
+
+    let ws = tempdir()?;
+    let home = tempdir()?;
+    let dir = tempdir()?;
+    let opts = LaunchOptions {
+        no_sandbox: true,
+        mode: Some(PolicyMode::Standard),
+        model: Some("claude-sonnet-5-6".into()),
+        session_dir: Some(dir.path().into()),
+        no_skills: true,
+        no_memory: true,
+        ..LaunchOptions::new(ws.path())
+    };
+    let mut cfg = resolve_config(&opts, None, None, &ModelCatalog::builtin(), false, |_| None)?;
+    cfg.medal_home = home.path().to_path_buf();
+    cfg.cache_path = home.path().join("cache/models.dev.json");
+
+    // Default Launch::new keeps strict startup and rejects missing credentials.
+    let strict = Launch::new(cfg.clone());
+    assert!(!strict.allow_unconfigured);
+    assert!(Client::new_session(strict).await.is_err());
+
+    // Opting into allow_unconfigured installs UnconfiguredProvider without failing startup.
+    let mut unconfigured = Launch::new(cfg);
+    unconfigured.allow_unconfigured = true;
+    unconfigured.options.interactive = true;
+    unconfigured.options.catalog = Some(ModelCatalog::builtin());
+    unconfigured.options.auth_store = Some(AuthStore::new());
+    let mut client = Client::new_session(unconfigured).await?;
+    assert!(!client.host().provider_ready());
+    assert!(client.host().catalog().is_some());
+    assert!(client.host().auth_store().is_some());
+    assert!(!client.host().sandbox_enabled());
+    assert_eq!(
+        client.host().workspace_root(),
+        client.host().config().workspace_root.as_path()
+    );
+
+    // Prompting while unconfigured fails cleanly rather than panicking.
+    let err = turn(&mut client, None).await.unwrap_err();
+    let lowered = err.to_string().to_ascii_lowercase();
+    assert!(
+        lowered.contains("key") || lowered.contains("login") || lowered.contains("configured"),
+        "unexpected unconfigured prompt error: {err}"
+    );
+
+    // Recovery via save_provider_auth installs a real provider and marks provider_ready() true.
+    client
+        .save_provider_auth(ProviderAuthUpdate {
+            provider_id: "offline-gateway".into(),
+            api_key: Some("offline-test-key".into()),
+            base_url: Some("https://example.invalid/v1".into()),
+            protocol: None,
+            default_model: Some("offline-model".into()),
+            is_custom: true,
+        })
+        .await?;
+    assert!(client.host().provider_ready());
+    assert_eq!(client.branch_state().await?.model, "offline-model");
+    assert!(
+        client
+            .host()
+            .auth_store()
+            .and_then(|store| store.get("offline-gateway"))
+            .is_some()
+    );
+
+    // Removing credentials degrades cleanly back to UnconfiguredProvider; reload_config succeeds
+    // while unconfigured and also recovers once credentials reappear on disk.
+    assert!(client.remove_provider_auth("offline-gateway").await?);
+    assert!(!client.host().provider_ready());
+    client.reload_config(None).await?;
+    assert!(!client.host().provider_ready());
+
+    let mut disk_auth = AuthStore::new();
+    disk_auth.insert(
+        "offline-gateway",
+        StoredCredential::ApiKey {
+            key: "reloaded-offline-key".into(),
+            base_url: Some("https://example.invalid/v1".into()),
+            protocol: None,
+        },
+    );
+    save_auth_store(&default_auth_path(home.path()), &disk_auth)?;
+    client.reload_config(None).await?;
+    assert!(client.host().provider_ready());
+    client.shutdown().await;
+    Ok(())
+}
+
+struct RecordingProvider {
+    queue: Mutex<VecDeque<Vec<Result<ModelStreamEvent, ProviderError>>>>,
+    requests: Mutex<Vec<Vec<medal_protocol::Message>>>,
+}
+
+#[async_trait]
+impl ModelProvider for RecordingProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::claude_5_6()
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+    ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
+        self.requests.lock().await.push(request.messages);
+        let events = self.queue.lock().await.pop_front().unwrap_or_else(|| {
+            vec![
+                Ok(ModelStreamEvent::TextDelta("summary".to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ]
+        });
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+fn messages_have_text_and_png(msgs: &[medal_protocol::Message], needle: &str, b64: &str) -> bool {
+    use medal_protocol::{ContentBlock, MediaSource};
+    msgs.iter().any(|m| {
+        let has_text = m
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text { text } if text == needle));
+        let has_img = m.content.iter().any(|b| {
+            matches!(
+                b,
+                ContentBlock::Image {
+                    media_type,
+                    source: MediaSource::Base64 { data },
+                    ..
+                } if media_type == "image/png" && data == b64
+            )
+        });
+        has_text && has_img
+    })
+}
+
+#[tokio::test]
+async fn multimodal_prompt_blocks_steer_blocks_and_session_wrappers() -> TestResult {
+    use medal_protocol::ContentBlock;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let provider = Arc::new(RecordingProvider {
+        queue: Mutex::new(
+            vec![
+                single_tool_step(
+                    "steer-write",
+                    "write_file",
+                    &json!({"path": "mm.txt", "content": "ok"}),
+                )?,
+                text_step("steered-response"),
+                text_step("compacted-summary"),
+            ]
+            .into(),
+        ),
+        requests: Mutex::new(Vec::new()),
+    });
+    let mut client = Client::new_session(launch(ws.path(), dir.path(), provider.clone())?).await?;
+
+    let initial_blocks = vec![
+        ContentBlock::text("inspect initial screenshot"),
+        ContentBlock::image_base64("image/png", "aW1nMQ=="),
+    ];
+    let steer_blocks = vec![
+        ContentBlock::text("follow-up steer image"),
+        ContentBlock::image_base64("image/png", "aW1nMg=="),
+    ];
+
+    client.prompt_blocks(initial_blocks).await?;
+    let mut output = String::new();
+    let mut steered = false;
+    timeout(Duration::from_secs(10), async {
+        while let Some(event) = client.events().recv().await {
+            match event {
+                AgentEvent::ModelTextDelta { delta, .. } => output.push_str(&delta),
+                AgentEvent::ApprovalRequested { call_id, .. } => {
+                    client.steer_blocks(steer_blocks.clone()).await?;
+                    client
+                        .approve(call_id, ApprovalDecision::ApproveForSession)
+                        .await?;
+                    steered = true;
+                }
+                AgentEvent::TurnCompleted { stop_reason, .. } => {
+                    assert_eq!(stop_reason, StopReason::EndTurn);
+                    return TestResult::Ok(());
+                }
+                AgentEvent::Error { message, .. } => return Err(message.into()),
+                _ => {}
+            }
+        }
+        Err("event stream ended before turn completion".into())
+    })
+    .await??;
+
+    assert!(steered);
+    assert_eq!(output, "steered-response");
+
+    let recorded = provider.requests.lock().await.clone();
+    assert_eq!(recorded.len(), 2);
+    assert!(messages_have_text_and_png(
+        &recorded[0],
+        "inspect initial screenshot",
+        "aW1nMQ=="
+    ));
+    assert!(messages_have_text_and_png(
+        &recorded[1],
+        "follow-up steer image",
+        "aW1nMg=="
+    ));
+
+    // Exercise the remaining AppSession convenience wrappers.
+    assert_eq!(client.clear_approvals().await?, 1);
+    assert_eq!(
+        client.rename("Multimodal Session").await?.as_deref(),
+        Some("Multimodal Session")
+    );
+    let branch = client.active_branch().await?;
+    assert!(branch.len() >= 3);
+    let root = branch[0].id;
+
+    let compacted = client.compact(Some("be brief".into())).await?;
+    assert!(matches!(compacted, AgentEvent::ContextCompacted { .. }));
+
+    let forked = client.fork(root).await?;
+    assert_eq!(forked, root);
+    assert_eq!(client.status().await?.head_entry_id, Some(root));
+
+    client.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn attachments_expand_at_mentions_rejects_traversal_and_expands_multimodal() -> TestResult {
+    use medal_bootstrap::attachments::expand_at_mentions;
+    use medal_protocol::ContentBlock;
+
+    let root = tempdir()?;
+    let ws = root.path().join("ws");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(ws.join("src"))?;
+    std::fs::create_dir_all(&outside)?;
+
+    std::fs::write(ws.join("src/lib.rs"), "line 1\nline 2\nline 3\nline 4\n")?;
+    std::fs::write(outside.join("secret.txt"), "top-secret-outside")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("escape_link.txt"))?;
+
+    // Minimal valid PNG header (16x8), minimal PDF header, and minimal Jupyter notebook.
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x10\x00\x00\x00\x08";
+    std::fs::write(ws.join("shot.png"), png_bytes)?;
+    std::fs::write(ws.join("paper.pdf"), b"%PDF-1.4\n(Hello PDF)\n%%EOF\n")?;
+    std::fs::write(
+        ws.join("demo.ipynb"),
+        json!({
+            "cells": [
+                {"cell_type": "markdown", "source": ["# Demo Notebook\n"]},
+                {"cell_type": "code", "source": ["print('hi')\n"], "outputs": []}
+            ],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5
+        })
+        .to_string(),
+    )?;
+
+    let prompt = "Check @src/lib.rs:2-3, @src, @shot.png, @paper.pdf, @demo.ipynb, \
+                  ignore dev@example.com, block @../outside/secret.txt and @escape_link.txt";
+    let expanded = expand_at_mentions(prompt, &ws);
+
+    assert!(
+        expanded
+            .final_prompt
+            .contains("<file path=\"src/lib.rs\" lines=\"2-3\">")
+    );
+    assert!(expanded.final_prompt.contains("   2 | line 2"));
+    assert!(expanded.final_prompt.contains("   3 | line 3"));
+    assert!(!expanded.final_prompt.contains("   1 | line 1"));
+    assert!(expanded.final_prompt.contains("<directory path=\"src\">"));
+    assert!(
+        expanded
+            .final_prompt
+            .contains("<image path=\"shot.png\" media_type=\"image/png\" 16x8")
+    );
+    assert!(
+        expanded
+            .final_prompt
+            .contains("<document path=\"paper.pdf\" media_type=\"application/pdf\"")
+    );
+    assert!(
+        expanded
+            .final_prompt
+            .contains("<notebook path=\"demo.ipynb\">")
+    );
+    assert!(!expanded.final_prompt.contains("top-secret-outside"));
+    assert!(
+        expanded
+            .warnings
+            .iter()
+            .any(|w| w.contains("blocked") && w.contains("secret.txt"))
+    );
+    #[cfg(unix)]
+    assert!(
+        expanded
+            .warnings
+            .iter()
+            .any(|w| w.contains("blocked") && w.contains("escape_link.txt"))
+    );
+    assert_eq!(expanded.attachments.len(), 5);
+    assert_eq!(expanded.media_blocks.len(), 2);
+
+    let blocks = expanded.into_content_blocks();
+    assert_eq!(blocks.len(), 3);
+    assert!(matches!(blocks[0], ContentBlock::Text { .. }));
+    assert!(matches!(
+        &blocks[1],
+        ContentBlock::Image { media_type, .. } if media_type == "image/png"
+    ));
+    assert!(matches!(
+        &blocks[2],
+        ContentBlock::Document { media_type, .. } if media_type == "application/pdf"
+    ));
+    Ok(())
+}

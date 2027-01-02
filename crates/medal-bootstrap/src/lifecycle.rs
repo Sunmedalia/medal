@@ -65,7 +65,7 @@ impl TerminalSwitch<'_> {
             Some((self.current, self.current_config)),
             target,
             sandbox,
-            Fallback::Terminal {
+            Fallback::Interactive {
                 provider_ready: self.provider_ready,
             },
         )
@@ -89,7 +89,7 @@ pub(crate) async fn open(
     }
     let mut warnings = Vec::new();
     let mut sandbox_before_yolo = (cfg.policy_mode == PolicyMode::Yolo).then_some(sandbox);
-    let terminal = matches!(fallback, Fallback::Terminal { .. });
+    let interactive = matches!(fallback, Fallback::Interactive { .. });
     let prepared = if let Some((id, fork)) = target {
         if cfg.ephemeral {
             return Err(CliError::Config(
@@ -105,7 +105,7 @@ pub(crate) async fn open(
             launch_overrides(cfg, sandbox),
         )
         .await?;
-        let base_url = if terminal {
+        let base_url = if interactive {
             None
         } else {
             cfg.cli_base_url.as_deref()
@@ -134,7 +134,7 @@ pub(crate) async fn open(
     };
     let (provider, provider_ready) = match launch.provider.take() {
         Some(provider) => (provider, true),
-        None if terminal => {
+        None if interactive => {
             let shared = current.and_then(|(wired, old)| wired.reusable_http_client_for(old, cfg));
             build_provider_for_interactive_with_shared(cfg, shared)?
         }

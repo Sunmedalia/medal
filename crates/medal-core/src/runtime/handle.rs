@@ -400,10 +400,12 @@ impl SessionHandle {
 
     /// 在 Turn 运行中途注入纠偏引导内容。
     pub async fn steer(&self, text: impl Into<String>) -> Result<(), CoreError> {
-        self.send(Command::Steer {
-            content: vec![ContentBlock::text(text)],
-        })
-        .await
+        self.steer_blocks(vec![ContentBlock::text(text)]).await
+    }
+
+    /// 使用多内容块在 Turn 运行中途注入纠偏引导内容。
+    pub async fn steer_blocks(&self, content: Vec<ContentBlock>) -> Result<(), CoreError> {
+        self.send(Command::Steer { content }).await
     }
 
     /// 取消当前正在运行的 Turn。
