@@ -51,6 +51,8 @@ pub struct SessionState {
     positions: HashMap<EntryId, usize>,
     /// 从根到 HEAD 的物理下标，普通追加仅压入一个下标。
     active: Vec<usize>,
+    /// 活跃分支上的压缩检查点，按物理下标排序。投影可直接 O(1) 定位最新检查点。
+    active_compactions: Vec<usize>,
     /// 活跃分支上的任务更新，按物理下标排序。压缩摘要只读取覆盖范围内的最后一次更新。
     active_todo_updates: Vec<usize>,
     active_user_turns: usize,
@@ -101,6 +103,7 @@ impl SessionState {
             entries: Vec::new(),
             positions: HashMap::new(),
             active: Vec::new(),
+            active_compactions: Vec::new(),
             active_todo_updates: Vec::new(),
             active_user_turns: 0,
             head: None,
@@ -299,6 +302,7 @@ impl SessionState {
     fn push_active(&mut self, index: usize) {
         self.active.push(index);
         match &self.entries[index].payload {
+            EntryPayload::CompactionCheckpoint { .. } => self.active_compactions.push(index),
             EntryPayload::TodoListUpdated { .. } => self.active_todo_updates.push(index),
             EntryPayload::UserMessage { .. } => self.active_user_turns += 1,
             _ => {}
@@ -416,6 +420,7 @@ impl SessionState {
     fn recompute_active_branch_metadata(&mut self) {
         // apply 只接受已存在的父节点并拒绝重复 ID，父下标严格递减，无需逐次构建防环集合。
         self.active.clear();
+        self.active_compactions.clear();
         self.active_todo_updates.clear();
         self.active_user_turns = 0;
         let mut cursor = self.head;
@@ -425,6 +430,7 @@ impl SessionState {
             cursor = self.entries[index].parent_id;
         }
         self.active.reverse();
+        self.active_compactions.reverse();
         self.active_todo_updates.reverse();
         let meta = medal_protocol::derive_active_branch_meta(self.active_entries());
         self.model = meta.model;
@@ -484,9 +490,9 @@ impl SessionState {
     /// 查找当前活跃分支上最新的一条 [`EntryPayload::CompactionCheckpoint`]（如有）。
     pub fn latest_compaction(&self) -> Result<Option<&SessionEntry>, StateError> {
         Ok(self
-            .active_entries()
-            .rev()
-            .find(|entry| matches!(entry.payload, EntryPayload::CompactionCheckpoint { .. })))
+            .active_compactions
+            .last()
+            .map(|&index| &self.entries[index]))
     }
 
     /// 返回直接挂载在 `parent_id` 下的所有子节点（用于展示会话的分叉树结构）。

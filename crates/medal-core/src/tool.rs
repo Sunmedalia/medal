@@ -123,13 +123,19 @@ impl<T: TypedTool> Tool for TypedToolAdapter<T> {
     }
 }
 
+#[derive(Clone)]
+struct RegisteredTool {
+    tool: Arc<dyn Tool>,
+    heuristic_tokens: u64,
+}
+
 /// 以确定性字典序管理异构 [`Tool`] 实例的注册表。
 ///
 /// 底层刻意选用 [`BTreeMap`] 而非 `HashMap`，确保 [`ToolRegistry::specs`] 在不同轮次和
 /// 不同进程运行中始终输出完全一致的工具定义顺序，最大化命中 LLM Prompt Cache。
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
-    tools: BTreeMap<String, Arc<dyn Tool>>,
+    tools: BTreeMap<String, RegisteredTool>,
 }
 
 impl ToolRegistry {
@@ -142,23 +148,41 @@ impl ToolRegistry {
 
     /// 注册一个 dyn [`Tool`]；若已存在同名工具则返回 [`CoreError::DuplicateTool`] 防止静默覆盖。
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> Result<(), CoreError> {
-        let name = tool.spec().name;
-        if name.trim().is_empty() {
+        let spec = tool.spec();
+        if spec.name.trim().is_empty() {
             return Err(CoreError::Config {
                 message: "tool name must not be empty".to_owned(),
             });
         }
-        if self.tools.contains_key(&name) {
-            return Err(CoreError::DuplicateTool { name });
+        if self.tools.contains_key(&spec.name) {
+            return Err(CoreError::DuplicateTool { name: spec.name });
         }
-        self.tools.insert(name, tool);
+        let heuristic_tokens =
+            crate::context::HeuristicTokenEstimator::estimate_tool_spec_tokens(&spec);
+        self.tools.insert(
+            spec.name,
+            RegisteredTool {
+                tool,
+                heuristic_tokens,
+            },
+        );
         Ok(())
     }
 
     /// 注册或显式覆盖同名工具，返回被替换的旧实例（如有）。
     pub fn upsert(&mut self, tool: Arc<dyn Tool>) -> Option<Arc<dyn Tool>> {
-        let name = tool.spec().name;
-        self.tools.insert(name, tool)
+        let spec = tool.spec();
+        let heuristic_tokens =
+            crate::context::HeuristicTokenEstimator::estimate_tool_spec_tokens(&spec);
+        self.tools
+            .insert(
+                spec.name,
+                RegisteredTool {
+                    tool,
+                    heuristic_tokens,
+                },
+            )
+            .map(|entry| entry.tool)
     }
 
     /// 自动包装并注册一个强类型 [`TypedTool`]。
@@ -177,28 +201,36 @@ impl ToolRegistry {
         let mut named = Vec::with_capacity(tools.len());
 
         for tool in tools {
-            let name = tool.spec().name;
-            if name.trim().is_empty() {
+            let spec = tool.spec();
+            if spec.name.trim().is_empty() {
                 return Err(CoreError::Config {
                     message: "tool name must not be empty".to_owned(),
                 });
             }
-            if self.tools.contains_key(&name) || !seen.insert(name.clone()) {
-                return Err(CoreError::DuplicateTool { name });
+            if self.tools.contains_key(&spec.name) || !seen.insert(spec.name.clone()) {
+                return Err(CoreError::DuplicateTool { name: spec.name });
             }
-            named.push((name, tool));
+            let heuristic_tokens =
+                crate::context::HeuristicTokenEstimator::estimate_tool_spec_tokens(&spec);
+            named.push((
+                spec.name,
+                RegisteredTool {
+                    tool,
+                    heuristic_tokens,
+                },
+            ));
         }
 
         let count = named.len();
-        for (name, tool) in named {
-            self.tools.insert(name, tool);
+        for (name, entry) in named {
+            self.tools.insert(name, entry);
         }
         Ok(count)
     }
 
     /// 按精确名称查找已注册工具。
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.get(name).cloned()
+        self.tools.get(name).map(|entry| Arc::clone(&entry.tool))
     }
 
     /// 判断指定名称的工具是否已注册。
@@ -218,7 +250,14 @@ impl ToolRegistry {
 
     /// 以确定性字典序返回全部工具规格（保证 Prompt Cache 前缀稳定）。
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools.values().map(|tool| tool.spec()).collect()
+        self.tools.values().map(|entry| entry.tool.spec()).collect()
+    }
+
+    /// 预计算的全部注册工具规格启发式 Token 总和（避免每步重复克隆并遍历 JSON Schema）。
+    pub(crate) fn heuristic_specs_tokens(&self) -> u64 {
+        self.tools.values().fold(0u64, |acc, entry| {
+            acc.saturating_add(entry.heuristic_tokens)
+        })
     }
 
     /// 按白名单裁剪生成受限子注册表（零工具复制，仅克隆 `Arc` 引用）。
@@ -230,7 +269,7 @@ impl ToolRegistry {
             .tools
             .iter()
             .filter(|(name, _)| allowed_names.contains(*name))
-            .map(|(name, tool)| (name.clone(), Arc::clone(tool)))
+            .map(|(name, entry)| (name.clone(), entry.clone()))
             .collect();
         Self { tools }
     }

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt::Debug,
     path::{Component, Path, PathBuf},
+    sync::OnceLock,
 };
 
 pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -163,6 +164,9 @@ pub trait SnapshotStore: Debug + Send + Sync {
     fn contents(&self, session: SessionId, hash: &str) -> Result<Vec<u8>, StoreError>;
 }
 
+static SNAPSHOT_WRITE_FILE_SPEC: OnceLock<ToolSpec> = OnceLock::new();
+static SNAPSHOT_DEFAULT_WRITE_PROTECTION: OnceLock<ProtectedPathPolicy> = OnceLock::new();
+
 /// Only canonical relative paths may be captured or restored. Recheck user rules when
 /// applying a restore, even if the snapshot was created under a different configuration.
 pub fn snapshot_path_allowed(
@@ -175,31 +179,42 @@ pub fn snapshot_path_allowed(
         || path
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
-        || path
-            .to_str()
-            .is_none_or(|s| s.chars().any(char::is_control))
-        || crate::is_protected_credential_path(path)
     {
         return false;
     }
-    let spec = ToolSpec {
+    let Some(path_str) = path.to_str() else {
+        return false;
+    };
+    if path_str.chars().any(char::is_control) || crate::is_protected_credential_path(path) {
+        return false;
+    }
+
+    let spec = SNAPSHOT_WRITE_FILE_SPEC.get_or_init(|| ToolSpec {
         name: "write_file".into(),
         description: String::new(),
         input_schema: serde_json::Value::Null,
         concurrency: ConcurrencySafety::MutatingSerial,
         capability: CapabilityKind::FsWrite,
-    };
-    let input = serde_json::json!({"path":path});
+    });
+    let default_protection = SNAPSHOT_DEFAULT_WRITE_PROTECTION
+        .get_or_init(ProtectedPathPolicy::default_write_protection);
+
+    let mut map = serde_json::Map::with_capacity(1);
+    map.insert(
+        "path".to_owned(),
+        serde_json::Value::String(path_str.to_owned()),
+    );
+    let input = serde_json::Value::Object(map);
     let ctx = PolicyContext {
         session_id: sid,
         workspace_root: root,
-        spec: &spec,
+        spec,
         input: &input,
         is_subagent: false,
         sandbox_enabled: true,
     };
     matches!(
-        ProtectedPathPolicy::default_write_protection().evaluate(&ctx),
+        default_protection.evaluate(&ctx),
         PolicyVerdict::Abstain | PolicyVerdict::Allow
     ) && !policy
         .is_some_and(|engine| matches!(engine.evaluate(&ctx).decision, PolicyDecision::Deny { .. }))

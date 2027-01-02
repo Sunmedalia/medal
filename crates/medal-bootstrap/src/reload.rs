@@ -235,10 +235,7 @@ fn load_disk_inputs(
     }
     if cfg.cache_path.is_absolute()
         && cfg.cache_path.is_file()
-        && std::fs::read_to_string(&cfg.cache_path)
-            .ok()
-            .and_then(|raw| ModelCatalog::from_models_dev_json(&raw).ok())
-            .is_none()
+        && crate::catalog_cache::validate_cached_catalog(&cfg.cache_path).is_some()
     {
         issues.push(StartupIssue::CorruptedCatalogCache {
             path: cfg.cache_path.clone(),
@@ -541,5 +538,91 @@ fn persist_project_trust(cfg: &ResolvedConfig, trust_write: &PendingTrustWrite) 
                 tracing::warn!(%err, path = %store_path.display(), "failed to revoke project config trust");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod perf_bench {
+    use std::fmt::Write as _;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::LaunchOptions;
+    use crate::config::resolve_config;
+
+    fn synthetic_models_dev_json(providers: usize, models_per_provider: usize) -> String {
+        let mut json = String::from("{");
+        for p in 0..providers {
+            if p > 0 {
+                json.push(',');
+            }
+            let _ = write!(
+                json,
+                "\"provider_{p:02}\":{{\"api\":\"https://api.p{p}.example.invalid/v1\",\"npm\":\"@ai-sdk/openai-compatible\",\"env\":[\"P{p}_API_KEY\"],\"models\":{{"
+            );
+            for m in 0..models_per_provider {
+                if m > 0 {
+                    json.push(',');
+                }
+                let _ = write!(
+                    json,
+                    "\"model-{p:02}-{m:03}\":{{\"name\":\"Provider {p} Model {m} Benchmark Entry\",\"reasoning\":true,\"tool_call\":true,\"temperature\":true,\"cost\":{{\"input\":2.5,\"output\":10.0}},\"limit\":{{\"context\":256000,\"output\":16384}}}}"
+                );
+            }
+            json.push_str("}}");
+        }
+        json.push('}');
+        json
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark for perf comparison"]
+    fn bench_reload_catalog_validation_and_load() {
+        let dir = tempdir().unwrap();
+        let cache_path = dir.path().join("models.dev.json");
+        let payload = synthetic_models_dev_json(25, 100); // 2,500 models
+        std::fs::write(&cache_path, &payload).unwrap();
+
+        let cli = LaunchOptions::new(dir.path().to_path_buf());
+        let mut cfg =
+            resolve_config(&cli, None, None, &ModelCatalog::builtin(), false, |_| None).unwrap();
+        cfg.cache_path = cache_path;
+        cfg.medal_home = dir.path().to_path_buf();
+
+        let global_cfg_path = dir.path().join("config.toml");
+        let auth_path = dir.path().join("auth.json");
+        let thinking = ThinkingConfig::disabled();
+        let req = ReloadRequest {
+            global_config_path: &global_cfg_path,
+            auth_path: &auth_path,
+            trust_project: None,
+            live_policy_mode: PolicyMode::Standard,
+            live_thinking: &thinking,
+            yolo_confirmed: false,
+            baseline_thinking: &thinking,
+            pending_memory_reload: None,
+            provider_policy: ReloadProviderPolicy::AllowPlaceholder,
+        };
+
+        // Warm once to simulate post-startup reload
+        let _ = crate::catalog_cache::load_catalog_with_diagnostic(&cfg.cache_path);
+
+        let mut samples = Vec::with_capacity(11);
+        for _ in 0..11 {
+            let start = Instant::now();
+            let disk = load_disk_inputs(black_box(&cfg), &req).unwrap();
+            let catalog = default_reload_catalog(black_box(&cfg));
+            samples.push(start.elapsed().as_nanos());
+            black_box((disk.issues.len(), catalog.len()));
+        }
+        samples.sort_unstable();
+        println!(
+            "BENCH reload_catalog_2500models_bytes={} p50_ns={}",
+            payload.len(),
+            samples[samples.len() / 2]
+        );
     }
 }

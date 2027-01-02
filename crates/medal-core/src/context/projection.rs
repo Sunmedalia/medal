@@ -5,15 +5,17 @@ use std::fmt::Write as _;
 
 use medal_protocol::{
     ContentBlock, EntryId, EntryPayload, Message, Role, SessionEntry, TodoItem, TodoStatus,
-    ToolCallId,
+    ToolCallId, ToolOutputBlock,
 };
 
 use crate::state::SessionState;
 
 use super::ProjectionConfig;
 use super::micro_compact::{
-    find_active_prune_watermark, prune_tool_result_blocks, record_tool_call_hints,
+    MICRO_COMPACT_MIN_BYTES, find_active_prune_watermark, prune_tool_result_blocks,
+    record_tool_call_hints,
 };
+use super::tokens::{HeuristicTokenEstimator, TokenEstimator};
 
 /// 将指定有序条目列表投影为与主请求字节一致的消息列表（供 Cache-Warm 压缩构建热缓存前缀）。
 ///
@@ -98,7 +100,7 @@ pub(super) fn project_messages(
     prune_end_idx: Option<usize>,
     anchor_min_idx: Option<usize>,
 ) -> (Vec<Message>, Option<(usize, u64)>) {
-    let mut messages = Vec::new();
+    let mut messages = Vec::with_capacity(branch.len() + usize::from(summary.is_some()));
     if let Some((text, todos)) = summary {
         messages.push(build_compaction_summary_message(text, todos));
     }
@@ -306,6 +308,35 @@ pub(super) fn append_tool_results(messages: &mut Vec<Message>, results: Vec<Cont
         return;
     };
 
+    let mut expected_count = 0usize;
+    for block in &previous.content {
+        if matches!(block, ContentBlock::ToolUse { .. }) {
+            expected_count += 1;
+        }
+    }
+    if expected_count == 0 {
+        return;
+    }
+
+    // 常见路径：工具结果条数与顺序已严格匹配紧邻的 Assistant ToolUse，零 HashMap 直接移入。
+    if results.len() == expected_count {
+        let mut expected_iter = previous.content.iter().filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. } => Some(id),
+            _ => None,
+        });
+        let matches_in_order = results.iter().all(|block| {
+            matches!(
+                block,
+                ContentBlock::ToolResult { tool_use_id, .. }
+                    if expected_iter.next().is_some_and(|exp| exp == tool_use_id)
+            )
+        });
+        if matches_in_order {
+            messages.push(Message::tool_results(results));
+            return;
+        }
+    }
+
     let expected_ids: Vec<&ToolCallId> = previous
         .content
         .iter()
@@ -314,10 +345,6 @@ pub(super) fn append_tool_results(messages: &mut Vec<Message>, results: Vec<Cont
             _ => None,
         })
         .collect();
-
-    if expected_ids.is_empty() {
-        return;
-    }
 
     let mut by_id: HashMap<ToolCallId, ContentBlock> = HashMap::with_capacity(results.len());
     for block in results {
@@ -343,4 +370,264 @@ pub(super) fn append_tool_results(messages: &mut Vec<Message>, results: Vec<Cont
     }
 
     messages.push(Message::tool_results(ordered_results));
+}
+
+pub(super) struct HeuristicMessagesMetrics {
+    pub(super) message_tokens: Vec<u64>,
+    pub(super) usage_anchor: Option<(usize, u64)>,
+}
+
+const MISSING_TOOL_RESULT_TEXT: &str =
+    "Tool result missing after interruption. Verify side effects before retrying.";
+
+fn tool_output_bytes(blocks: &[ToolOutputBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|b| match b {
+            ToolOutputBlock::Text { text } => text.len(),
+            ToolOutputBlock::Image { source, .. } => source.approx_byte_len(),
+            ToolOutputBlock::Resource { text, source, .. } => {
+                text.as_deref().map_or(0, str::len)
+                    + source
+                        .as_ref()
+                        .map_or(0, medal_protocol::MediaSource::approx_byte_len)
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+fn estimate_tool_result_block_with_prune(
+    block: &ContentBlock,
+    prune: bool,
+    hints: &HashMap<ToolCallId, String>,
+) -> u64 {
+    if prune
+        && let ContentBlock::ToolResult { content, .. } = block
+        && tool_output_bytes(content) > MICRO_COMPACT_MIN_BYTES
+    {
+        let pruned = prune_tool_result_blocks(std::slice::from_ref(block), hints);
+        return pruned
+            .first()
+            .map_or(0, HeuristicTokenEstimator::estimate_block_tokens);
+    }
+    HeuristicTokenEstimator::estimate_block_tokens(block)
+}
+
+fn flush_heuristic_tool_results(
+    last_role: &mut Option<Role>,
+    pending_tool_use_ids: &mut Vec<&ToolCallId>,
+    message_tokens: &mut Vec<u64>,
+    results: Option<&[ContentBlock]>,
+    prune: bool,
+    hints: &HashMap<ToolCallId, String>,
+) {
+    if *last_role != Some(Role::Assistant) || pending_tool_use_ids.is_empty() {
+        return;
+    }
+
+    let missing_block_tokens =
+        || 8u64.saturating_add(HeuristicTokenEstimator.estimate_text(MISSING_TOOL_RESULT_TEXT));
+
+    let mut msg_tokens = 6u64;
+    if let Some(results) = results {
+        let matches_in_order = results.len() == pending_tool_use_ids.len()
+            && results
+                .iter()
+                .zip(pending_tool_use_ids.iter())
+                .all(|(block, exp)| {
+                    matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == *exp)
+                });
+        if matches_in_order {
+            for block in results {
+                msg_tokens = msg_tokens
+                    .saturating_add(estimate_tool_result_block_with_prune(block, prune, hints));
+            }
+        } else {
+            let mut by_id: HashMap<&ToolCallId, &ContentBlock> =
+                HashMap::with_capacity(results.len());
+            for block in results {
+                if let ContentBlock::ToolResult { tool_use_id, .. } = block {
+                    by_id.entry(tool_use_id).or_insert(block);
+                }
+            }
+            for id in pending_tool_use_ids.iter() {
+                let block_tokens = match by_id.remove(id) {
+                    Some(matched) => estimate_tool_result_block_with_prune(matched, prune, hints),
+                    None => missing_block_tokens(),
+                };
+                msg_tokens = msg_tokens.saturating_add(block_tokens);
+            }
+        }
+    } else {
+        let per_missing = missing_block_tokens();
+        for _ in pending_tool_use_ids.iter() {
+            msg_tokens = msg_tokens.saturating_add(per_missing);
+        }
+    }
+
+    message_tokens.push(msg_tokens);
+    *last_role = Some(Role::Tool);
+    pending_tool_use_ids.clear();
+}
+
+fn apply_trailing_user_reminder_tokens(
+    message_tokens: &mut Vec<u64>,
+    last_role: Option<Role>,
+    trailing_user_reminder: Option<&str>,
+) {
+    let Some(reminder) = trailing_user_reminder
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let reminder_tokens = HeuristicTokenEstimator.estimate_text(&format!(
+        "<system_reminder>\n{reminder}\n</system_reminder>"
+    ));
+    match last_role {
+        Some(Role::User) => {
+            if let Some(last) = message_tokens.last_mut() {
+                *last = last.saturating_add(reminder_tokens);
+            }
+        }
+        Some(Role::Tool) => {
+            message_tokens.push(6u64.saturating_add(reminder_tokens));
+        }
+        _ => {}
+    }
+}
+
+/// 零深拷贝单趟启发式消息估算（与 `project_messages` + `inject_trailing_user_reminder` 严格逐位等价）。
+pub(super) fn inspect_messages_heuristic(
+    branch: &[&SessionEntry],
+    summary: Option<(&str, Option<&[TodoItem]>)>,
+    prune_end_idx: Option<usize>,
+    anchor_min_idx: Option<usize>,
+    thinking_mismatch: bool,
+    trailing_user_reminder: Option<&str>,
+) -> HeuristicMessagesMetrics {
+    let mut message_tokens = Vec::with_capacity(branch.len() + usize::from(summary.is_some()));
+    let mut last_role: Option<Role> = None;
+    let mut pending_tool_use_ids: Vec<&ToolCallId> = Vec::new();
+    let mut tool_call_hints: HashMap<ToolCallId, String> = HashMap::new();
+    let mut usage_anchor: Option<(usize, u64)> = None;
+
+    if let Some((text, todos)) = summary {
+        let msg = build_compaction_summary_message(text, todos);
+        message_tokens.push(HeuristicTokenEstimator::estimate_blocks_message_tokens(
+            &msg.content,
+        ));
+        last_role = Some(Role::User);
+    }
+
+    for (idx, entry) in branch.iter().enumerate() {
+        match &entry.payload {
+            EntryPayload::UserMessage { content } => {
+                flush_heuristic_tool_results(
+                    &mut last_role,
+                    &mut pending_tool_use_ids,
+                    &mut message_tokens,
+                    None,
+                    false,
+                    &tool_call_hints,
+                );
+                message_tokens.push(HeuristicTokenEstimator::estimate_blocks_message_tokens(
+                    content,
+                ));
+                last_role = Some(Role::User);
+            }
+            EntryPayload::AssistantMessage { content, usage, .. } => {
+                flush_heuristic_tool_results(
+                    &mut last_role,
+                    &mut pending_tool_use_ids,
+                    &mut message_tokens,
+                    None,
+                    false,
+                    &tool_call_hints,
+                );
+                if prune_end_idx.is_some_and(|end| idx <= end) {
+                    record_tool_call_hints(content, &mut tool_call_hints);
+                }
+                if last_role == Some(Role::Assistant) && has_thinking_block(content) {
+                    let continue_tokens =
+                        6u64.saturating_add(HeuristicTokenEstimator.estimate_text("Continue."));
+                    message_tokens.push(continue_tokens);
+                }
+                let msg_idx = message_tokens.len();
+                message_tokens.push(HeuristicTokenEstimator::estimate_blocks_message_tokens(
+                    content,
+                ));
+                last_role = Some(Role::Assistant);
+                pending_tool_use_ids.clear();
+                pending_tool_use_ids.extend(content.iter().filter_map(|block| match block {
+                    ContentBlock::ToolUse { id, .. } => Some(id),
+                    _ => None,
+                }));
+                let actual_input = usage.total_input_tokens();
+                if actual_input > 0 && anchor_min_idx.is_none_or(|min_idx| idx > min_idx) {
+                    usage_anchor = Some((msg_idx, actual_input));
+                }
+            }
+            EntryPayload::ToolResults { results, .. } => {
+                let prune = prune_end_idx.is_some_and(|end| idx <= end);
+                flush_heuristic_tool_results(
+                    &mut last_role,
+                    &mut pending_tool_use_ids,
+                    &mut message_tokens,
+                    Some(results),
+                    prune,
+                    &tool_call_hints,
+                );
+            }
+            EntryPayload::ModelChanged { .. }
+            | EntryPayload::ModelAndPolicyChanged { .. }
+            | EntryPayload::ToolResultsPruned { .. }
+            | EntryPayload::CompactionCheckpoint { .. }
+            | EntryPayload::ThinkingChanged { .. }
+            | EntryPayload::PolicyModeChanged { .. } => {
+                usage_anchor = None;
+            }
+            _ => {}
+        }
+    }
+
+    flush_heuristic_tool_results(
+        &mut last_role,
+        &mut pending_tool_use_ids,
+        &mut message_tokens,
+        None,
+        false,
+        &tool_call_hints,
+    );
+    if thinking_mismatch {
+        usage_anchor = None;
+    }
+    apply_trailing_user_reminder_tokens(&mut message_tokens, last_role, trailing_user_reminder);
+
+    HeuristicMessagesMetrics {
+        message_tokens,
+        usage_anchor,
+    }
+}
+
+pub(super) fn estimate_effective_system_prompt_heuristic(
+    state: &SessionState,
+    config: &ProjectionConfig,
+) -> u64 {
+    let extra = config
+        .system_prompt_suffix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if extra.is_none() {
+        let base = config
+            .system_prompt_override
+            .as_deref()
+            .or_else(|| state.system_prompt())
+            .unwrap_or("");
+        return HeuristicTokenEstimator::estimate_system_prompt_tokens(base);
+    }
+    let resolved = resolve_effective_system_prompt(state, config);
+    HeuristicTokenEstimator::estimate_system_prompt_tokens(&resolved)
 }
