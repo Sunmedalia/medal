@@ -523,6 +523,9 @@ pub struct DesktopPreferences {
     pub window_geometry: Option<WindowGeometry>,
     /// Recently opened workspace directories (most recent first).
     pub recent_workspaces: Vec<PathBuf>,
+    /// Workspace directories currently collapsed in the sidebar project tree.
+    #[serde(default)]
+    pub collapsed_workspaces: Vec<PathBuf>,
     /// Most recently opened session ID per workspace root.
     pub last_session_by_workspace: BTreeMap<PathBuf, SessionId>,
     /// Whether background macOS notifications are enabled when unfocused.
@@ -541,6 +544,7 @@ impl Default for DesktopPreferences {
             active_inspector_tab: InspectorTab::Changes,
             window_geometry: None,
             recent_workspaces: Vec::new(),
+            collapsed_workspaces: Vec::new(),
             last_session_by_workspace: BTreeMap::new(),
             notifications_enabled: true,
         }
@@ -572,6 +576,31 @@ mod tests {
             serde_json::from_str(&encoded).expect("deserialize default preferences");
         assert_eq!(prefs, decoded);
         assert_eq!(decoded.version, 1);
+        assert!(decoded.collapsed_workspaces.is_empty());
+    }
+
+    #[test]
+    fn desktop_preferences_legacy_json_without_collapsed_workspaces_defaults_empty() {
+        let legacy_json = r#"{
+            "version": 1,
+            "theme": "dark",
+            "sidebar_visible": true,
+            "sidebar_width": 260.0,
+            "inspector_visible": false,
+            "inspector_width": 420.0,
+            "active_inspector_tab": "changes",
+            "recent_workspaces": ["/work/medal"],
+            "last_session_by_workspace": {},
+            "notifications_enabled": true
+        }"#;
+        let decoded: DesktopPreferences =
+            serde_json::from_str(legacy_json).expect("deserialize legacy desktop.json");
+        assert_eq!(decoded.theme, ThemePreference::Dark);
+        assert_eq!(
+            decoded.recent_workspaces,
+            vec![PathBuf::from("/work/medal")]
+        );
+        assert!(decoded.collapsed_workspaces.is_empty());
     }
 
     #[test]

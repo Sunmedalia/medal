@@ -23,6 +23,7 @@ use medal_core::{
 use medal_desktop::runtime::TokioRuntime;
 use medal_desktop::runtime::bridge::{SessionBridgeHandle, spawn_session_bridge_with_launch};
 use medal_desktop::runtime::protocol::UiCommand;
+use medal_desktop::runtime::session_store::DesktopSessionStore;
 use medal_desktop::state::types::{
     ActiveModal, ConfirmAction, DesktopPreferences, DesktopTranscriptItem, SettingsSection,
     ThemePreference,
@@ -34,7 +35,9 @@ use medal_desktop::ui::composer::ComposerEvent;
 use medal_desktop::ui::modals::ModalEvent;
 use medal_desktop::ui::shell::MainShell;
 use medal_desktop::ui::sidebar::SidebarEvent;
-use medal_protocol::{PolicyMode, StopReason, TokenUsage};
+use medal_protocol::{
+    ContentBlock, EntryPayload, PolicyMode, SessionEntry, SessionId, StopReason, TokenUsage,
+};
 use medal_provider::ModelCatalog;
 use medal_store::JsonlSessionStore;
 use tempfile::tempdir;
@@ -579,7 +582,10 @@ fn multi_window_registry_focuses_owner_and_syncs_theme_globally(cx: &mut TestApp
     win_2
         .update(cx, |shell, _window, cx| {
             shell.sidebar().update(cx, |_sidebar, cx| {
-                cx.emit(SidebarEvent::OpenSession(sid_1));
+                cx.emit(SidebarEvent::OpenSession {
+                    id: sid_1,
+                    workspace: Some(ws.path().to_path_buf()),
+                });
             });
         })
         .expect("emit OpenSession on win_2");
@@ -712,6 +718,226 @@ fn policy_mode_yolo_opens_confirm_modal_instead_of_bypassing(cx: &mut TestAppCon
             s.active_session(cx)
                 .is_some_and(|session| session.read(cx).model.policy_mode == PolicyMode::Yolo)
         })
+    });
+
+    shell.update(vcx, |s, _cx| s.shutdown_session());
+    vcx.run_until_parked();
+}
+
+async fn seed_persisted_session(
+    store: &JsonlSessionStore,
+    workspace: &Path,
+    title: &str,
+    prompt: &str,
+    ts_ms: i64,
+) -> SessionId {
+    let sid = SessionId::new();
+    let root = SessionEntry::new(
+        None,
+        ts_ms,
+        EntryPayload::SessionCreated {
+            model: "claude-sonnet-5-6".to_owned(),
+            provider: Some("anthropic".to_owned()),
+            system_prompt: "sys".to_owned(),
+            workspace_root: Some(workspace.display().to_string()),
+            thinking: None,
+            policy_mode: Some(PolicyMode::Standard),
+        },
+    );
+    let user = SessionEntry::new(
+        Some(root.id),
+        ts_ms + 10,
+        EntryPayload::UserMessage {
+            content: vec![ContentBlock::text(prompt)],
+        },
+    );
+    let renamed = SessionEntry::new(
+        Some(user.id),
+        ts_ms + 20,
+        EntryPayload::SessionRenamed {
+            title: title.to_owned(),
+        },
+    );
+    store.append(&sid, &root).await.expect("append root");
+    store.append(&sid, &user).await.expect("append user");
+    store.append(&sid, &renamed).await.expect("append rename");
+    sid
+}
+
+#[gpui::test]
+#[allow(clippy::too_many_lines)]
+fn cross_project_sidebar_lists_all_workspaces_and_switches_projects_smoothly(
+    cx: &mut TestAppContext,
+) {
+    let ws_a = tempdir().expect("ws_a tempdir");
+    let ws_b = tempdir().expect("ws_b tempdir");
+    let session_dir = tempdir().expect("session tempdir");
+    let session_dir_path = session_dir.path().to_path_buf();
+
+    let canonical_ws_a =
+        std::fs::canonicalize(ws_a.path()).unwrap_or_else(|_| ws_a.path().to_path_buf());
+    let canonical_ws_b =
+        std::fs::canonicalize(ws_b.path()).unwrap_or_else(|_| ws_b.path().to_path_buf());
+
+    let rt = cx.update(|cx| TokioRuntime::init_global(cx).expect("init TokioRuntime"));
+
+    let (s_a, s_b) = rt.handle().block_on(async {
+        let raw_store = JsonlSessionStore::new(&session_dir_path);
+        let sa = seed_persisted_session(
+            &raw_store,
+            ws_a.path(),
+            "Alpha architecture plan",
+            "Design alpha service",
+            1_700_000_001_000,
+        )
+        .await;
+        let sb = seed_persisted_session(
+            &raw_store,
+            ws_b.path(),
+            "Beta migration checklist",
+            "Migrate beta schema",
+            1_700_000_002_000,
+        )
+        .await;
+        (sa, sb)
+    });
+
+    let store_for_shell = DesktopSessionStore::new(&session_dir_path);
+    let session_dir_for_factory = session_dir_path.clone();
+    let (shell, vcx) = cx.add_window_view(|window, cx| {
+        MainShell::new_with_bridge_factory(
+            DesktopPreferences::default(),
+            ws_a.path().to_path_buf(),
+            move |rt, ws_root, resume| {
+                let provider: Arc<dyn ModelProvider> =
+                    Arc::new(OfflineProvider::with_batches(Vec::new()));
+                let launch =
+                    build_offline_launch(&ws_root, &session_dir_for_factory, Some(provider));
+                spawn_session_bridge_with_launch(rt, launch, resume)
+            },
+            window,
+            cx,
+        )
+        .with_session_store(store_for_shell)
+    });
+
+    // Wait for initial ws_a session to open and cross-project sidebar refresh to list BOTH ws_a
+    // and ws_b sessions with canonicalized workspace roots.
+    wait_until(
+        vcx,
+        WAIT_TIMEOUT,
+        "sidebar lists sessions from both ws_a and ws_b",
+        |vcx| {
+            shell.read_with(vcx, |s, cx| {
+                let state = s.app_state().read(cx);
+                let has_a = state.sessions.iter().any(|item| {
+                    item.id == s_a && item.workspace_root == Some(canonical_ws_a.clone())
+                });
+                let has_b = state.sessions.iter().any(|item| {
+                    item.id == s_b && item.workspace_root == Some(canonical_ws_b.clone())
+                });
+                has_a && has_b
+            })
+        },
+    );
+
+    // Collapse ws_b beforehand to verify opening a session in ws_b auto-expands ws_b.
+    shell.update(vcx, |s, cx| {
+        s.app_state().update(cx, |state, cx| {
+            assert!(state.toggle_workspace_collapsed(&canonical_ws_b, cx));
+        });
+    });
+
+    // Trigger cross-project OpenSession targeting s_b in ws_b.
+    shell.update(vcx, |s, cx| {
+        s.sidebar().update(cx, |_sidebar, cx| {
+            cx.emit(SidebarEvent::OpenSession {
+                id: s_b,
+                workspace: Some(ws_b.path().to_path_buf()),
+            });
+        });
+    });
+
+    wait_until(
+        vcx,
+        WAIT_TIMEOUT,
+        "MainShell switched workspace to ws_b and resumed s_b",
+        |vcx| {
+            shell.read_with(vcx, |s, cx| {
+                s.active_session(cx).is_some_and(|session| {
+                    let model = &session.read(cx).model;
+                    model.session_id == Some(s_b) && model.workspace_root == canonical_ws_b
+                })
+            })
+        },
+    );
+
+    shell.read_with(vcx, |s, cx| {
+        let state = s.app_state().read(cx);
+        assert_eq!(state.workspace_root(), Some(canonical_ws_b.as_path()));
+        assert!(
+            !state.is_workspace_collapsed(&canonical_ws_b),
+            "switching to ws_b must auto-expand its folder group"
+        );
+        let session = s.active_session(cx).expect("active session");
+        assert!(
+            session.read(cx).model.items.iter().any(|item| {
+                matches!(item, DesktopTranscriptItem::UserMessage { text, .. } if text == "Migrate beta schema")
+            }),
+            "resumed session s_b must hydrate its persisted transcript"
+        );
+        let reg = cx.global::<WindowRegistry>();
+        assert_eq!(reg.find_window_by_session(s_b), Some(s.window_id()));
+    });
+
+    // Trigger NewSessionInWorkspace(ws_a) -> switches back to ws_a with a brand-new session.
+    shell.update(vcx, |s, cx| {
+        s.sidebar().update(cx, |_sidebar, cx| {
+            cx.emit(SidebarEvent::NewSessionInWorkspace(
+                ws_a.path().to_path_buf(),
+            ));
+        });
+    });
+
+    wait_until(
+        vcx,
+        WAIT_TIMEOUT,
+        "MainShell switched back to ws_a with a fresh session",
+        |vcx| {
+            shell.read_with(vcx, |s, cx| {
+                s.active_session(cx).is_some_and(|session| {
+                    let model = &session.read(cx).model;
+                    model.workspace_root == canonical_ws_a
+                        && model.session_id.is_some()
+                        && model.session_id != Some(s_a)
+                        && model.session_id != Some(s_b)
+                })
+            })
+        },
+    );
+
+    // Trigger NewSessionInWorkspace for a missing folder -> reports an error notice cleanly.
+    let missing_dir = ws_a.path().join("does-not-exist-folder");
+    shell.update(vcx, |s, cx| {
+        s.sidebar().update(cx, |_sidebar, cx| {
+            cx.emit(SidebarEvent::NewSessionInWorkspace(missing_dir));
+        });
+    });
+    vcx.run_until_parked();
+
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(
+            s.app_state().read(cx).workspace_root(),
+            Some(canonical_ws_a.as_path())
+        );
+        let session = s.active_session(cx).expect("active session");
+        assert!(session.read(cx).model.items.iter().any(|item| {
+            matches!(
+                item,
+                DesktopTranscriptItem::SystemNotice { text, is_error: true, .. }
+                    if text.contains("Folder not found:")
+            )
+        }));
     });
 
     shell.update(vcx, |s, _cx| s.shutdown_session());

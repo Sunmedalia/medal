@@ -802,6 +802,7 @@ impl MainShell {
         cx: &mut Context<Self>,
     ) {
         self.prune_closing_bridges();
+        self.clear_busy_banner(cx);
         let canonical_ws = canonicalize_or_keep(workspace_root);
         self.workspace_root.clone_from(&canonical_ws);
 
@@ -819,9 +820,12 @@ impl MainShell {
             vm.tab_id = bound_tab_id;
         });
 
-        cx.update_global::<WindowRegistry, _>(|reg, _cx| {
-            reg.update_session(self.window_id, resume, Some(canonical_ws.clone()));
-        });
+        if cx.try_global::<WindowRegistry>().is_some() {
+            let wid = self.window_id;
+            cx.update_global::<WindowRegistry, _>(|reg, _cx| {
+                reg.register(wid, resume, canonical_ws.clone());
+            });
+        }
 
         if let Some(rt) = &self.tokio_runtime {
             let (runtime, _index_handle) = Self::spawn_window_runtime(
@@ -1258,12 +1262,32 @@ impl MainShell {
         else {
             return;
         };
-        let workspace = self.workspace_root.clone();
 
         let rx = spawn_tokio_oneshot(rt, async move {
-            store
-                .list_recent(Some(workspace.as_path()), false, SIDEBAR_SESSION_LIMIT)
-                .await
+            let items = store.list_recent(None, true, SIDEBAR_SESSION_LIMIT).await?;
+            tokio::task::spawn_blocking(move || {
+                let mut cache: std::collections::HashMap<PathBuf, PathBuf> =
+                    std::collections::HashMap::new();
+                items
+                    .into_iter()
+                    .map(|mut item| {
+                        if let Some(ws) = item.workspace_root.take() {
+                            let canonical = cache
+                                .entry(ws.clone())
+                                .or_insert_with(|| canonicalize_or_keep(ws))
+                                .clone();
+                            item.workspace_root = Some(canonical);
+                        }
+                        item
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|err| {
+                SessionStoreError::Storage(format!(
+                    "session workspace canonicalization failed: {err}"
+                ))
+            })
         });
 
         self.session_refresh_task = Some(cx.spawn(async move |weak_shell, cx| {
@@ -1509,11 +1533,26 @@ impl MainShell {
     ) {
         match event {
             SidebarEvent::NewSession => self.start_new_chat(cx),
+            SidebarEvent::NewSessionInWorkspace(ws) => {
+                let canonical = canonicalize_or_keep(ws);
+                if canonical == self.workspace_root {
+                    self.start_new_chat(cx);
+                } else if canonical.is_dir() {
+                    self.clear_busy_banner(cx);
+                    self.switch_workspace(canonical, None, window, cx);
+                } else {
+                    self.push_active_notice(
+                        format!("Folder not found: {}", canonical.display()),
+                        true,
+                        cx,
+                    );
+                }
+            }
             SidebarEvent::NewWindow => self.open_new_window(cx),
-            SidebarEvent::OpenSession(session_id) => {
+            SidebarEvent::OpenSession { id, workspace } => {
                 if self
                     .active_session(cx)
-                    .is_some_and(|s| s.read(cx).model.session_id == Some(session_id))
+                    .is_some_and(|s| s.read(cx).model.session_id == Some(id))
                 {
                     return;
                 }
@@ -1522,7 +1561,7 @@ impl MainShell {
                 // cleanly rather than colliding with its JSONL write lock (`SessionBusy`).
                 let other_window = cx
                     .try_global::<WindowRegistry>()
-                    .and_then(|reg| reg.find_window_by_session(session_id))
+                    .and_then(|reg| reg.find_window_by_session(id))
                     .filter(|&wid| wid != self.window_id);
                 if let Some(target_wid) = other_window {
                     if WindowRegistry::activate_window(target_wid, cx) {
@@ -1533,13 +1572,26 @@ impl MainShell {
                     });
                 }
 
+                let target_workspace = workspace.or_else(|| {
+                    self.app_state
+                        .read(cx)
+                        .sessions
+                        .iter()
+                        .find(|item| item.id == id)
+                        .and_then(|item| item.workspace_root.clone())
+                });
+
+                if let Some(ws) = target_workspace {
+                    let canonical = canonicalize_or_keep(ws);
+                    if canonical != self.workspace_root && canonical.is_dir() {
+                        self.clear_busy_banner(cx);
+                        self.switch_workspace(canonical, Some(id), window, cx);
+                        return;
+                    }
+                }
+
                 self.clear_busy_banner(cx);
-                self.send_to_active_bridge(
-                    UiCommand::SwitchSession {
-                        target: Some(session_id),
-                    },
-                    cx,
-                );
+                self.send_to_active_bridge(UiCommand::SwitchSession { target: Some(id) }, cx);
             }
             SidebarEvent::RenameSession { id, title } => {
                 if self
@@ -1591,7 +1643,16 @@ impl MainShell {
                 else {
                     return;
                 };
-                let workspace = self.workspace_root.clone();
+                let workspace = self
+                    .app_state
+                    .read(cx)
+                    .sessions
+                    .iter()
+                    .find(|item| item.id == id)
+                    .and_then(|item| item.workspace_root.clone())
+                    .map(canonicalize_or_keep)
+                    .filter(|path| path.is_dir())
+                    .unwrap_or_else(|| self.workspace_root.clone());
                 let id_str = id.to_string();
                 let short = &id_str[..id_str.len().min(8)];
                 let ext = if json { "json" } else { "md" };
@@ -1655,9 +1716,6 @@ impl MainShell {
                 });
             }
             SidebarEvent::OpenWorkspaceFolder => Self::open_workspace_folder_picker(window, cx),
-            SidebarEvent::SelectRecentWorkspace(path) => {
-                self.open_or_switch_workspace(path, window, cx);
-            }
             SidebarEvent::RefreshSessions => {
                 self.clear_busy_banner(cx);
                 self.refresh_sidebar_sessions(cx);
@@ -2792,6 +2850,37 @@ mod tests {
                 .ok()
                 .is_some_and(|prefs| prefs.notifications_enabled)
         });
+
+        // Verify sidebar workspace collapse toggles persist cleanly to disk via AppState observer.
+        let collapsed_ws = PathBuf::from("/work/collapsed-project");
+        shell.update(vcx, |s, cx| {
+            s.app_state().update(cx, |state, cx| {
+                let _ = state.toggle_workspace_collapsed(&collapsed_ws, cx);
+            });
+        });
+
+        let collapsed_for_check = collapsed_ws.clone();
+        wait_until(vcx, "collapsed_workspaces persisted to disk", |_| {
+            load_preferences(&prefs_path).ok().is_some_and(|prefs| {
+                prefs.collapsed_workspaces == vec![collapsed_for_check.clone()]
+            })
+        });
+
+        shell.update(vcx, |s, cx| {
+            s.app_state().update(cx, |state, cx| {
+                let _ = state.toggle_workspace_collapsed(&collapsed_ws, cx);
+            });
+        });
+
+        wait_until(
+            vcx,
+            "expanded collapsed_workspaces persisted to disk",
+            |_| {
+                load_preferences(&prefs_path)
+                    .ok()
+                    .is_some_and(|prefs| prefs.collapsed_workspaces.is_empty())
+            },
+        );
 
         drain_shell_bridges(&rt, &shell, vcx);
     }

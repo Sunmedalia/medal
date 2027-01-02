@@ -121,7 +121,7 @@ pub async fn save_preferences_async(path: PathBuf, prefs: DesktopPreferences) ->
         .map_err(|err| io::Error::other(format!("preference save task failed: {err}")))?
 }
 
-/// Clamp layout dimensions, drop non-finite window bounds, and deduplicate recent workspaces.
+/// Clamp layout dimensions, drop non-finite window bounds, and deduplicate workspace lists.
 pub fn sanitize_preferences(prefs: &mut DesktopPreferences) {
     if prefs.version == 0 {
         prefs.version = 1;
@@ -140,13 +140,18 @@ pub fn sanitize_preferences(prefs: &mut DesktopPreferences) {
     );
     prefs.window_geometry = prefs.window_geometry.filter(is_valid_geometry);
 
-    let mut deduped = Vec::with_capacity(prefs.recent_workspaces.len());
-    for ws in prefs.recent_workspaces.drain(..) {
+    dedup_non_empty_paths(&mut prefs.recent_workspaces);
+    dedup_non_empty_paths(&mut prefs.collapsed_workspaces);
+}
+
+fn dedup_non_empty_paths(paths: &mut Vec<PathBuf>) {
+    let mut deduped = Vec::with_capacity(paths.len());
+    for ws in paths.drain(..) {
         if !ws.as_os_str().is_empty() && !deduped.contains(&ws) {
             deduped.push(ws);
         }
     }
-    prefs.recent_workspaces = deduped;
+    *paths = deduped;
 }
 
 /// Move `workspace` to the front of [`DesktopPreferences::recent_workspaces`] and cap length.
@@ -307,6 +312,12 @@ mod tests {
                 PathBuf::from("/tmp/ws-a"),
                 PathBuf::from("/tmp/ws-b"),
             ],
+            collapsed_workspaces: vec![
+                PathBuf::from("/tmp/ws-b"),
+                PathBuf::from(""),
+                PathBuf::from("/tmp/ws-b"),
+                PathBuf::from("/tmp/ws-c"),
+            ],
             ..DesktopPreferences::default()
         };
 
@@ -319,6 +330,35 @@ mod tests {
             prefs.recent_workspaces,
             vec![PathBuf::from("/tmp/ws-a"), PathBuf::from("/tmp/ws-b")]
         );
+        assert_eq!(
+            prefs.collapsed_workspaces,
+            vec![PathBuf::from("/tmp/ws-b"), PathBuf::from("/tmp/ws-c")]
+        );
+    }
+
+    #[test]
+    fn loads_legacy_preferences_file_without_collapsed_workspaces() {
+        let dir = tempdir().expect("create tempdir");
+        let path = dir.path().join("desktop.json");
+        let legacy_payload = r#"{
+            "version": 1,
+            "theme": "light",
+            "sidebar_visible": true,
+            "sidebar_width": 248.0,
+            "inspector_visible": false,
+            "inspector_width": 420.0,
+            "active_inspector_tab": "changes",
+            "recent_workspaces": ["/tmp/ws-a"],
+            "last_session_by_workspace": {},
+            "notifications_enabled": false
+        }"#;
+        std::fs::write(&path, legacy_payload).expect("write legacy desktop.json");
+
+        let loaded = load_preferences(&path).expect("load legacy preferences");
+        assert_eq!(loaded.theme, ThemePreference::Light);
+        assert!(!loaded.notifications_enabled);
+        assert_eq!(loaded.recent_workspaces, vec![PathBuf::from("/tmp/ws-a")]);
+        assert!(loaded.collapsed_workspaces.is_empty());
     }
 
     #[test]

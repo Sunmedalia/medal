@@ -456,6 +456,7 @@ impl AppState {
         workspace_root: PathBuf,
         session: Option<Entity<SessionViewModel>>,
     ) -> TabId {
+        self.expand_workspace_pure(&workspace_root);
         self.record_recent_workspace(workspace_root.clone());
         let id = self
             .active_tab
@@ -466,6 +467,56 @@ impl AppState {
         self.tabs.push(entry);
         self.active_tab = Some(id);
         id
+    }
+
+    /// Return whether the sidebar folder group for `workspace` is currently collapsed.
+    pub fn is_workspace_collapsed(&self, workspace: &Path) -> bool {
+        !workspace.as_os_str().is_empty()
+            && self
+                .preferences
+                .collapsed_workspaces
+                .iter()
+                .any(|existing| existing.as_path() == workspace)
+    }
+
+    /// Toggle whether the sidebar folder group for `workspace` is collapsed and notify observers.
+    ///
+    /// Returns `true` if `workspace` is now collapsed, or `false` if expanded.
+    pub fn toggle_workspace_collapsed(&mut self, workspace: &Path, cx: &mut Context<Self>) -> bool {
+        if workspace.as_os_str().is_empty() {
+            return false;
+        }
+        let collapsed = self.toggle_workspace_collapsed_pure(workspace);
+        cx.notify();
+        collapsed
+    }
+
+    /// Pure version of [`Self::toggle_workspace_collapsed`].
+    ///
+    /// Returns `true` if `workspace` is now collapsed, or `false` if expanded.
+    pub fn toggle_workspace_collapsed_pure(&mut self, workspace: &Path) -> bool {
+        if workspace.as_os_str().is_empty() {
+            return false;
+        }
+        let before = self.preferences.collapsed_workspaces.len();
+        self.preferences
+            .collapsed_workspaces
+            .retain(|existing| existing.as_path() != workspace);
+        if self.preferences.collapsed_workspaces.len() < before {
+            false
+        } else {
+            let normalized: PathBuf = workspace.components().collect();
+            self.preferences.collapsed_workspaces.push(normalized);
+            true
+        }
+    }
+
+    /// Ensure `workspace` is expanded by removing it from
+    /// [`DesktopPreferences::collapsed_workspaces`].
+    pub fn expand_workspace_pure(&mut self, workspace: &Path) {
+        self.preferences
+            .collapsed_workspaces
+            .retain(|existing| existing.as_path() != workspace);
     }
 
     /// Return the workspace root bound to this window's active session, if any.
@@ -833,8 +884,7 @@ impl AppState {
                     || item
                         .workspace_root
                         .as_ref()
-                        .and_then(|p| p.to_str())
-                        .is_some_and(|p| p.to_ascii_lowercase().contains(&needle))
+                        .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains(&needle))
             })
             .collect()
     }
@@ -1125,5 +1175,42 @@ mod tests {
         assert_eq!(removed.window_id, w1);
         assert_eq!(reg.find_window_by_session(s1), None);
         assert_eq!(reg.len(), 1);
+    }
+
+    #[test]
+    fn workspace_collapse_toggle_and_auto_expand_on_active_session() {
+        let mut app = AppState::new(DesktopPreferences::default());
+        let ws_a = Path::new("/work/alpha");
+        let ws_b = Path::new("/work/beta");
+
+        assert!(!app.is_workspace_collapsed(ws_a));
+        assert!(!app.toggle_workspace_collapsed_pure(Path::new("")));
+        assert!(app.preferences.collapsed_workspaces.is_empty());
+
+        // Collapse ws_a and verify trailing-slash equivalence.
+        assert!(app.toggle_workspace_collapsed_pure(ws_a));
+        assert!(app.is_workspace_collapsed(ws_a));
+        assert!(app.is_workspace_collapsed(Path::new("/work/alpha/")));
+
+        // Toggling again expands ws_a cleanly.
+        assert!(!app.toggle_workspace_collapsed_pure(Path::new("/work/alpha/")));
+        assert!(!app.is_workspace_collapsed(ws_a));
+        assert!(app.preferences.collapsed_workspaces.is_empty());
+
+        // Collapse both ws_a and ws_b; switching active session to ws_b auto-expands ws_b only.
+        assert!(app.toggle_workspace_collapsed_pure(ws_a));
+        assert!(app.toggle_workspace_collapsed_pure(ws_b));
+        assert!(app.is_workspace_collapsed(ws_a));
+        assert!(app.is_workspace_collapsed(ws_b));
+
+        let _ = app.set_active_session_pure(ws_b.to_path_buf(), None);
+        assert!(
+            !app.is_workspace_collapsed(ws_b),
+            "switching active session must auto-expand its workspace group"
+        );
+        assert!(
+            app.is_workspace_collapsed(ws_a),
+            "unrelated collapsed workspaces must remain collapsed"
+        );
     }
 }

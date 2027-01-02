@@ -1,7 +1,9 @@
 //! Collapsible left [`SidebarView`] hosting New Chat / New Window / Open Folder actions,
-//! conditional recent workspace chips, live thread search, clean 1-line recency-grouped session
-//! rows with hover actions, `SessionBusy` lock notices, and a single Settings footer.
+//! live cross-project thread search, collapsible Project / Folder conversation groups with quick
+//! per-folder new chat, clean 1-line indented session rows with hover actions, `SessionBusy`
+//! lock notices, and a single Settings footer.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,8 +27,6 @@ use crate::ui::titlebar::{render_folder_glyph, truncate_label};
 
 /// Maximum resizable width of the left sidebar (`200–380px`).
 pub const SIDEBAR_RESIZE_MAX_WIDTH: f32 = 380.0;
-/// Maximum number of recent workspace quick-switch chips rendered when multiple workspaces exist.
-const MAX_VISIBLE_RECENT_WORKSPACES: usize = 6;
 /// Milliseconds in one second.
 const MS_PER_SECOND: i64 = 1_000;
 /// Milliseconds in one minute.
@@ -41,10 +41,17 @@ const MS_PER_DAY: i64 = 24 * MS_PER_HOUR;
 pub enum SidebarEvent {
     /// Start a fresh chat session in the current window (`Cmd+N`).
     NewSession,
+    /// Start a fresh chat session in a specific project workspace folder.
+    NewSessionInWorkspace(PathBuf),
     /// Open a new Medal Desktop window (`Cmd+Shift+N`).
     NewWindow,
-    /// Open or focus an existing persisted session by [`SessionId`].
-    OpenSession(SessionId),
+    /// Open or focus an existing persisted session by [`SessionId`], switching workspace if needed.
+    OpenSession {
+        /// Target session identifier.
+        id: SessionId,
+        /// Optional workspace directory owning this session.
+        workspace: Option<PathBuf>,
+    },
     /// Persist an inline-edited session display title.
     RenameSession {
         /// Target session identifier.
@@ -63,12 +70,25 @@ pub enum SidebarEvent {
     RequestDeleteSession(SessionId),
     /// Open the native OS directory picker to switch workspace folder.
     OpenWorkspaceFolder,
-    /// Switch the current window to a workspace from recent workspaces history.
-    SelectRecentWorkspace(PathBuf),
     /// Refresh the persisted session list from disk.
     RefreshSessions,
     /// Open the desktop settings sheet directly on `section`.
     OpenSettings(SettingsSection),
+}
+
+/// Collapsible project/folder group of persisted sessions rendered in [`SidebarView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSessionGroup<'a> {
+    /// Normalized workspace directory for this group, or `None` for legacy `"Other"` sessions.
+    pub workspace_root: Option<PathBuf>,
+    /// Disambiguated folder label (e.g. `acme/api` vs `nova/api`), or `"Other"` for `None`.
+    pub label: String,
+    /// Whether this group corresponds to the window's currently active workspace.
+    pub is_active_workspace: bool,
+    /// Maximum `updated_at_ms` across sessions in this group (`0` when empty).
+    pub latest_updated_at_ms: i64,
+    /// Sessions belonging to this project, ordered descending by `updated_at_ms`.
+    pub sessions: Vec<&'a SessionListItem>,
 }
 
 /// Time-based recency bucket for grouping persisted sidebar sessions.
@@ -96,6 +116,23 @@ impl SessionRecencyGroup {
     }
 }
 
+/// Rendering context passed to [`SidebarView::render_session_list`].
+struct SessionListRenderArgs<'a> {
+    collapsed_workspaces: &'a [PathBuf],
+    is_searching: bool,
+    active_session_id: Option<SessionId>,
+    now_ms: i64,
+}
+
+/// Rendering context passed to [`SidebarView::render_session_row`].
+struct SessionRowRenderArgs<'a> {
+    group_workspace: Option<&'a Path>,
+    group_idx: usize,
+    row_idx: usize,
+    is_active: bool,
+    now_ms: i64,
+}
+
 /// Active inline rename session state hosted directly on a sidebar row.
 struct InlineRenameState {
     session_id: SessionId,
@@ -109,6 +146,7 @@ pub struct SidebarView {
     search_editor: Entity<TextEditor>,
     renaming: Option<InlineRenameState>,
     session_busy_banner: Option<(SessionId, String)>,
+    other_group_collapsed: bool,
     observed_session_tab: Option<TabId>,
     _app_subscription: Subscription,
     session_subscription: Option<Subscription>,
@@ -123,6 +161,7 @@ impl fmt::Debug for SidebarView {
                 &self.renaming.as_ref().map(|r| r.session_id),
             )
             .field("has_busy_banner", &self.session_busy_banner.is_some())
+            .field("other_group_collapsed", &self.other_group_collapsed)
             .field("observed_session_tab", &self.observed_session_tab)
             .finish_non_exhaustive()
     }
@@ -168,6 +207,7 @@ impl SidebarView {
             search_editor,
             renaming: None,
             session_busy_banner: None,
+            other_group_collapsed: false,
             observed_session_tab: None,
             _app_subscription: app_subscription,
             session_subscription: None,
@@ -371,45 +411,6 @@ impl SidebarView {
             .child(open_folder_btn)
     }
 
-    fn render_recent_workspaces(
-        recent_workspaces: &[PathBuf],
-        active_workspace: Option<&Path>,
-        theme: &MedalTheme,
-        cx: &Context<Self>,
-    ) -> Option<Div> {
-        if recent_workspaces.len() <= 1 {
-            return None;
-        }
-
-        let visible: Vec<PathBuf> = recent_workspaces
-            .iter()
-            .take(MAX_VISIBLE_RECENT_WORKSPACES)
-            .cloned()
-            .collect();
-        let labeled = workspace_chip_labels(&visible);
-
-        let mut chips_row = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(4.0))
-            .px(MedalTheme::space_3())
-            .pb(MedalTheme::space_2());
-
-        for (idx, (path, label)) in labeled.into_iter().enumerate() {
-            let is_active = active_workspace.is_some_and(|ws| ws == path.as_path());
-            let chip_id = SharedString::from(format!("sidebar-recent-ws-{idx}"));
-            let display = truncate_label(&label, 18);
-            let chip =
-                chrome::interactive_pill(chip_id, display, BadgeTone::Accent, is_active, theme)
-                    .on_click(cx.listener(move |_this, _ev: &ClickEvent, _window, cx| {
-                        cx.emit(SidebarEvent::SelectRecentWorkspace(path.clone()));
-                    }));
-            chips_row = chips_row.child(chip);
-        }
-
-        Some(chips_row)
-    }
-
     fn render_search_box(
         &self,
         has_query: bool,
@@ -529,15 +530,177 @@ impl SidebarView {
             .child(div().flex().justify_end().child(refresh_btn))
     }
 
+    fn render_project_new_button(
+        group_idx: usize,
+        ws_for_new: PathBuf,
+        is_active_workspace: bool,
+        group_name: SharedString,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let new_btn_id = SharedString::from(format!("sidebar-project-new-{group_idx}"));
+        let rest_opacity = if is_active_workspace { 0.7 } else { 0.0 };
+        let action_hover_bg = theme.bg_elevated;
+        let active_bg = theme.bg_surface_active;
+        let text_primary = theme.text_primary;
+
+        let btn = div()
+            .id(new_btn_id)
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(20.0))
+            .rounded(MedalTheme::radius_sm())
+            .text_size(MedalTheme::text_sm())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.text_muted)
+            .opacity(rest_opacity)
+            .group_hover(group_name, |s| s.opacity(1.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(action_hover_bg).text_color(text_primary))
+            .active(move |s| s.bg(active_bg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
+                this.cancel_rename(cx);
+                cx.emit(SidebarEvent::NewSessionInWorkspace(ws_for_new.clone()));
+            }))
+            .child("+");
+        #[cfg(test)]
+        let btn = btn.debug_selector(move || format!("sidebar-project-new-{group_idx}"));
+        btn
+    }
+
+    fn render_project_group_header(
+        group_idx: usize,
+        group: &ProjectSessionGroup<'_>,
+        is_collapsed: bool,
+        is_searching: bool,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let header_id = SharedString::from(format!("sidebar-project-header-{group_idx}"));
+        let group_name = SharedString::from(format!("sidebar-project-group-{group_idx}"));
+        let hover_bg = theme.bg_surface_hover;
+
+        let active_dot = group.is_active_workspace.then(|| {
+            div()
+                .flex_shrink_0()
+                .size(px(5.0))
+                .rounded_full()
+                .bg(theme.accent)
+        });
+        let collapsed_count = (is_collapsed && !group.sessions.is_empty()).then(|| {
+            div()
+                .flex_shrink_0()
+                .px(px(4.0))
+                .text_size(px(10.5))
+                .text_color(theme.text_muted)
+                .whitespace_nowrap()
+                .child(group.sessions.len().to_string())
+        });
+        let new_chat_btn = group.workspace_root.clone().map(|ws| {
+            Self::render_project_new_button(
+                group_idx,
+                ws,
+                group.is_active_workspace,
+                group_name.clone(),
+                theme,
+                cx,
+            )
+        });
+        let (label_weight, label_color) = if group.is_active_workspace {
+            (FontWeight::SEMIBOLD, theme.text_primary)
+        } else {
+            (FontWeight::MEDIUM, theme.text_secondary)
+        };
+        let label_el = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_size(MedalTheme::text_xs())
+            .font_weight(label_weight)
+            .text_color(label_color)
+            .child(SharedString::from(group.label.clone()));
+
+        let ws_for_toggle = group.workspace_root.clone();
+        let header_row = div()
+            .id(header_id)
+            .group(group_name)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .w_full()
+            .h(px(28.0))
+            .px(px(6.0))
+            .rounded(MedalTheme::radius_md())
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                if is_searching {
+                    return;
+                }
+                if let Some(ws) = &ws_for_toggle {
+                    this.app_state.update(cx, |state, cx| {
+                        let _ = state.toggle_workspace_collapsed(ws, cx);
+                    });
+                } else {
+                    this.other_group_collapsed = !this.other_group_collapsed;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(10.0))
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .child(if is_collapsed { "▸" } else { "▾" }),
+                    )
+                    .child(render_folder_glyph(theme))
+                    .child(label_el)
+                    .children(active_dot)
+                    .children(collapsed_count),
+            )
+            .children(new_chat_btn);
+
+        #[cfg(test)]
+        let header_row =
+            header_row.debug_selector(move || format!("sidebar-project-header-{group_idx}"));
+
+        div()
+            .px(MedalTheme::space_2())
+            .pt(if group_idx == 0 { px(4.0) } else { px(8.0) })
+            .child(header_row)
+    }
+
     fn render_session_row(
         &self,
         item: &SessionListItem,
-        is_active: bool,
-        now_ms: i64,
+        args: &SessionRowRenderArgs<'_>,
         theme: &MedalTheme,
         cx: &Context<Self>,
     ) -> Div {
         let session_id = item.id;
+        let is_active = args.is_active;
+        let now_ms = args.now_ms;
+        let (group_idx, row_idx) = (args.group_idx, args.row_idx);
+        let _ = (group_idx, row_idx);
+        let session_workspace = args
+            .group_workspace
+            .map(Path::to_path_buf)
+            .or_else(|| item.workspace_root.clone());
         let display_title = short_session_title(item);
         let is_renaming = self
             .renaming
@@ -552,17 +715,21 @@ impl SidebarView {
         let row_id = SharedString::from(format!("sidebar-session-row-{session_id}"));
         let relative_time = format_relative_timestamp(item.updated_at_ms, now_ms);
 
-        let bg = if is_active {
-            theme.bg_surface_active
+        let (bg, hover_bg, title_weight, title_color) = if is_active {
+            (
+                theme.bg_surface_active,
+                theme.bg_surface_active,
+                FontWeight::MEDIUM,
+                theme.text_primary,
+            )
         } else {
-            theme.bg_canvas.opacity(0.0)
+            (
+                theme.bg_canvas.opacity(0.0),
+                theme.bg_surface_hover,
+                FontWeight::NORMAL,
+                theme.text_secondary,
+            )
         };
-        let hover_bg = if is_active {
-            theme.bg_surface_active
-        } else {
-            theme.bg_surface_hover
-        };
-
         let hover_actions = Self::render_session_row_actions(
             session_id,
             &display_title,
@@ -580,15 +747,18 @@ impl SidebarView {
             .justify_between()
             .gap(px(6.0))
             .w_full()
-            .h(px(32.0))
-            .px(px(10.0))
+            .h(px(30.0))
+            .px(px(8.0))
             .rounded(MedalTheme::radius_md())
             .bg(bg)
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                 this.cancel_rename(cx);
-                cx.emit(SidebarEvent::OpenSession(session_id));
+                cx.emit(SidebarEvent::OpenSession {
+                    id: session_id,
+                    workspace: session_workspace.clone(),
+                });
             }))
             .child(
                 div()
@@ -598,16 +768,8 @@ impl SidebarView {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_size(MedalTheme::text_sm())
-                    .font_weight(if is_active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if is_active {
-                        theme.text_primary
-                    } else {
-                        theme.text_secondary
-                    })
+                    .font_weight(title_weight)
+                    .text_color(title_color)
                     .child(SharedString::from(display_title)),
             )
             .child(hover_actions)
@@ -633,7 +795,10 @@ impl SidebarView {
             );
         }
 
-        div().px(MedalTheme::space_2()).child(row)
+        #[cfg(test)]
+        let row = row.debug_selector(move || format!("sidebar-session-row-{group_idx}-{row_idx}"));
+
+        div().w_full().child(row)
     }
 
     fn render_session_row_actions(
@@ -730,7 +895,7 @@ impl SidebarView {
         let save_id = SharedString::from(format!("sidebar-rename-save-{session_id}"));
         let cancel_id = SharedString::from(format!("sidebar-rename-cancel-{session_id}"));
 
-        div().px(MedalTheme::space_2()).child(
+        div().w_full().child(
             div()
                 .flex()
                 .flex_col()
@@ -839,16 +1004,11 @@ impl SidebarView {
 
     fn render_session_list(
         &self,
-        filtered_sessions: &[SessionListItem],
-        has_any_sessions: bool,
-        active_session_id: Option<SessionId>,
-        now_ms: i64,
+        groups: &[ProjectSessionGroup<'_>],
+        args: &SessionListRenderArgs<'_>,
         theme: &MedalTheme,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let filtered_refs: Vec<&SessionListItem> = filtered_sessions.iter().collect();
-        let grouped = group_sessions_by_recency(&filtered_refs, now_ms);
-
         let mut list_container = div()
             .id("sidebar-session-list")
             .flex()
@@ -859,8 +1019,8 @@ impl SidebarView {
             .py(MedalTheme::space_1())
             .overflow_y_scroll();
 
-        if grouped.is_empty() {
-            if has_any_sessions {
+        if groups.is_empty() {
+            if args.is_searching {
                 list_container = list_container
                     .child(chrome::empty_state(
                         "No matching threads",
@@ -891,21 +1051,59 @@ impl SidebarView {
                 ));
             }
         } else {
-            for (group, items) in grouped {
-                list_container = list_container.child(
-                    div()
-                        .px(px(12.0))
-                        .pt(px(10.0))
-                        .pb(px(3.0))
-                        .text_size(MedalTheme::text_xs())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_muted)
-                        .child(group.label()),
+            for (group_idx, group) in groups.iter().enumerate() {
+                let is_collapsed = is_project_group_collapsed(
+                    group,
+                    args.collapsed_workspaces,
+                    self.other_group_collapsed,
+                    args.is_searching,
                 );
-                for item in items {
-                    let is_active = active_session_id == Some(item.id);
-                    list_container = list_container
-                        .child(self.render_session_row(item, is_active, now_ms, theme, cx));
+                list_container = list_container.child(Self::render_project_group_header(
+                    group_idx,
+                    group,
+                    is_collapsed,
+                    args.is_searching,
+                    theme,
+                    cx,
+                ));
+
+                if !is_collapsed {
+                    let mut children_col = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .ml(px(14.0))
+                        .pl(px(6.0))
+                        .pr(MedalTheme::space_2())
+                        .border_l_1()
+                        .border_color(theme.border_subtle);
+
+                    if group.sessions.is_empty() {
+                        children_col = children_col.child(
+                            div()
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .flex()
+                                .items_center()
+                                .text_size(MedalTheme::text_xs())
+                                .text_color(theme.text_muted)
+                                .child("No threads yet"),
+                        );
+                    } else {
+                        for (row_idx, &item) in group.sessions.iter().enumerate() {
+                            let row_args = SessionRowRenderArgs {
+                                group_workspace: group.workspace_root.as_deref(),
+                                group_idx,
+                                row_idx,
+                                is_active: args.active_session_id == Some(item.id),
+                                now_ms: args.now_ms,
+                            };
+                            children_col = children_col
+                                .child(self.render_session_row(item, &row_args, theme, cx));
+                        }
+                    }
+
+                    list_container = list_container.child(children_col);
                 }
             }
         }
@@ -922,9 +1120,9 @@ impl Render for SidebarView {
         let (
             sidebar_width,
             recent_workspaces,
+            collapsed_workspaces,
             active_workspace,
             active_session_id,
-            has_any_sessions,
             search_query,
             filtered_sessions,
             active_session_entity,
@@ -939,14 +1137,23 @@ impl Render for SidebarView {
                     .sidebar_width
                     .clamp(metrics::SIDEBAR_MIN_WIDTH, SIDEBAR_RESIZE_MAX_WIDTH),
                 state.preferences.recent_workspaces.clone(),
+                state.preferences.collapsed_workspaces.clone(),
                 active_tab.map(|t| t.workspace_root.clone()),
                 active_tab.and_then(|t| t.session_id),
-                !state.sessions.is_empty(),
                 state.session_search.clone(),
                 filtered,
                 state.active_session(),
             )
         };
+
+        let is_searching = !search_query.trim().is_empty();
+        let filtered_refs: Vec<&SessionListItem> = filtered_sessions.iter().collect();
+        let groups = group_sessions_by_project(
+            &filtered_refs,
+            active_workspace.as_deref(),
+            &recent_workspaces,
+            is_searching,
+        );
 
         let (active_busy_error, provider_ready) =
             active_session_entity
@@ -964,14 +1171,13 @@ impl Render for SidebarView {
                 .map(|msg| Self::render_session_busy_banner(msg, false, &theme, cx))
         };
 
-        let list_container = self.render_session_list(
-            &filtered_sessions,
-            has_any_sessions,
+        let list_args = SessionListRenderArgs {
+            collapsed_workspaces: &collapsed_workspaces,
+            is_searching,
             active_session_id,
             now_ms,
-            &theme,
-            cx,
-        );
+        };
+        let list_container = self.render_session_list(&groups, &list_args, &theme, cx);
 
         div()
             .id("medal-sidebar")
@@ -986,13 +1192,7 @@ impl Render for SidebarView {
             .font_family(MedalTheme::ui_font())
             .text_color(theme.text_primary)
             .child(Self::render_action_row(&theme, cx))
-            .children(Self::render_recent_workspaces(
-                &recent_workspaces,
-                active_workspace.as_deref(),
-                &theme,
-                cx,
-            ))
-            .child(self.render_search_box(!search_query.trim().is_empty(), &theme, cx))
+            .child(self.render_search_box(is_searching, &theme, cx))
             .children(busy_banner)
             .child(chrome::divider(&theme))
             .child(list_container)
@@ -1149,7 +1349,189 @@ pub fn short_session_title(item: &SessionListItem) -> String {
     format!("Session {short_id}")
 }
 
-/// Format concise labels for recent workspace quick-switch chips, disambiguating duplicate names.
+/// Normalize trailing path separators purely in memory without touching the filesystem.
+pub fn normalize_workspace_path_pure(path: &Path) -> PathBuf {
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        normalized
+    }
+}
+
+/// Group `sessions` by normalized project workspace folder.
+///
+/// When `is_searching` is `false`, returns the union of `active_workspace`, `recent_workspaces`,
+/// and every workspace present in `sessions`, pinning `active_workspace` first (even if empty),
+/// sorting remaining project folders by `latest_updated_at_ms` descending (breaking ties by
+/// `recent_workspaces` order, then alphabetical label), and appending `"Other"`
+/// (`workspace_root: None`) last only if legacy sessions without a workspace exist.
+///
+/// When `is_searching` is `true`, returns only groups containing at least one matching session.
+pub fn group_sessions_by_project<'a>(
+    sessions: &[&'a SessionListItem],
+    active_workspace: Option<&Path>,
+    recent_workspaces: &[PathBuf],
+    is_searching: bool,
+) -> Vec<ProjectSessionGroup<'a>> {
+    let active_norm = active_workspace
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(normalize_workspace_path_pure);
+
+    let mut recent_order: Vec<PathBuf> = Vec::new();
+    let mut recent_rank: HashMap<PathBuf, usize> = HashMap::new();
+    for ws in recent_workspaces {
+        if ws.as_os_str().is_empty() {
+            continue;
+        }
+        let norm = normalize_workspace_path_pure(ws);
+        if !recent_rank.contains_key(&norm) {
+            let rank = recent_order.len();
+            recent_rank.insert(norm.clone(), rank);
+            recent_order.push(norm);
+        }
+    }
+
+    let mut by_workspace: HashMap<PathBuf, Vec<&'a SessionListItem>> = HashMap::new();
+    let mut session_workspaces: Vec<PathBuf> = Vec::new();
+    let mut other_sessions: Vec<&'a SessionListItem> = Vec::new();
+
+    for &item in sessions {
+        if let Some(ws) = item
+            .workspace_root
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            let norm = normalize_workspace_path_pure(ws);
+            if !by_workspace.contains_key(&norm) {
+                session_workspaces.push(norm.clone());
+            }
+            by_workspace.entry(norm).or_default().push(item);
+        } else {
+            other_sessions.push(item);
+        }
+    }
+
+    let mut all_known_workspaces: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !all_known_workspaces.contains(&path) {
+            all_known_workspaces.push(path);
+        }
+    };
+    if let Some(active) = &active_norm {
+        push_unique(active.clone());
+    }
+    for ws in &recent_order {
+        push_unique(ws.clone());
+    }
+    for ws in &session_workspaces {
+        push_unique(ws.clone());
+    }
+
+    let label_map: HashMap<PathBuf, String> = workspace_chip_labels(&all_known_workspaces)
+        .into_iter()
+        .collect();
+
+    let displayed_workspaces: Vec<PathBuf> = if is_searching {
+        session_workspaces
+    } else {
+        all_known_workspaces
+    };
+
+    let mut groups: Vec<ProjectSessionGroup<'a>> = displayed_workspaces
+        .into_iter()
+        .map(|ws| {
+            let mut group_sessions = by_workspace.remove(&ws).unwrap_or_default();
+            group_sessions.sort_by_key(|item| std::cmp::Reverse(item.updated_at_ms));
+            let latest_updated_at_ms = group_sessions.first().map_or(0, |s| s.updated_at_ms);
+            let is_active_workspace = active_norm.as_ref().is_some_and(|active| active == &ws);
+            let label = label_map
+                .get(&ws)
+                .cloned()
+                .unwrap_or_else(|| "Workspace".to_owned());
+            ProjectSessionGroup {
+                workspace_root: Some(ws),
+                label,
+                is_active_workspace,
+                latest_updated_at_ms,
+                sessions: group_sessions,
+            }
+        })
+        .collect();
+
+    sort_project_groups(&mut groups, &recent_rank);
+
+    if !other_sessions.is_empty() {
+        other_sessions.sort_by_key(|item| std::cmp::Reverse(item.updated_at_ms));
+        let latest_updated_at_ms = other_sessions.first().map_or(0, |s| s.updated_at_ms);
+        groups.push(ProjectSessionGroup {
+            workspace_root: None,
+            label: "Other".to_owned(),
+            is_active_workspace: false,
+            latest_updated_at_ms,
+            sessions: other_sessions,
+        });
+    }
+
+    groups
+}
+
+fn sort_project_groups(
+    groups: &mut [ProjectSessionGroup<'_>],
+    recent_rank: &HashMap<PathBuf, usize>,
+) {
+    groups.sort_by(|a, b| {
+        b.is_active_workspace
+            .cmp(&a.is_active_workspace)
+            .then_with(|| a.sessions.is_empty().cmp(&b.sessions.is_empty()))
+            .then_with(|| b.latest_updated_at_ms.cmp(&a.latest_updated_at_ms))
+            .then_with(|| {
+                let rank_a = a
+                    .workspace_root
+                    .as_ref()
+                    .and_then(|p| recent_rank.get(p))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                let rank_b = b
+                    .workspace_root
+                    .as_ref()
+                    .and_then(|p| recent_rank.get(p))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                rank_a.cmp(&rank_b)
+            })
+            .then_with(|| {
+                a.label
+                    .to_ascii_lowercase()
+                    .cmp(&b.label.to_ascii_lowercase())
+            })
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.workspace_root.cmp(&b.workspace_root))
+    });
+}
+
+/// Return whether a [`ProjectSessionGroup`] should render collapsed.
+///
+/// While searching (`is_searching == true`), all matching groups auto-expand without mutating
+/// persisted collapse state.
+pub fn is_project_group_collapsed(
+    group: &ProjectSessionGroup<'_>,
+    collapsed_workspaces: &[PathBuf],
+    other_group_collapsed: bool,
+    is_searching: bool,
+) -> bool {
+    if is_searching {
+        return false;
+    }
+    match &group.workspace_root {
+        Some(ws) => collapsed_workspaces
+            .iter()
+            .any(|collapsed| normalize_workspace_path_pure(collapsed) == *ws),
+        None => other_group_collapsed,
+    }
+}
+
+/// Format concise labels for project folders, disambiguating duplicate basenames.
 pub fn workspace_chip_labels(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
     paths
         .iter()
@@ -1525,5 +1907,257 @@ mod tests {
                 title: "Polished Titlebar".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn project_grouping_pins_active_sorts_others_disambiguates_and_places_other_last() {
+        let s_acme_old = make_session(
+            "Old acme thread",
+            "claude-sonnet-5-6",
+            Some("/work/acme/api/"),
+            1_000,
+        );
+        let s_acme_new = make_session(
+            "New acme thread",
+            "claude-sonnet-5-6",
+            Some("/work/acme/api"),
+            5_000,
+        );
+        let s_nova = make_session(
+            "Nova thread",
+            "claude-sonnet-5-6",
+            Some("/work/nova/api"),
+            9_000,
+        );
+        let s_legacy = make_session("Legacy thread", "claude-sonnet-5-6", None, 20_000);
+
+        let sessions = [&s_acme_old, &s_acme_new, &s_nova, &s_legacy];
+        let active_ws = Path::new("/work/empty-active");
+        let recent = vec![
+            PathBuf::from("/work/empty-active"),
+            PathBuf::from("/work/recent-empty-a"),
+            PathBuf::from("/work/recent-empty-b"),
+        ];
+
+        let groups = group_sessions_by_project(&sessions, Some(active_ws), &recent, false);
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "empty-active",
+                "nova/api",
+                "acme/api",
+                "recent-empty-a",
+                "recent-empty-b",
+                "Other",
+            ]
+        );
+
+        // Active workspace is pinned first even with zero sessions.
+        assert!(groups[0].is_active_workspace);
+        assert_eq!(
+            groups[0].workspace_root,
+            Some(PathBuf::from("/work/empty-active"))
+        );
+        assert!(groups[0].sessions.is_empty());
+
+        // Trailing slash normalized and sessions ordered descending by updated_at_ms.
+        assert_eq!(groups[2].label, "acme/api");
+        assert_eq!(groups[2].sessions.len(), 2);
+        assert_eq!(groups[2].sessions[0].title, "New acme thread");
+        assert_eq!(groups[2].sessions[1].title, "Old acme thread");
+        assert_eq!(groups[2].latest_updated_at_ms, 5_000);
+
+        // Legacy `workspace_root: None` placed LAST in "Other".
+        assert_eq!(groups[5].workspace_root, None);
+        assert_eq!(groups[5].label, "Other");
+        assert_eq!(groups[5].sessions.len(), 1);
+
+        // Without legacy sessions, "Other" group is omitted entirely.
+        let no_legacy = [&s_acme_old, &s_nova];
+        let groups_no_other = group_sessions_by_project(&no_legacy, Some(active_ws), &[], false);
+        assert!(groups_no_other.iter().all(|g| g.workspace_root.is_some()));
+    }
+
+    #[test]
+    fn search_filtering_hides_non_matching_groups_and_auto_expands_collapsed_matches() {
+        let mut app = AppState::new(crate::state::types::DesktopPreferences::default());
+        let ws_a = PathBuf::from("/work/acme/api");
+        let ws_b = PathBuf::from("/work/nova/api");
+        let _ = app.set_active_session_pure(ws_a.clone(), None);
+        let _ = app.toggle_workspace_collapsed_pure(&ws_b);
+        assert!(app.is_workspace_collapsed(&ws_b));
+
+        app.sessions = vec![
+            make_session(
+                "Setup router",
+                "claude-sonnet-5-6",
+                Some("/work/acme/api"),
+                1_000,
+            ),
+            make_session(
+                "Fix billing webhook",
+                "gpt-6.3",
+                Some("/work/nova/api"),
+                2_000,
+            ),
+        ];
+
+        // Empty search shows both groups and keeps ws_b collapsed.
+        let unfiltered = app.filtered_sessions();
+        let groups_idle = group_sessions_by_project(
+            &unfiltered,
+            app.workspace_root(),
+            &app.preferences.recent_workspaces,
+            false,
+        );
+        assert_eq!(groups_idle.len(), 2);
+        assert!(!is_project_group_collapsed(
+            &groups_idle[0],
+            &app.preferences.collapsed_workspaces,
+            false,
+            false
+        ));
+        assert!(is_project_group_collapsed(
+            &groups_idle[1],
+            &app.preferences.collapsed_workspaces,
+            false,
+            false
+        ));
+
+        // Searching "billing" matches only ws_b, hides ws_a, and auto-expands ws_b without
+        // mutating persisted collapsed_workspaces.
+        app.session_search = "billing".to_owned();
+        let filtered = app.filtered_sessions();
+        let groups_search = group_sessions_by_project(
+            &filtered,
+            app.workspace_root(),
+            &app.preferences.recent_workspaces,
+            true,
+        );
+        assert_eq!(groups_search.len(), 1);
+        assert_eq!(groups_search[0].workspace_root, Some(ws_b.clone()));
+        assert!(!is_project_group_collapsed(
+            &groups_search[0],
+            &app.preferences.collapsed_workspaces,
+            false,
+            true
+        ));
+        assert!(
+            app.is_workspace_collapsed(&ws_b),
+            "search auto-expand must not mutate persisted collapsed_workspaces"
+        );
+
+        // Searching by folder name ("nova") also matches across projects.
+        app.session_search = "nova".to_owned();
+        let by_folder = app.filtered_sessions();
+        assert_eq!(by_folder.len(), 1);
+        assert_eq!(by_folder[0].title, "Fix billing webhook");
+    }
+
+    #[gpui::test]
+    fn clicking_session_emits_open_session_with_workspace_and_header_toggles_collapse(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gpui::Modifiers;
+
+        use crate::state::types::DesktopPreferences;
+
+        cx.update(|cx| cx.set_global(MedalTheme::dark()));
+        let app_state = cx.update(|cx| AppState::create(DesktopPreferences::default(), cx));
+        let ws_a = PathBuf::from("/work/alpha");
+        let ws_b = PathBuf::from("/work/beta");
+        let now_ms = current_unix_ms();
+
+        let s_a = make_session(
+            "Alpha thread",
+            "claude-sonnet-5-6",
+            Some("/work/alpha"),
+            now_ms,
+        );
+        let s_b = make_session(
+            "Beta thread",
+            "claude-sonnet-5-6",
+            Some("/work/beta"),
+            now_ms - 1_000,
+        );
+        let s_b_id = s_b.id;
+
+        app_state.update(cx, |state, cx| {
+            let _ = state.set_active_session_pure(ws_a.clone(), None);
+            state.set_sessions(vec![s_a, s_b], cx);
+        });
+
+        let events: Rc<RefCell<Vec<SidebarEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let events_clone = events.clone();
+
+        let (_sidebar, vcx) = cx.add_window_view(|_window, cx| {
+            let view = SidebarView::new(app_state.clone(), cx);
+            let entity = cx.entity();
+            cx.subscribe(&entity, move |_this, _emitter, ev: &SidebarEvent, _cx| {
+                events_clone.borrow_mut().push(ev.clone());
+            })
+            .detach();
+            view
+        });
+        vcx.run_until_parked();
+
+        // Click session B row -> emits OpenSession { id: s_b_id, workspace: Some(ws_b) }.
+        let row_bounds = vcx
+            .debug_bounds("sidebar-session-row-1-0")
+            .expect("rendered session B row bounds");
+        vcx.simulate_click(row_bounds.center(), Modifiers::none());
+        vcx.run_until_parked();
+
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[SidebarEvent::OpenSession {
+                id: s_b_id,
+                workspace: Some(ws_b.clone()),
+            }]
+        );
+
+        // Click project B `+` button -> emits NewSessionInWorkspace(ws_b) without collapsing.
+        let new_btn_bounds = vcx
+            .debug_bounds("sidebar-project-new-1")
+            .expect("rendered project B new chat button bounds");
+        vcx.simulate_click(new_btn_bounds.center(), Modifiers::none());
+        vcx.run_until_parked();
+
+        assert_eq!(events.borrow().len(), 2);
+        assert_eq!(
+            events.borrow()[1],
+            SidebarEvent::NewSessionInWorkspace(ws_b.clone())
+        );
+        app_state.read_with(vcx, |state, _cx| {
+            assert!(
+                !state.is_workspace_collapsed(&ws_b),
+                "clicking '+' must stop propagation and not collapse folder"
+            );
+        });
+
+        // Click project B header -> collapses ws_b in AppState; clicking again expands it.
+        let header_bounds = vcx
+            .debug_bounds("sidebar-project-header-1")
+            .expect("rendered project B header bounds");
+        vcx.simulate_click(header_bounds.center(), Modifiers::none());
+        vcx.run_until_parked();
+
+        app_state.read_with(vcx, |state, _cx| {
+            assert!(state.is_workspace_collapsed(&ws_b));
+        });
+
+        let header_bounds_after = vcx
+            .debug_bounds("sidebar-project-header-1")
+            .expect("rendered collapsed project B header bounds");
+        vcx.simulate_click(header_bounds_after.center(), Modifiers::none());
+        vcx.run_until_parked();
+
+        app_state.read_with(vcx, |state, _cx| {
+            assert!(!state.is_workspace_collapsed(&ws_b));
+        });
     }
 }
