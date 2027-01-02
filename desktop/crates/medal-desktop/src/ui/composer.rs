@@ -654,16 +654,15 @@ impl ComposerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = relative_path.trim();
-        if trimmed.is_empty() {
+        if relative_path.is_empty() {
             return;
         }
-        let mut snippet = crate::ui::at_popup::format_at_replacement(trimmed, is_dir);
+        let mut snippet = crate::ui::at_popup::format_at_replacement(relative_path, is_dir);
         let needs_leading_space = {
             let ed = self.editor.read(cx);
-            let cursor = ed.cursor_byte_offset().min(ed.text().len());
+            let insert_start = ed.selected_byte_range().start.min(ed.text().len());
             ed.text()
-                .get(..cursor)
+                .get(..insert_start)
                 .and_then(|prefix| prefix.chars().next_back())
                 .is_some_and(|ch| !ch.is_whitespace())
         };
@@ -4105,5 +4104,61 @@ mod tests {
             compact_btn.bottom() <= popover.bottom(),
             "Compact Now button must be fully visible inside context popover: {compact_btn:?} vs {popover:?}"
         );
+    }
+
+    #[gpui::test]
+    fn insert_at_reference_respects_selection_and_preserves_edge_spaces(cx: &mut TestAppContext) {
+        let ComposerTestFixture { composer, vcx, .. } =
+            setup_composer_fixture(Path::new("/tmp/project"), None, None, cx);
+
+        // Case 1: Replacing selected "world" after a space must NOT insert a double space.
+        composer.update_in(vcx, |view, window, cx| {
+            window.activate_window();
+            view.editor
+                .update(cx, |ed, cx| ed.set_text("hello world", cx));
+            view.focus_editor(window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("shift-left shift-left shift-left shift-left shift-left");
+        vcx.run_until_parked();
+        composer.read_with(vcx, |view, cx| {
+            assert_eq!(view.editor.read(cx).selected_byte_range(), 6..11);
+        });
+        composer.update_in(vcx, |view, window, cx| {
+            view.insert_at_reference("src/lib.rs", false, window, cx);
+        });
+        vcx.run_until_parked();
+        composer.read_with(vcx, |view, cx| {
+            assert_eq!(view.editor.read(cx).text(), "hello @src/lib.rs ");
+        });
+
+        // Case 2: Replacing an entire selection starting at byte 0 must NOT prepend a leading space.
+        composer.update_in(vcx, |view, window, cx| {
+            view.editor.update(cx, |ed, cx| ed.set_text("hello", cx));
+            view.focus_editor(window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("shift-left shift-left shift-left shift-left shift-left");
+        vcx.run_until_parked();
+        composer.read_with(vcx, |view, cx| {
+            assert_eq!(view.editor.read(cx).selected_byte_range(), 0..5);
+        });
+        composer.update_in(vcx, |view, window, cx| {
+            view.insert_at_reference("src/lib.rs", false, window, cx);
+        });
+        vcx.run_until_parked();
+        composer.read_with(vcx, |view, cx| {
+            assert_eq!(view.editor.read(cx).text(), "@src/lib.rs ");
+        });
+
+        // Case 3: Filenames with leading/trailing spaces are preserved and quoted verbatim.
+        composer.update_in(vcx, |view, window, cx| {
+            view.editor.update(cx, TextEditor::clear);
+            view.insert_at_reference(" lead.txt", false, window, cx);
+        });
+        vcx.run_until_parked();
+        composer.read_with(vcx, |view, cx| {
+            assert_eq!(view.editor.read(cx).text(), "@\" lead.txt\" ");
+        });
     }
 }

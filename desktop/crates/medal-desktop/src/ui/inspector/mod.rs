@@ -76,7 +76,8 @@ pub enum InspectorPaneKind {
 }
 
 impl InspectorPaneKind {
-    /// Convert a concrete pane kind to its matching [`InspectorTab`], returning `None` for the launcher.
+    /// Convert a concrete pane kind to its matching [`InspectorTab`], returning `None` for the
+    /// launcher and read-only file preview tabs.
     pub const fn as_inspector_tab(self) -> Option<InspectorTab> {
         match self {
             Self::Launcher | Self::FilePreview => None,
@@ -119,6 +120,7 @@ pub struct InspectorView {
     confirming_forget_restore: bool,
     changes_diff_expanded: bool,
     bg_jobs_expanded: bool,
+    file_previews_stale: bool,
     last_hydration_generation: u64,
     last_revisions: SessionRevisions,
     last_is_busy: bool,
@@ -211,6 +213,7 @@ impl InspectorView {
             confirming_forget_restore: false,
             changes_diff_expanded: false,
             bg_jobs_expanded: false,
+            file_previews_stale: false,
             last_hydration_generation,
             last_revisions,
             last_is_busy,
@@ -411,14 +414,31 @@ impl InspectorView {
                     revs.changes != prev.changes
                         || revs.git != prev.git
                         || revs.terminal != prev.terminal
+                        || revs.header != prev.header
+                        || revs.context != prev.context
+                        || busy_changed
                 }
-                InspectorPaneKind::Changes => revs.changes != prev.changes,
-                InspectorPaneKind::Git => revs.git != prev.git || pr_form_changed,
-                InspectorPaneKind::Terminal => revs.terminal != prev.terminal,
+                InspectorPaneKind::Changes => {
+                    revs.changes != prev.changes
+                        || revs.header != prev.header
+                        || revs.context != prev.context
+                        || busy_changed
+                }
+                InspectorPaneKind::Git => {
+                    revs.git != prev.git
+                        || pr_form_changed
+                        || revs.header != prev.header
+                        || revs.context != prev.context
+                        || busy_changed
+                }
+                InspectorPaneKind::Terminal => {
+                    revs.terminal != prev.terminal
+                        || revs.header != prev.header
+                        || revs.context != prev.context
+                        || busy_changed
+                }
                 InspectorPaneKind::FilePreview => false,
-            } || revs.header != prev.header
-                || revs.context != prev.context
-                || busy_changed;
+            };
 
             if this.drawer_visible && (hydration_changed || relevant_rev_changed) {
                 cx.notify();
@@ -465,6 +485,9 @@ impl InspectorView {
             let vm = self.session.read(cx);
             self.last_revisions = vm.revisions();
             self.last_is_busy = vm.model.is_busy;
+            if std::mem::take(&mut self.file_previews_stale) {
+                self.reload_open_file_previews(cx);
+            }
             cx.notify();
         }
     }
@@ -650,20 +673,15 @@ impl InspectorView {
     /// Open (or reuse) a read-only syntax-highlighted File Preview tab for `path`.
     pub fn open_file_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let workspace_root = self.session.read(cx).model.workspace_root.clone();
-        let canonical_root =
-            std::fs::canonicalize(&workspace_root).unwrap_or_else(|_| workspace_root.clone());
-        let relative_path = path
-            .strip_prefix(&canonical_root)
-            .or_else(|_| path.strip_prefix(&workspace_root))
-            .map_or_else(
-                |_| {
-                    path.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("File")
-                        .to_owned()
-                },
-                normalize_posix_relative,
-            );
+        let relative_path = path.strip_prefix(&workspace_root).map_or_else(
+            |_| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("File")
+                    .to_owned()
+            },
+            normalize_posix_relative,
+        );
 
         let (pane_id, load_gen) = if let Some(existing) = self
             .tabs
@@ -671,7 +689,11 @@ impl InspectorView {
             .find(|t| t.kind == InspectorPaneKind::FilePreview)
         {
             let load_gen = if let Some(fp) = existing.file_preview.as_mut() {
-                fp.reset_for_path(path.clone(), relative_path)
+                if fp.path == path {
+                    fp.begin_reload_in_place()
+                } else {
+                    fp.reset_for_path(path.clone(), relative_path)
+                }
             } else {
                 existing.file_preview = Some(FilePreviewTabState::new(path.clone(), relative_path));
                 1
@@ -703,7 +725,7 @@ impl InspectorView {
         cx.notify();
     }
 
-    /// Reload a specific File Preview tab from disk off the UI thread.
+    /// Reload a specific File Preview tab from disk, clearing prior errors/content.
     pub(super) fn reload_file_preview(&mut self, pane_id: u64, cx: &mut Context<Self>) {
         let workspace_root = self.session.read(cx).model.workspace_root.clone();
         let Some((path, load_gen)) = self
@@ -724,7 +746,28 @@ impl InspectorView {
         cx.notify();
     }
 
-    /// Reload any currently open File Preview tabs after workspace edits or branch switches.
+    /// Reload a specific File Preview tab in place without flashing loading state or resetting
+    /// the user's scroll position.
+    pub(super) fn reload_file_preview_in_place(&mut self, pane_id: u64, cx: &mut Context<Self>) {
+        let workspace_root = self.session.read(cx).model.workspace_root.clone();
+        let Some((path, load_gen)) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == pane_id && t.kind == InspectorPaneKind::FilePreview)
+            .and_then(|t| t.file_preview.as_mut())
+            .map(|fp| (fp.path.clone(), fp.begin_reload_in_place()))
+        else {
+            return;
+        };
+        Self::spawn_file_preview_load(pane_id, load_gen, workspace_root, path, cx);
+        cx.notify();
+    }
+
+    /// Reload any currently open File Preview tabs in place after workspace edits or branch
+    /// switches, preserving scroll position and avoiding flashes when content is unchanged.
+    ///
+    /// When the inspector drawer is hidden, marks open previews stale so they reload automatically
+    /// as soon as the drawer is reopened.
     pub fn reload_open_file_previews(&mut self, cx: &mut Context<Self>) {
         let preview_ids: Vec<u64> = self
             .tabs
@@ -732,8 +775,17 @@ impl InspectorView {
             .filter(|t| t.kind == InspectorPaneKind::FilePreview)
             .map(|t| t.id)
             .collect();
+        if preview_ids.is_empty() {
+            self.file_previews_stale = false;
+            return;
+        }
+        if !self.drawer_visible {
+            self.file_previews_stale = true;
+            return;
+        }
+        self.file_previews_stale = false;
         for id in preview_ids {
-            self.reload_file_preview(id, cx);
+            self.reload_file_preview_in_place(id, cx);
         }
     }
 
@@ -744,20 +796,36 @@ impl InspectorView {
         new_path: &Path,
         cx: &mut Context<Self>,
     ) {
+        let workspace_root = self.session.read(cx).model.workspace_root.clone();
         let mut to_reload = Vec::new();
         for tab in &mut self.tabs {
             if let Some(fp) = &mut tab.file_preview {
-                if fp.path == old_path {
-                    fp.path = new_path.to_path_buf();
-                    to_reload.push(tab.id);
-                } else if let Ok(suffix) = fp.path.strip_prefix(old_path) {
-                    fp.path = new_path.join(suffix);
+                let updated = if fp.path == old_path {
+                    Some(new_path.to_path_buf())
+                } else {
+                    fp.path
+                        .strip_prefix(old_path)
+                        .ok()
+                        .map(|suffix| new_path.join(suffix))
+                };
+                if let Some(next_path) = updated {
+                    fp.relative_path = next_path.strip_prefix(&workspace_root).map_or_else(
+                        |_| {
+                            next_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("File")
+                                .to_owned()
+                        },
+                        normalize_posix_relative,
+                    );
+                    fp.path = next_path;
                     to_reload.push(tab.id);
                 }
             }
         }
         for id in to_reload {
-            self.reload_file_preview(id, cx);
+            self.reload_file_preview_in_place(id, cx);
         }
     }
 
@@ -784,7 +852,15 @@ impl InspectorView {
             .and_then(|t| t.file_preview.as_ref())
     }
 
+    fn file_preview_state_mut(&mut self, pane_id: u64) -> Option<&mut FilePreviewTabState> {
+        self.tabs
+            .iter_mut()
+            .find(|t| t.id == pane_id)
+            .and_then(|t| t.file_preview.as_mut())
+    }
+
     fn close_all_file_previews(&mut self) {
+        self.file_previews_stale = false;
         self.tabs
             .retain(|tab| tab.kind != InspectorPaneKind::FilePreview);
         self.ensure_valid_active_pane();
@@ -2829,6 +2905,141 @@ mod tests {
 
         inspector.read_with(vcx, |view, _| {
             assert_eq!(view.active_pane_kind(), InspectorPaneKind::Launcher);
+        });
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn inspector_file_preview_reloads_in_place_reopens_stale_and_handles_empty_vs_newline(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let code_file = dir.path().join("code.rs");
+        let empty_file = dir.path().join("empty.txt");
+        let newline_file = dir.path().join("newline.txt");
+        std::fs::write(&code_file, "const A: u32 = 1;\n").expect("write code");
+        std::fs::write(&empty_file, "").expect("write empty");
+        std::fs::write(&newline_file, "\n").expect("write newline");
+
+        let canonical_root = std::fs::canonicalize(dir.path()).expect("canonical root");
+        let canonical_code = std::fs::canonicalize(&code_file).expect("canonical code");
+        let canonical_empty = std::fs::canonicalize(&empty_file).expect("canonical empty");
+        let canonical_newline = std::fs::canonicalize(&newline_file).expect("canonical newline");
+
+        cx.update(|cx| cx.set_global(MedalTheme::dark()));
+        let session =
+            cx.update(|cx| SessionViewModel::create(TabId::new(), canonical_root.clone(), cx));
+        let (inspector, vcx) =
+            cx.add_window_view(|_window, cx| InspectorView::new_launcher(session.clone(), cx));
+        vcx.run_until_parked();
+
+        // Open code.rs and verify initial content + highlight cache populated after render.
+        inspector.update(vcx, |view, cx| {
+            view.open_file_preview(canonical_code.clone(), cx);
+        });
+        vcx.run_until_parked();
+        inspector.read_with(vcx, |view, _| {
+            let fp = view
+                .file_preview_state(view.active_pane_id())
+                .expect("code preview");
+            assert_eq!(fp.text_content(), Some("const A: u32 = 1;"));
+            assert!(fp.has_cached_highlight());
+        });
+
+        // Modify on disk and trigger in-place reload: existing data stays mounted during reload
+        // (no loading flash), then updates cleanly once the async load completes.
+        std::fs::write(&canonical_code, "const A: u32 = 2;\n").expect("update code");
+        inspector.update(vcx, |view, cx| {
+            view.reload_open_file_previews(cx);
+            let fp = view
+                .file_preview_state(view.active_pane_id())
+                .expect("code preview in-flight");
+            assert!(!fp.loading, "in-place reload must not flash loading state");
+            assert!(fp.data.is_some(), "in-place reload must keep existing data");
+        });
+        vcx.run_until_parked();
+        inspector.read_with(vcx, |view, _| {
+            let fp = view
+                .file_preview_state(view.active_pane_id())
+                .expect("code preview updated");
+            assert_eq!(fp.text_content(), Some("const A: u32 = 2;"));
+        });
+
+        // Hide drawer, update file on disk, mark stale, then reopen -> refreshes automatically.
+        inspector.update(vcx, |view, cx| {
+            view.set_drawer_visible(false, cx);
+        });
+        std::fs::write(&canonical_code, "const A: u32 = 3;\n").expect("update code hidden");
+        inspector.update(vcx, |view, cx| {
+            view.reload_open_file_previews(cx);
+            assert!(view.file_previews_stale);
+        });
+        vcx.run_until_parked();
+        inspector.read_with(vcx, |view, _| {
+            let fp = view
+                .file_preview_state(view.active_pane_id())
+                .expect("stale while hidden");
+            assert_eq!(fp.text_content(), Some("const A: u32 = 2;"));
+        });
+
+        inspector.update(vcx, |view, cx| {
+            view.set_drawer_visible(true, cx);
+        });
+        vcx.run_until_parked();
+        inspector.read_with(vcx, |view, _| {
+            assert!(!view.file_previews_stale);
+            let fp = view
+                .file_preview_state(view.active_pane_id())
+                .expect("reloaded on reopen");
+            assert_eq!(fp.text_content(), Some("const A: u32 = 3;"));
+        });
+
+        // Streaming session updates while FilePreview is active do not clobber preview state.
+        session.update(vcx, |vm, cx| {
+            vm.model.is_busy = true;
+            vm.model.revisions.bump_header();
+            vm.model.revisions.bump_context();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        inspector.read_with(vcx, |view, _| {
+            let fp = view
+                .file_preview_state(view.active_pane_id())
+                .expect("preview intact during streaming");
+            assert_eq!(fp.text_content(), Some("const A: u32 = 3;"));
+        });
+
+        // Empty file (0 bytes, 0 lines) vs single-newline file (1 byte, 1 line) render cleanly.
+        inspector.update(vcx, |view, cx| {
+            view.open_file_preview(canonical_empty.clone(), cx);
+        });
+        vcx.run_until_parked();
+        inspector.read_with(vcx, |view, _| {
+            let fp = view
+                .file_preview_state(view.active_pane_id())
+                .expect("empty preview");
+            let data = fp.data.as_ref().expect("empty data");
+            assert_eq!(data.size_bytes, 0);
+            assert!(matches!(
+                data.content,
+                crate::runtime::file_manager::FilePreviewContent::Text { line_count: 0, .. }
+            ));
+        });
+
+        inspector.update(vcx, |view, cx| {
+            view.open_file_preview(canonical_newline.clone(), cx);
+        });
+        vcx.run_until_parked();
+        inspector.read_with(vcx, |view, _| {
+            let fp = view
+                .file_preview_state(view.active_pane_id())
+                .expect("newline preview");
+            let data = fp.data.as_ref().expect("newline data");
+            assert_eq!(data.size_bytes, 1);
+            assert!(matches!(
+                data.content,
+                crate::runtime::file_manager::FilePreviewContent::Text { line_count: 1, .. }
+            ));
         });
     }
 }

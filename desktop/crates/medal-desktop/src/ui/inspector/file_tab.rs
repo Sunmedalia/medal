@@ -7,9 +7,11 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Image, InteractiveElement as _, IntoElement, ObjectFit,
+    AnyElement, BorrowAppContext as _, ClipboardItem, Context, Div, ElementId, FontWeight, Image,
+    InteractiveElement as _, IntoElement, ListHorizontalSizingBehavior, ObjectFit,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     StyledImage as _, StyledText, UniformListScrollHandle, div, font, img, px, uniform_list,
 };
@@ -20,6 +22,7 @@ use crate::ui::chat::message::detect_image_format_from_bytes;
 use crate::ui::composer::format_byte_size;
 use crate::ui::inspector::changes_tab::split_display_path;
 use crate::ui::inspector::{InspectorEvent, InspectorView, icon_label_button};
+use crate::ui::primitives::chrome::{COPY_FEEDBACK_DURATION, CopyFeedbackState};
 use crate::ui::primitives::syntax::{HighlightedCodeLine, highlight_code_to_runs_cached};
 use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, IconName, chrome, icons};
 use crate::ui::sidebar_files::{icon_for_file_path, is_image_extension};
@@ -35,6 +38,9 @@ pub(super) struct FilePreviewTabState {
     pub(super) error: Option<String>,
     pub(super) data: Option<FilePreviewData>,
     pub(super) cached_image: Option<Arc<Image>>,
+    /// Memoized `(is_dark, highlighted_lines, longest_line_index)` so renders never re-hash or
+    /// re-highlight up to 512 KiB of source text on every frame.
+    cached_highlighted: Option<(bool, Arc<[HighlightedCodeLine]>, usize)>,
     pub(super) load_gen: u64,
     pub(super) scroll_handle: UniformListScrollHandle,
 }
@@ -48,11 +54,13 @@ impl FilePreviewTabState {
             error: None,
             data: None,
             cached_image: None,
+            cached_highlighted: None,
             load_gen: 1,
             scroll_handle: UniformListScrollHandle::new(),
         }
     }
 
+    /// Switch this preview tab to a different file, clearing old data and resetting scroll.
     pub(super) fn reset_for_path(&mut self, path: PathBuf, relative_path: String) -> u64 {
         self.path = path;
         self.relative_path = relative_path;
@@ -60,8 +68,20 @@ impl FilePreviewTabState {
         self.error = None;
         self.data = None;
         self.cached_image = None;
+        self.cached_highlighted = None;
         self.load_gen = self.load_gen.wrapping_add(1).max(1);
         self.scroll_handle = UniformListScrollHandle::new();
+        self.load_gen
+    }
+
+    /// Reload the currently open file in place without flashing `"Loading file…"` or losing the
+    /// user's scroll position.
+    pub(super) fn begin_reload_in_place(&mut self) -> u64 {
+        if self.data.is_none() {
+            self.loading = true;
+        }
+        self.error = None;
+        self.load_gen = self.load_gen.wrapping_add(1).max(1);
         self.load_gen
     }
 
@@ -71,12 +91,24 @@ impl FilePreviewTabState {
         }
         self.loading = false;
         match result {
-            Ok(data) => {
+            Ok(mut data) => {
+                // Skip state churn if an in-place reload read identical text/binary content.
+                if self.data.as_ref() == Some(&data)
+                    && !matches!(data.content, FilePreviewContent::Image { .. })
+                {
+                    self.error = None;
+                    return;
+                }
                 self.relative_path.clone_from(&data.relative_path);
-                self.cached_image = match &data.content {
+                self.cached_highlighted = None;
+                self.cached_image = match &mut data.content {
                     FilePreviewContent::Image { bytes, .. } => {
-                        detect_image_format_from_bytes(bytes)
-                            .map(|fmt| Arc::new(Image::from_bytes(fmt, bytes.as_ref().clone())))
+                        // Move raw image bytes out of `data` into `gpui::Image` so we never
+                        // retain duplicate 10 MiB buffers in memory.
+                        let raw = std::mem::replace(bytes, Arc::new(Vec::new()));
+                        let owned = Arc::try_unwrap(raw).unwrap_or_else(|arc| (*arc).clone());
+                        detect_image_format_from_bytes(&owned)
+                            .map(|fmt| Arc::new(Image::from_bytes(fmt, owned)))
                     }
                     FilePreviewContent::Text { .. } | FilePreviewContent::Binary { .. } => None,
                 };
@@ -86,19 +118,70 @@ impl FilePreviewTabState {
             Err(err) => {
                 self.data = None;
                 self.cached_image = None;
+                self.cached_highlighted = None;
                 self.error = Some(err);
             }
         }
+    }
+
+    /// Borrow the loaded text content without cloning (used lazily by the Copy button handler).
+    pub(super) fn text_content(&self) -> Option<&str> {
+        match &self.data.as_ref()?.content {
+            FilePreviewContent::Text { content, .. } if !content.is_empty() => Some(content),
+            _ => None,
+        }
+    }
+
+    /// Ensure highlighted lines are memoized for `theme.is_dark` and return them with the index
+    /// of the widest display line for horizontal scrolling measurement.
+    pub(super) fn ensure_highlighted(
+        &mut self,
+        theme: &MedalTheme,
+    ) -> Option<(Arc<[HighlightedCodeLine]>, usize)> {
+        if let Some((cached_dark, lines, longest_ix)) = &self.cached_highlighted
+            && *cached_dark == theme.is_dark
+        {
+            return Some((Arc::clone(lines), *longest_ix));
+        }
+        let FilePreviewContent::Text {
+            content, language, ..
+        } = &self.data.as_ref()?.content
+        else {
+            return None;
+        };
+        let lines = highlight_code_to_runs_cached(
+            content,
+            language.as_deref().unwrap_or(""),
+            theme.is_dark,
+            theme,
+        );
+        let longest_ix = lines
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, line)| line.text.chars().count())
+            .map_or(0, |(ix, _)| ix);
+        self.cached_highlighted = Some((theme.is_dark, Arc::clone(&lines), longest_ix));
+        Some((lines, longest_ix))
+    }
+
+    #[cfg(test)]
+    pub(super) const fn has_cached_highlight(&self) -> bool {
+        self.cached_highlighted.is_some()
     }
 }
 
 /// Render the active File Preview tab inside [`InspectorView`].
 pub(super) fn render_file_preview_tab(
-    view: &InspectorView,
+    view: &mut InspectorView,
     pane_id: u64,
     theme: &MedalTheme,
     cx: &Context<InspectorView>,
 ) -> AnyElement {
+    // Populate memoized syntax highlights before borrowing state immutably for rendering.
+    let highlighted_cache = view
+        .file_preview_state_mut(pane_id)
+        .and_then(|state| state.ensure_highlighted(theme));
+
     let Some(state) = view.file_preview_state(pane_id) else {
         return div()
             .size_full()
@@ -114,7 +197,7 @@ pub(super) fn render_file_preview_tab(
     };
 
     let header = render_preview_header(pane_id, state, theme, cx);
-    let body = render_preview_body(pane_id, state, theme, cx);
+    let body = render_preview_body(pane_id, state, highlighted_cache, theme, cx);
 
     div()
         .id(("inspector-file-preview", pane_id))
@@ -157,7 +240,9 @@ fn render_preview_header(
                 .overflow_hidden()
                 .child(
                     div()
-                        .flex_shrink_0()
+                        .min_w_0()
+                        .max_w(px(180.0))
+                        .truncate()
                         .text_size(MedalTheme::text_sm())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_primary)
@@ -166,6 +251,7 @@ fn render_preview_header(
                 )
                 .children(dir_prefix.map(|prefix| {
                     div()
+                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .font_family(MedalTheme::mono_font())
@@ -192,7 +278,10 @@ fn render_preview_header(
 
     let ref_path = state.path.clone();
     let ref_rel = state.relative_path.clone();
-    let is_image = is_image_extension(&state.path);
+    let is_image = state.data.as_ref().map_or_else(
+        || is_image_extension(&state.path),
+        |d| matches!(d.content, FilePreviewContent::Image { .. }),
+    );
     let mention_btn = icon_label_button(
         ("inspector-file-mention", pane_id),
         if is_image {
@@ -216,26 +305,24 @@ fn render_preview_header(
         }
     }));
 
+    // Include `load_gen` in copy button IDs so transient "Copied" feedback never bleeds across
+    // different files opened in the reused File Preview tab.
+    let copy_path_id = SharedString::from(format!(
+        "inspector-file-copy-path-{pane_id}-{}",
+        state.load_gen
+    ));
     let copy_path_btn = chrome::copy_button_with_feedback(
-        ("inspector-file-copy-path", pane_id),
+        copy_path_id,
         "Path",
         state.relative_path.clone(),
         theme,
         cx,
     );
 
-    let copy_content_btn = state.data.as_ref().and_then(|data| match &data.content {
-        FilePreviewContent::Text { content, .. } if !content.is_empty() => {
-            Some(chrome::copy_button_with_feedback(
-                ("inspector-file-copy-content", pane_id),
-                "Copy",
-                content.clone(),
-                theme,
-                cx,
-            ))
-        }
-        _ => None,
-    });
+    let copy_content_btn = state
+        .text_content()
+        .is_some()
+        .then(|| render_lazy_copy_content_button(pane_id, state.load_gen, theme, cx));
 
     let reveal_path = state.path.clone();
     let reveal_btn = chrome::svg_icon_button_sized(
@@ -259,7 +346,7 @@ fn render_preview_header(
     )
     .size(px(24.0))
     .on_click(cx.listener(move |this, _ev, _window, cx| {
-        this.reload_file_preview(pane_id, cx);
+        this.reload_file_preview_in_place(pane_id, cx);
     }));
 
     div()
@@ -302,9 +389,103 @@ fn render_preview_header(
         )
 }
 
+/// Lazy copy button that reads file text from [`InspectorView`] only when clicked instead of
+/// cloning up to 512 KiB of source text on every render frame.
+fn render_lazy_copy_content_button(
+    pane_id: u64,
+    load_gen: u64,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> impl IntoElement + use<> {
+    let element_id: ElementId =
+        SharedString::from(format!("inspector-file-copy-content-{pane_id}-{load_gen}")).into();
+    let is_copied = cx
+        .try_global::<CopyFeedbackState>()
+        .is_some_and(|state| state.is_copied(&element_id, Instant::now()));
+
+    let (bg, border, text_color, hover_bg, hover_text, icon_name, label) = if is_copied {
+        (
+            theme.success_subtle,
+            theme.success.opacity(0.40),
+            theme.success,
+            theme.success_subtle,
+            theme.success,
+            IconName::Check,
+            "Copied",
+        )
+    } else {
+        (
+            theme.bg_elevated,
+            theme.border_subtle,
+            theme.text_secondary,
+            theme.bg_surface_hover,
+            theme.text_primary,
+            IconName::Copy,
+            "Copy",
+        )
+    };
+    let active_bg = theme.bg_surface_active;
+    let id_for_click = element_id.clone();
+
+    div()
+        .id(element_id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(MedalTheme::radius_sm())
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(MedalTheme::text_xs())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(text_color)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_text))
+        .active(move |s| s.bg(active_bg))
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            let Some(payload) = this
+                .file_preview_state(pane_id)
+                .and_then(FilePreviewTabState::text_content)
+                .map(str::to_owned)
+            else {
+                return;
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(payload));
+            let stamped_at = Instant::now();
+            cx.update_default_global::<CopyFeedbackState, _>(|state, _cx| {
+                state.mark_copied_now(id_for_click.clone(), stamped_at);
+            });
+            window.refresh();
+
+            let clear_id = id_for_click.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor().timer(COPY_FEEDBACK_DURATION).await;
+                    let _ = cx.update(|window, cx| {
+                        let cleared = cx.try_global::<CopyFeedbackState>().is_some()
+                            && cx.update_global::<CopyFeedbackState, _>(|state, _cx| {
+                                state.clear_if_stamped(&clear_id, stamped_at)
+                            });
+                        if cleared {
+                            window.refresh();
+                        }
+                    });
+                })
+                .detach();
+        }))
+        .child(icons::icon_xs(icon_name, text_color))
+        .child(label)
+}
+
 fn render_preview_body(
     pane_id: u64,
     state: &FilePreviewTabState,
+    highlighted_cache: Option<(Arc<[HighlightedCodeLine]>, usize)>,
     theme: &MedalTheme,
     cx: &Context<InspectorView>,
 ) -> AnyElement {
@@ -366,16 +547,14 @@ fn render_preview_body(
 
     match &data.content {
         FilePreviewContent::Text {
-            content,
-            language,
             line_count,
             truncated_bytes,
             truncated_lines,
+            ..
         } => render_text_preview(
             pane_id,
             state,
-            content,
-            language.as_deref(),
+            highlighted_cache,
             *line_count,
             data.size_bytes,
             *truncated_bytes,
@@ -396,8 +575,7 @@ fn render_preview_body(
 fn render_text_preview(
     pane_id: u64,
     state: &FilePreviewTabState,
-    content: &str,
-    language: Option<&str>,
+    highlighted_cache: Option<(Arc<[HighlightedCodeLine]>, usize)>,
     line_count: usize,
     size_bytes: u64,
     truncated_bytes: bool,
@@ -405,7 +583,7 @@ fn render_text_preview(
     theme: &MedalTheme,
     cx: &Context<InspectorView>,
 ) -> AnyElement {
-    if content.is_empty() {
+    if size_bytes == 0 {
         return div()
             .flex_1()
             .w_full()
@@ -420,10 +598,15 @@ fn render_text_preview(
             .into_any_element();
     }
 
-    let highlighted =
-        highlight_code_to_runs_cached(content, language.unwrap_or(""), theme.is_dark, theme);
-    let total_lines = highlighted.len();
-    let gutter_digits = total_lines.max(1).to_string().len().max(3);
+    let (lines_arc, longest_line_ix) = highlighted_cache.unwrap_or_else(|| {
+        let blank = vec![HighlightedCodeLine {
+            text: String::new(),
+            highlights: Vec::new(),
+        }];
+        (Arc::from(blank), 0)
+    });
+    let total_lines = lines_arc.len().max(line_count).max(1);
+    let gutter_digits = total_lines.to_string().len().max(3);
     let gutter_width = px(f32::from(u16::try_from(gutter_digits).unwrap_or(4)) * 8.0 + 16.0);
     let truncation_banner = (truncated_bytes || truncated_lines).then(|| {
         let reason = if truncated_lines {
@@ -447,7 +630,6 @@ fn render_text_preview(
             .child(SharedString::from(reason))
     });
 
-    let lines_arc = Arc::clone(&highlighted);
     let scroll_handle = state.scroll_handle.clone();
     let list = uniform_list(
         ("inspector-file-code-lines", pane_id),
@@ -455,21 +637,26 @@ fn render_text_preview(
         cx.processor(move |_this, range: Range<usize>, _window, cx| {
             let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
             let mono_font = font(MedalTheme::mono_font());
+            let empty_line = HighlightedCodeLine {
+                text: String::new(),
+                highlights: Vec::new(),
+            };
             let mut out = Vec::with_capacity(range.len());
             for ix in range {
-                if let Some(line) = lines_arc.get(ix) {
-                    out.push(render_code_line(
-                        ix + 1,
-                        line,
-                        gutter_width,
-                        &mono_font,
-                        &theme,
-                    ));
-                }
+                let line = lines_arc.get(ix).unwrap_or(&empty_line);
+                out.push(render_code_line(
+                    ix + 1,
+                    line,
+                    gutter_width,
+                    &mono_font,
+                    &theme,
+                ));
             }
             out
         }),
     )
+    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+    .with_width_from_item(Some(longest_line_ix.min(total_lines.saturating_sub(1))))
     .track_scroll(scroll_handle)
     .flex_1()
     .min_h_0()
@@ -499,8 +686,8 @@ fn render_image_preview(
     let preview_el: AnyElement = if let Some(image_data) = &state.cached_image {
         img(Arc::clone(image_data))
             .id(("inspector-file-image", pane_id))
-            .max_w(px(520.0))
-            .max_h(px(420.0))
+            .max_w_full()
+            .max_h_full()
             .object_fit(ObjectFit::Contain)
             .rounded(MedalTheme::radius_md())
             .into_any_element()
@@ -519,9 +706,21 @@ fn render_image_preview(
         .justify_center()
         .gap(MedalTheme::space_3())
         .p(MedalTheme::space_4())
-        .child(preview_el)
+        .overflow_hidden()
         .child(
             div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(preview_el),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_muted)
                 .child(SharedString::from(format!(
@@ -541,6 +740,11 @@ fn render_binary_preview(
     cx: &Context<InspectorView>,
 ) -> AnyElement {
     let reveal_path = path.to_path_buf();
+    let reveal_label = if cfg!(target_os = "macos") {
+        "Reveal in Finder"
+    } else {
+        "Show in File Manager"
+    };
     div()
         .flex_1()
         .w_full()
@@ -571,7 +775,7 @@ fn render_binary_preview(
             icon_label_button(
                 ("inspector-binary-reveal", pane_id),
                 IconName::ExternalLink,
-                "Reveal in Finder",
+                reveal_label,
                 ButtonVariant::Secondary,
                 ButtonSize::Sm,
                 theme,
@@ -618,10 +822,8 @@ fn render_code_line(
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .pr(MedalTheme::space_3())
-                .overflow_hidden()
+                .flex_shrink_0()
+                .pr(MedalTheme::space_4())
                 .whitespace_nowrap()
                 .child(body),
         )

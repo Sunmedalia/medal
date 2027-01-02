@@ -24,7 +24,7 @@ use medal_protocol::{AgentEvent, ApprovalDecision, PolicyMode, SessionId};
 use crate::macos_notify;
 use crate::runtime::TokioRuntime;
 use crate::runtime::bridge::{BridgeShutdownHandle, SessionBridgeHandle, spawn_session_bridge};
-use crate::runtime::file_manager::{delete_entry_blocking, reveal_in_file_manager};
+use crate::runtime::file_manager::{delete_entry_blocking, reveal_in_file_manager_blocking};
 use crate::runtime::persistence::{
     default_preferences_path, load_desktop_preferences, save_preferences,
 };
@@ -931,6 +931,11 @@ impl MainShell {
         &self.inspector
     }
 
+    /// Return whether the right inspector drawer is currently expanded to full width.
+    pub const fn is_inspector_expanded(&self) -> bool {
+        self.inspector_expanded
+    }
+
     /// Borrow the [`ModalHostView`] child entity.
     pub const fn modal_host(&self) -> &Entity<ModalHostView> {
         &self.modal_host
@@ -1326,9 +1331,6 @@ impl MainShell {
         if effects.refresh_changes {
             let from_turn = session.read(cx).model.changes_from_turn.max(1);
             self.send_to_active_bridge(UiCommand::RefreshChanges { from_turn }, cx);
-            self.sidebar.update(cx, SidebarView::refresh_file_tree);
-            self.inspector
-                .update(cx, InspectorView::reload_open_file_previews);
         }
         if effects.refresh_status {
             self.send_to_active_bridge(UiCommand::RefreshStatus, cx);
@@ -1362,10 +1364,13 @@ impl MainShell {
                 InspectorPaneKind::Changes | InspectorPaneKind::FilePreview => {}
             }
         }
-        if effects.refresh_workspace_index || is_git_branch_switched {
-            self.sidebar.update(cx, SidebarView::refresh_file_tree);
+        if effects.refresh_changes || effects.refresh_workspace_index || is_git_branch_switched {
+            self.sidebar
+                .update(cx, SidebarView::mark_file_tree_stale_or_refresh);
             self.inspector
                 .update(cx, InspectorView::reload_open_file_previews);
+        }
+        if effects.refresh_workspace_index || is_git_branch_switched {
             self.trigger_workspace_index_refresh(cx);
         }
 
@@ -1950,7 +1955,17 @@ impl MainShell {
             self.app_state
                 .update(cx, |state, cx| state.set_sidebar_open(true, cx));
         } else {
-            self.app_state.update(cx, AppState::toggle_sidebar);
+            let had_sidebar_focus = self.sidebar.read(cx).has_focused_editor(window, cx);
+            let now_open = self.app_state.update(cx, |state, cx| {
+                state.toggle_sidebar(cx);
+                state.sidebar_open
+            });
+            if !now_open {
+                self.sidebar.update(cx, SidebarView::cancel_inline_input);
+                if had_sidebar_focus {
+                    self.focus_default_target(window, cx);
+                }
+            }
         }
         self.sync_inspector_live_width(window, cx);
         self.persist_preferences(cx);
@@ -2051,6 +2066,7 @@ impl MainShell {
                 .update(cx, |tb, cx| tb.set_inspector_expanded(false, cx));
             self.inspector.update(cx, InspectorView::collapse);
         }
+        let had_sidebar_focus = self.sidebar.read(cx).has_focused_editor(window, cx);
         let (sidebar_open, current_tab) = {
             let state = self.app_state.read(cx);
             (state.sidebar_open, state.sidebar_tab)
@@ -2060,6 +2076,12 @@ impl MainShell {
         } else {
             SidebarTab::Threads
         };
+        if next_tab != current_tab {
+            self.sidebar.update(cx, SidebarView::cancel_inline_input);
+            if had_sidebar_focus {
+                self.focus_default_target(window, cx);
+            }
+        }
         self.app_state.update(cx, |state, cx| {
             state.set_sidebar_open(true, cx);
             state.set_sidebar_tab(next_tab, cx);
@@ -2112,9 +2134,19 @@ impl MainShell {
     }
 
     fn reveal_path_in_os(&self, path: &Path, cx: &mut Context<Self>) {
-        if let Err(err) = reveal_in_file_manager(path) {
-            self.push_active_notice(err, true, cx);
-        }
+        let workspace_root = self.workspace_root.clone();
+        let target = path.to_path_buf();
+        let task = cx
+            .background_executor()
+            .spawn(async move { reveal_in_file_manager_blocking(&workspace_root, &target) });
+        cx.spawn(async move |weak_shell, cx| {
+            if let Err(err) = task.await {
+                let _ = weak_shell.update(cx, |shell, cx| {
+                    shell.push_active_notice(err, true, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn cycle_policy_mode(&mut self, cx: &mut Context<Self>) {
@@ -2422,8 +2454,10 @@ impl MainShell {
                     insp.handle_file_renamed(&old_path, &new_path, cx);
                 });
             }
-            SidebarEvent::RevealInFileManager(path) => {
-                self.reveal_path_in_os(&path, cx);
+            SidebarEvent::RefreshGitOverview => {
+                if self.active_session(cx).is_some() {
+                    self.send_to_active_bridge(UiCommand::RefreshGitOverview, cx);
+                }
             }
         }
     }
@@ -2684,11 +2718,25 @@ impl MainShell {
                 self.persist_preferences(cx);
             }
             InspectorEvent::ReferencePathInChat { relative_path, .. } => {
+                if self.inspector_expanded {
+                    self.inspector_expanded = false;
+                    self.titlebar
+                        .update(cx, |tb, cx| tb.set_inspector_expanded(false, cx));
+                    self.inspector.update(cx, InspectorView::collapse);
+                    cx.notify();
+                }
                 self.composer.update(cx, |composer, cx| {
                     composer.insert_at_reference(&relative_path, false, window, cx);
                 });
             }
             InspectorEvent::AttachFile(path) => {
+                if self.inspector_expanded {
+                    self.inspector_expanded = false;
+                    self.titlebar
+                        .update(cx, |tb, cx| tb.set_inspector_expanded(false, cx));
+                    self.inspector.update(cx, InspectorView::collapse);
+                    cx.notify();
+                }
                 self.composer.update(cx, |composer, cx| {
                     composer.attach_paths(&[path], cx);
                     composer.focus_editor(window, cx);
@@ -2787,28 +2835,35 @@ impl MainShell {
 
     fn delete_workspace_path(&self, path: PathBuf, cx: &mut Context<Self>) {
         let workspace_root = self.workspace_root.clone();
+        let expected_root = workspace_root.clone();
         let target_for_bg = path.clone();
         let task = cx
             .background_executor()
             .spawn(async move { delete_entry_blocking(&workspace_root, &target_for_bg) });
         cx.spawn(async move |weak_shell, cx| {
             let result = task.await;
-            let _ = weak_shell.update(cx, |shell, cx| match result {
-                Ok(()) => {
-                    shell.sidebar.update(cx, |sidebar, cx| {
-                        sidebar.handle_path_deleted(&path, cx);
-                    });
-                    shell.inspector.update(cx, |insp, cx| {
-                        insp.handle_path_deleted(&path, cx);
-                    });
-                    shell.trigger_workspace_index_refresh(cx);
+            let _ = weak_shell.update(cx, |shell, cx| {
+                if shell.workspace_root != expected_root {
+                    return;
                 }
-                Err(err) => {
-                    shell.push_active_notice(
-                        format!("Failed to delete '{}': {err}", path.display()),
-                        true,
-                        cx,
-                    );
+                match result {
+                    Ok(()) => {
+                        shell.sidebar.update(cx, |sidebar, cx| {
+                            sidebar.handle_path_deleted(&path, cx);
+                        });
+                        shell.inspector.update(cx, |insp, cx| {
+                            insp.handle_path_deleted(&path, cx);
+                        });
+                        shell.trigger_workspace_index_refresh(cx);
+                        shell.send_to_active_bridge(UiCommand::RefreshGitOverview, cx);
+                    }
+                    Err(err) => {
+                        shell.push_active_notice(
+                            format!("Failed to delete '{}': {err}", path.display()),
+                            true,
+                            cx,
+                        );
+                    }
                 }
             });
         })

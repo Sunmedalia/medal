@@ -45,6 +45,11 @@ impl CopyFeedbackState {
         self.active = Some((id, now));
     }
 
+    /// Record `id` as copied at `now` for lazy copy button handlers.
+    pub(crate) fn mark_copied_now(&mut self, id: ElementId, now: Instant) {
+        self.mark_copied(id, now);
+    }
+
     fn clear_if_matching(&mut self, id: &ElementId, stamped_at: Instant) -> bool {
         let matches = self
             .active
@@ -54,6 +59,11 @@ impl CopyFeedbackState {
             self.active = None;
         }
         matches
+    }
+
+    /// Clear transient copy feedback if `id` still matches `stamped_at`.
+    pub(crate) fn clear_if_stamped(&mut self, id: &ElementId, stamped_at: Instant) -> bool {
+        self.clear_if_matching(id, stamped_at)
     }
 }
 

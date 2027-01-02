@@ -13,19 +13,20 @@ use std::path::{Path, PathBuf};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight,
     Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
 use crate::runtime::file_manager::{
-    FileTreeEntry, create_directory_blocking, create_file_blocking, list_directory_blocking,
-    normalize_posix_relative, rename_entry_blocking,
+    FileTreeEntry, MAX_DIR_ENTRIES, create_directory_blocking, create_file_blocking,
+    list_directory_blocking, load_workspace_root_blocking, normalize_posix_relative,
+    rename_entry_blocking, validate_entry_name, validate_relative_create_path_with_mode,
 };
 use crate::runtime::protocol::GitFileChangeKind;
 use crate::runtime::workspace_index::WorkspaceIndexHandle;
 use crate::state::SessionViewModel;
 use crate::state::app_state::AppState;
-use crate::state::types::TabId;
+use crate::state::types::{SidebarTab, TabId};
 use crate::theme::MedalTheme;
 use crate::ui::inspector::changes_tab::split_display_path;
 use crate::ui::primitives::icons::{self, IconName};
@@ -35,9 +36,11 @@ use crate::ui::titlebar::{format_workspace_badge_name, truncate_label};
 /// Fixed row height (logical pixels) shared by every virtualized row in the file tree.
 const FILE_ROW_HEIGHT: f32 = 28.0;
 /// Horizontal indentation step (logical pixels) per directory nesting level.
-const TREE_INDENT_STEP: f32 = 12.0;
-/// Maximum visual indentation depth so deeply nested filenames stay legible in a `248px` sidebar.
-const MAX_VISUAL_DEPTH: usize = 8;
+const TREE_INDENT_STEP: f32 = 10.0;
+/// Maximum visual indentation depth so deeply nested filenames stay legible at `200px` width.
+const MAX_VISUAL_DEPTH: usize = 6;
+/// Maximum visual indentation depth for inline create/rename editors so input stays wide.
+const MAX_INLINE_INPUT_DEPTH: usize = 3;
 /// Maximum number of fuzzy search matches rendered while filtering files.
 const MAX_FILTER_MATCHES: usize = 100;
 
@@ -82,8 +85,8 @@ pub enum SidebarFileManagerEvent {
         /// Whether the renamed entry is a directory.
         is_dir: bool,
     },
-    /// Reveal the path in the operating system's native file manager.
-    RevealInFileManager(PathBuf),
+    /// Request a lightweight Git overview refresh so tree status badges stay current.
+    RefreshGitOverview,
 }
 
 /// Active inline creation or rename action rendered directly inside the file tree.
@@ -136,6 +139,11 @@ pub(crate) enum FileTreeFlatRow {
     },
     /// Calm muted placeholder inside an expanded directory with zero visible children.
     EmptyDir {
+        /// Zero-based nesting depth.
+        depth: usize,
+    },
+    /// Subtle footer note inside a directory truncated at [`MAX_DIR_ENTRIES`].
+    TruncatedNotice {
         /// Zero-based nesting depth.
         depth: usize,
     },
@@ -215,33 +223,41 @@ fn git_badge_for_kind(kind: GitFileChangeKind, theme: &MedalTheme) -> (&'static 
 }
 
 /// Pure deterministic tree flattener used by [`SidebarFileManager`] and unit tests.
-pub(crate) fn flatten_file_tree<S1, S2, S3>(
+pub(crate) fn flatten_file_tree<S1, S2, S3, S4>(
     workspace_root: &Path,
     loaded_dirs: &HashMap<PathBuf, Vec<FileTreeEntry>, S1>,
     expanded_dirs: &HashSet<PathBuf, S2>,
     loading_dirs: &HashSet<PathBuf, S3>,
+    truncated_dirs: &HashSet<PathBuf, S4>,
     inline_create: Option<(&Path, bool)>,
 ) -> Vec<FileTreeFlatRow>
 where
     S1: std::hash::BuildHasher,
     S2: std::hash::BuildHasher,
     S3: std::hash::BuildHasher,
+    S4: std::hash::BuildHasher,
 {
-    fn walk<S1, S2, S3>(
+    struct FlattenCtx<'a, S1, S2, S3, S4> {
+        loaded_dirs: &'a HashMap<PathBuf, Vec<FileTreeEntry>, S1>,
+        expanded_dirs: &'a HashSet<PathBuf, S2>,
+        loading_dirs: &'a HashSet<PathBuf, S3>,
+        truncated_dirs: &'a HashSet<PathBuf, S4>,
+        inline_create: Option<(&'a Path, bool)>,
+    }
+
+    fn walk<S1, S2, S3, S4>(
         dir: &Path,
         depth: usize,
-        loaded_dirs: &HashMap<PathBuf, Vec<FileTreeEntry>, S1>,
-        expanded_dirs: &HashSet<PathBuf, S2>,
-        loading_dirs: &HashSet<PathBuf, S3>,
-        inline_create: Option<(&Path, bool)>,
+        ctx: &FlattenCtx<'_, S1, S2, S3, S4>,
         out: &mut Vec<FileTreeFlatRow>,
     ) where
         S1: std::hash::BuildHasher,
         S2: std::hash::BuildHasher,
         S3: std::hash::BuildHasher,
+        S4: std::hash::BuildHasher,
     {
         let mut injected_create = false;
-        if let Some((target_parent, is_dir)) = inline_create
+        if let Some((target_parent, is_dir)) = ctx.inline_create
             && target_parent == dir
         {
             out.push(FileTreeFlatRow::InlineCreate {
@@ -252,18 +268,18 @@ where
             injected_create = true;
         }
 
-        let Some(entries) = loaded_dirs.get(dir) else {
+        let Some(entries) = ctx.loaded_dirs.get(dir) else {
             return;
         };
 
-        if entries.is_empty() && depth > 0 && !injected_create && !loading_dirs.contains(dir) {
+        if entries.is_empty() && depth > 0 && !injected_create && !ctx.loading_dirs.contains(dir) {
             out.push(FileTreeFlatRow::EmptyDir { depth });
             return;
         }
 
         for entry in entries {
-            let is_expanded = entry.is_dir && expanded_dirs.contains(&entry.path);
-            let is_loading = entry.is_dir && loading_dirs.contains(&entry.path);
+            let is_expanded = entry.is_dir && ctx.expanded_dirs.contains(&entry.path);
+            let is_loading = entry.is_dir && ctx.loading_dirs.contains(&entry.path);
             out.push(FileTreeFlatRow::Entry {
                 entry: entry.clone(),
                 depth,
@@ -271,50 +287,58 @@ where
                 is_loading,
             });
             if is_expanded {
-                walk(
-                    &entry.path,
-                    depth.saturating_add(1),
-                    loaded_dirs,
-                    expanded_dirs,
-                    loading_dirs,
-                    inline_create,
-                    out,
-                );
+                walk(&entry.path, depth.saturating_add(1), ctx, out);
             }
+        }
+
+        if ctx.truncated_dirs.contains(dir) {
+            out.push(FileTreeFlatRow::TruncatedNotice { depth });
         }
     }
 
-    let mut rows = Vec::new();
-    walk(
-        workspace_root,
-        0,
+    let ctx = FlattenCtx {
         loaded_dirs,
         expanded_dirs,
         loading_dirs,
+        truncated_dirs,
         inline_create,
-        &mut rows,
-    );
+    };
+    let mut rows = Vec::new();
+    walk(workspace_root, 0, &ctx, &mut rows);
     rows
 }
 
 /// Workspace file manager view hosted inside the left sidebar's `Files` mode.
+#[allow(clippy::struct_excessive_bools)]
 pub struct SidebarFileManager {
     app_state: Entity<AppState>,
     workspace_index: Option<WorkspaceIndexHandle>,
+    /// Uncanonicalized workspace root last observed from [`AppState`] so unrelated `AppState`
+    /// notifications (such as 60Hz drag-resize) perform zero filesystem syscalls.
+    raw_workspace_root: Option<PathBuf>,
+    /// Canonicalized active workspace root resolved off the UI thread.
     workspace_root: Option<PathBuf>,
+    /// Cached validity flag set from async directory loads (never calls `is_dir()` in `render()`).
+    workspace_root_valid: bool,
+    /// Optional POSIX prefix of `workspace_root` inside its enclosing Git repo root.
+    git_workspace_prefix: Option<String>,
     filter_editor: Entity<TextEditor>,
     filter_query: String,
     show_hidden: bool,
+    tree_stale: bool,
     loaded_dirs: HashMap<PathBuf, Vec<FileTreeEntry>>,
     expanded_dirs: HashSet<PathBuf>,
     loading_dirs: HashSet<PathBuf>,
+    truncated_dirs: HashSet<PathBuf>,
     selected_path: Option<PathBuf>,
     inline_input: Option<InlineFileInput>,
     error_message: Option<String>,
     git_status_by_rel: HashMap<String, GitFileChangeKind>,
     dirty_dir_prefixes: HashSet<String>,
+    untracked_dir_prefixes: HashSet<String>,
     observed_session_tab: Option<TabId>,
     observed_git_rev: u64,
+    observed_visible: bool,
     load_gen: u64,
     cached_rows: Vec<FileTreeFlatRow>,
     rows_dirty: bool,
@@ -328,6 +352,7 @@ impl fmt::Debug for SidebarFileManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SidebarFileManager")
             .field("workspace_root", &self.workspace_root)
+            .field("workspace_root_valid", &self.workspace_root_valid)
             .field("show_hidden", &self.show_hidden)
             .field("loaded_dirs", &self.loaded_dirs.len())
             .field("expanded_dirs", &self.expanded_dirs.len())
@@ -367,10 +392,36 @@ impl SidebarFileManager {
             },
         );
 
-        let app_subscription = cx.observe(&app_state, |this, _state, cx| {
+        let initial_visible = {
+            let state = app_state.read(cx);
+            state.sidebar_open && state.sidebar_tab == SidebarTab::Files
+        };
+
+        let app_subscription = cx.observe(&app_state, |this, state, cx| {
             let ws_changed = this.sync_workspace_from_app_state(cx);
             let session_changed = this.sync_active_session_observer(cx);
-            if ws_changed || session_changed {
+            let now_visible = {
+                let s = state.read(cx);
+                s.sidebar_open && s.sidebar_tab == SidebarTab::Files
+            };
+            let became_visible = now_visible && !this.observed_visible;
+            this.observed_visible = now_visible;
+
+            if became_visible {
+                if this.tree_stale {
+                    this.tree_stale = false;
+                    this.refresh_tree(cx);
+                }
+                let missing_git = state
+                    .read(cx)
+                    .active_session()
+                    .is_some_and(|s| s.read(cx).model.git_overview.is_none());
+                if missing_git {
+                    cx.emit(SidebarFileManagerEvent::RefreshGitOverview);
+                }
+            }
+
+            if ws_changed || session_changed || became_visible {
                 cx.notify();
             }
         });
@@ -378,20 +429,27 @@ impl SidebarFileManager {
         let mut view = Self {
             app_state,
             workspace_index: None,
+            raw_workspace_root: None,
             workspace_root: None,
+            workspace_root_valid: false,
+            git_workspace_prefix: None,
             filter_editor,
             filter_query: String::new(),
             show_hidden: false,
+            tree_stale: false,
             loaded_dirs: HashMap::new(),
             expanded_dirs: HashSet::new(),
             loading_dirs: HashSet::new(),
+            truncated_dirs: HashSet::new(),
             selected_path: None,
             inline_input: None,
             error_message: None,
             git_status_by_rel: HashMap::new(),
             dirty_dir_prefixes: HashSet::new(),
+            untracked_dir_prefixes: HashSet::new(),
             observed_session_tab: None,
             observed_git_rev: 0,
+            observed_visible: initial_visible,
             load_gen: 0,
             cached_rows: Vec::new(),
             rows_dirty: true,
@@ -467,16 +525,42 @@ impl SidebarFileManager {
         self.show_hidden
     }
 
+    /// Refresh immediately when the Files view is visible, or mark stale to reload lazily on
+    /// next reveal so background agent turns on the Threads tab avoid redundant disk scans.
+    pub fn mark_tree_stale_or_refresh(&mut self, cx: &mut Context<Self>) {
+        let is_visible = {
+            let state = self.app_state.read(cx);
+            state.sidebar_open && state.sidebar_tab == SidebarTab::Files
+        };
+        if is_visible {
+            self.tree_stale = false;
+            self.refresh_tree(cx);
+        } else {
+            self.tree_stale = true;
+        }
+    }
+
     /// Refresh the workspace root and all currently expanded directories off the UI thread.
     pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.workspace_root.clone() else {
+            if let Some(raw) = self.raw_workspace_root.clone() {
+                self.spawn_load_workspace_root(raw, cx);
+            }
             return;
         };
-        if !root.is_dir() {
+        if !self.workspace_root_valid {
+            if let Some(raw) = self.raw_workspace_root.clone() {
+                self.spawn_load_workspace_root(raw, cx);
+            }
             return;
         }
+
+        self.tree_stale = false;
         self.error_message = None;
         self.load_gen = self.load_gen.wrapping_add(1);
+        // Clear in-flight tracking whenever `load_gen` advances so previously cancelled loads
+        // can never leave a directory permanently stuck in `loading_dirs`.
+        self.loading_dirs.clear();
         let load_gen = self.load_gen;
 
         let mut targets = Vec::with_capacity(self.expanded_dirs.len() + 1);
@@ -496,6 +580,7 @@ impl SidebarFileManager {
         self.show_hidden = !self.show_hidden;
         self.loaded_dirs.clear();
         self.loading_dirs.clear();
+        self.truncated_dirs.clear();
         self.rows_dirty = true;
         self.refresh_tree(cx);
         cx.notify();
@@ -509,12 +594,13 @@ impl SidebarFileManager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = self.workspace_root.clone() else {
+        let Some(root) = self
+            .workspace_root
+            .clone()
+            .filter(|_| self.workspace_root_valid)
+        else {
             return;
         };
-        if !root.is_dir() {
-            return;
-        }
 
         // Clear filter so the inline creation row appears cleanly in tree context.
         if !self.filter_query.is_empty() {
@@ -560,12 +646,12 @@ impl SidebarFileManager {
 
         let action = if is_dir {
             InlineFileAction::CreateFolder {
-                parent_dir: target_parent,
+                parent_dir: target_parent.clone(),
                 depth,
             }
         } else {
             InlineFileAction::CreateFile {
-                parent_dir: target_parent,
+                parent_dir: target_parent.clone(),
                 depth,
             }
         };
@@ -576,6 +662,13 @@ impl SidebarFileManager {
             _subscription: subscription,
         });
         self.rows_dirty = true;
+        self.ensure_rows_synced();
+        if let Some(ix) = self.cached_rows.iter().position(|row| {
+            matches!(row, FileTreeFlatRow::InlineCreate { parent_dir, .. } if parent_dir == &target_parent)
+        }) {
+            self.list_scroll_handle
+                .scroll_to_item(ix, ScrollStrategy::Center);
+        }
         cx.notify();
     }
 
@@ -590,33 +683,26 @@ impl SidebarFileManager {
         cx: &mut Context<Self>,
     ) {
         let original = current_name.to_owned();
-        let original_for_blur = original.clone();
         let editor = cx.new(|cx| {
             let mut ed = TextEditor::single_line("New name...", cx).with_borderless(true);
             ed.set_text(original.clone(), cx);
             ed
         });
-        let subscription = cx.subscribe(
-            &editor,
-            move |this, editor, event: &TextEditorEvent, cx| match event {
-                TextEditorEvent::Submit => this.commit_inline_input(cx),
-                TextEditorEvent::Cancel => this.cancel_inline_input(cx),
-                TextEditorEvent::Blur => {
-                    let trimmed = editor.read(cx).text().trim().to_owned();
-                    if trimmed.is_empty() || trimmed == original_for_blur {
-                        this.cancel_inline_input(cx);
-                    } else {
-                        this.commit_inline_input(cx);
-                    }
-                }
-                TextEditorEvent::Change(_)
-                | TextEditorEvent::PasteImage(_)
-                | TextEditorEvent::Focus
-                | TextEditorEvent::CursorMoved { .. } => {}
-            },
-        );
+        let subscription =
+            cx.subscribe(
+                &editor,
+                |this, _editor, event: &TextEditorEvent, cx| match event {
+                    TextEditorEvent::Submit => this.commit_inline_input(cx),
+                    TextEditorEvent::Cancel | TextEditorEvent::Blur => this.cancel_inline_input(cx),
+                    TextEditorEvent::Change(_)
+                    | TextEditorEvent::PasteImage(_)
+                    | TextEditorEvent::Focus
+                    | TextEditorEvent::CursorMoved { .. } => {}
+                },
+            );
         editor.update(cx, |ed, cx| ed.focus(window, cx));
 
+        let target_path = path.clone();
         self.error_message = None;
         self.inline_input = Some(InlineFileInput {
             action: InlineFileAction::Rename {
@@ -629,25 +715,62 @@ impl SidebarFileManager {
             _subscription: subscription,
         });
         self.rows_dirty = true;
+        self.ensure_rows_synced();
+        if let Some(ix) = self.cached_rows.iter().position(
+            |row| matches!(row, FileTreeFlatRow::Entry { entry, .. } if entry.path == target_path),
+        ) {
+            self.list_scroll_handle
+                .scroll_to_item(ix, ScrollStrategy::Center);
+        }
         cx.notify();
     }
 
     /// Commit the active inline create or rename input asynchronously off the UI thread.
+    ///
+    /// Performs synchronous path-name validation before closing the editor so syntax errors
+    /// preserve the user's draft in place for easy correction.
     #[allow(clippy::too_many_lines)]
     pub fn commit_inline_input(&mut self, cx: &mut Context<Self>) {
-        let Some(input) = self.inline_input.take() else {
-            return;
-        };
         let Some(root) = self.workspace_root.clone() else {
+            self.cancel_inline_input(cx);
             return;
         };
-        let raw_value = input.editor.read(cx).text().trim().to_owned();
-        self.rows_dirty = true;
+        let Some(raw_value) = self
+            .inline_input
+            .as_ref()
+            .map(|input| input.editor.read(cx).text().trim().to_owned())
+        else {
+            return;
+        };
 
         if raw_value.is_empty() {
+            self.cancel_inline_input(cx);
+            return;
+        }
+
+        // Validate synchronously before taking `inline_input` so typos stay editable in place.
+        let validation = match self.inline_input.as_ref().map(|i| &i.action) {
+            Some(InlineFileAction::CreateFile { .. }) => {
+                validate_relative_create_path_with_mode(&raw_value, false).map(|_| ())
+            }
+            Some(InlineFileAction::CreateFolder { .. }) => {
+                validate_relative_create_path_with_mode(&raw_value, true).map(|_| ())
+            }
+            Some(InlineFileAction::Rename { .. }) => validate_entry_name(&raw_value).map(|_| ()),
+            None => return,
+        };
+        if let Err(err) = validation {
+            self.error_message = Some(err);
             cx.notify();
             return;
         }
+
+        let Some(input) = self.inline_input.take() else {
+            return;
+        };
+        self.rows_dirty = true;
+
+        let creates_hidden = raw_value.split('/').any(|seg| seg.starts_with('.'));
 
         match input.action {
             InlineFileAction::CreateFile { parent_dir, .. } => {
@@ -658,23 +781,34 @@ impl SidebarFileManager {
                 });
                 cx.spawn(async move |weak, cx| {
                     let result = task.await;
-                    let _ = weak.update(cx, |this, cx| match result {
-                        Ok(created_path) => {
-                            this.error_message = None;
-                            this.selected_path = Some(created_path.clone());
-                            if let Some(parent) = created_path.parent() {
-                                this.expand_ancestors(&root, parent, cx);
-                            }
-                            this.refresh_tree(cx);
-                            cx.emit(SidebarFileManagerEvent::PathCreated {
-                                path: created_path,
-                                is_dir: false,
-                            });
-                            cx.notify();
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.workspace_root.as_deref() != Some(root.as_path()) {
+                            return;
                         }
-                        Err(err) => {
-                            this.error_message = Some(err);
-                            cx.notify();
+                        match result {
+                            Ok(created_path) => {
+                                this.error_message = None;
+                                if creates_hidden && !this.show_hidden {
+                                    this.show_hidden = true;
+                                    this.loaded_dirs.clear();
+                                    this.truncated_dirs.clear();
+                                }
+                                this.selected_path = Some(created_path.clone());
+                                if let Some(parent) = created_path.parent() {
+                                    this.expand_ancestors_pure(&root, parent);
+                                }
+                                this.refresh_tree(cx);
+                                cx.emit(SidebarFileManagerEvent::PathCreated {
+                                    path: created_path,
+                                    is_dir: false,
+                                });
+                                cx.emit(SidebarFileManagerEvent::RefreshGitOverview);
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                this.error_message = Some(err);
+                                cx.notify();
+                            }
                         }
                     });
                 })
@@ -688,21 +822,32 @@ impl SidebarFileManager {
                 });
                 cx.spawn(async move |weak, cx| {
                     let result = task.await;
-                    let _ = weak.update(cx, |this, cx| match result {
-                        Ok(created_dir) => {
-                            this.error_message = None;
-                            this.selected_path = Some(created_dir.clone());
-                            this.expand_ancestors(&root, &created_dir, cx);
-                            this.refresh_tree(cx);
-                            cx.emit(SidebarFileManagerEvent::PathCreated {
-                                path: created_dir,
-                                is_dir: true,
-                            });
-                            cx.notify();
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.workspace_root.as_deref() != Some(root.as_path()) {
+                            return;
                         }
-                        Err(err) => {
-                            this.error_message = Some(err);
-                            cx.notify();
+                        match result {
+                            Ok(created_dir) => {
+                                this.error_message = None;
+                                if creates_hidden && !this.show_hidden {
+                                    this.show_hidden = true;
+                                    this.loaded_dirs.clear();
+                                    this.truncated_dirs.clear();
+                                }
+                                this.selected_path = Some(created_dir.clone());
+                                this.expand_ancestors_pure(&root, &created_dir);
+                                this.refresh_tree(cx);
+                                cx.emit(SidebarFileManagerEvent::PathCreated {
+                                    path: created_dir,
+                                    is_dir: true,
+                                });
+                                cx.emit(SidebarFileManagerEvent::RefreshGitOverview);
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                this.error_message = Some(err);
+                                cx.notify();
+                            }
                         }
                     });
                 })
@@ -725,26 +870,32 @@ impl SidebarFileManager {
                 });
                 cx.spawn(async move |weak, cx| {
                     let result = task.await;
-                    let _ = weak.update(cx, |this, cx| match result {
-                        Ok(new_path) => {
-                            this.error_message = None;
-                            if this.selected_path.as_ref() == Some(&path) {
-                                this.selected_path = Some(new_path.clone());
-                            }
-                            if is_dir && this.expanded_dirs.remove(&path) {
-                                this.expanded_dirs.insert(new_path.clone());
-                            }
-                            this.refresh_tree(cx);
-                            cx.emit(SidebarFileManagerEvent::PathRenamed {
-                                old_path: path,
-                                new_path,
-                                is_dir,
-                            });
-                            cx.notify();
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.workspace_root.as_deref() != Some(root.as_path()) {
+                            return;
                         }
-                        Err(err) => {
-                            this.error_message = Some(err);
-                            cx.notify();
+                        match result {
+                            Ok(new_path) => {
+                                this.error_message = None;
+                                if creates_hidden && !this.show_hidden {
+                                    this.show_hidden = true;
+                                    this.loaded_dirs.clear();
+                                    this.truncated_dirs.clear();
+                                }
+                                this.remap_renamed_paths(&path, &new_path);
+                                this.refresh_tree(cx);
+                                cx.emit(SidebarFileManagerEvent::PathRenamed {
+                                    old_path: path,
+                                    new_path,
+                                    is_dir,
+                                });
+                                cx.emit(SidebarFileManagerEvent::RefreshGitOverview);
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                this.error_message = Some(err);
+                                cx.notify();
+                            }
                         }
                     });
                 })
@@ -775,9 +926,44 @@ impl SidebarFileManager {
             .retain(|dir| dir != deleted_path && !dir.starts_with(deleted_path));
         self.loaded_dirs
             .retain(|dir, _| dir != deleted_path && !dir.starts_with(deleted_path));
+        self.truncated_dirs
+            .retain(|dir| dir != deleted_path && !dir.starts_with(deleted_path));
         self.rows_dirty = true;
         self.refresh_tree(cx);
         cx.notify();
+    }
+
+    fn remap_renamed_paths(&mut self, old_path: &Path, new_path: &Path) {
+        if let Some(sel) = &self.selected_path {
+            if sel == old_path {
+                self.selected_path = Some(new_path.to_path_buf());
+            } else if let Ok(suffix) = sel.strip_prefix(old_path) {
+                self.selected_path = Some(new_path.join(suffix));
+            }
+        }
+
+        let remapped_expanded: HashSet<PathBuf> = self
+            .expanded_dirs
+            .drain()
+            .map(|dir| {
+                if dir == old_path {
+                    new_path.to_path_buf()
+                } else if let Ok(suffix) = dir.strip_prefix(old_path) {
+                    new_path.join(suffix)
+                } else {
+                    dir
+                }
+            })
+            .collect();
+        self.expanded_dirs = remapped_expanded;
+
+        // Prune all cached child listings under `old_path` so fallback search and future folder
+        // toggles can never see stale pre-rename contents.
+        self.loaded_dirs
+            .retain(|dir, _| dir != old_path && !dir.starts_with(old_path));
+        self.truncated_dirs
+            .retain(|dir| dir != old_path && !dir.starts_with(old_path));
+        self.rows_dirty = true;
     }
 
     fn resolve_default_create_parent(&self, root: &Path) -> PathBuf {
@@ -804,6 +990,18 @@ impl SidebarFileManager {
             .values()
             .flatten()
             .any(|entry| entry.path == path && entry.is_dir)
+    }
+
+    fn expand_ancestors_pure(&mut self, root: &Path, target_dir: &Path) {
+        let Ok(rel) = target_dir.strip_prefix(root) else {
+            return;
+        };
+        let mut current = root.to_path_buf();
+        for comp in rel.components() {
+            current.push(comp);
+            self.expanded_dirs.insert(current.clone());
+        }
+        self.rows_dirty = true;
     }
 
     fn expand_ancestors(&mut self, root: &Path, target_dir: &Path, cx: &mut Context<Self>) {
@@ -843,6 +1041,58 @@ impl SidebarFileManager {
         cx.notify();
     }
 
+    fn spawn_load_workspace_root(&mut self, raw_root: PathBuf, cx: &mut Context<Self>) {
+        let show_hidden = self.show_hidden;
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let expected_gen = self.load_gen;
+        self.loading_dirs.clear();
+        self.loading_dirs.insert(raw_root.clone());
+        self.rows_dirty = true;
+
+        let raw_for_bg = raw_root.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { load_workspace_root_blocking(&raw_for_bg, show_hidden) });
+
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.load_gen != expected_gen
+                    || this.raw_workspace_root.as_deref() != Some(raw_root.as_path())
+                {
+                    return;
+                }
+                this.loading_dirs.remove(&raw_root);
+                match result {
+                    Ok(snapshot) => {
+                        let canonical = snapshot.canonical_root;
+                        this.workspace_root = Some(canonical.clone());
+                        this.workspace_root_valid = true;
+                        this.git_workspace_prefix = snapshot.git_workspace_prefix;
+                        this.error_message = None;
+                        if snapshot.listing.truncated {
+                            this.truncated_dirs.insert(canonical.clone());
+                        } else {
+                            this.truncated_dirs.remove(&canonical);
+                        }
+                        this.loaded_dirs.insert(canonical, snapshot.listing.entries);
+                        let active_session = this.app_state.read(cx).active_session();
+                        this.sync_git_status_from_session(active_session.as_ref(), cx);
+                    }
+                    Err(err) => {
+                        this.workspace_root = Some(raw_root);
+                        this.workspace_root_valid = false;
+                        this.git_workspace_prefix = None;
+                        this.error_message = Some(err);
+                    }
+                }
+                this.rows_dirty = true;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn spawn_load_directory(
         &mut self,
         workspace_root: PathBuf,
@@ -871,6 +1121,11 @@ impl SidebarFileManager {
                 this.loading_dirs.remove(&dir);
                 match result {
                     Ok(listing) => {
+                        if listing.truncated {
+                            this.truncated_dirs.insert(dir.clone());
+                        } else {
+                            this.truncated_dirs.remove(&dir);
+                        }
                         this.loaded_dirs.insert(dir, listing.entries);
                     }
                     Err(err) => {
@@ -880,6 +1135,7 @@ impl SidebarFileManager {
                             // Remove stale expanded directories that vanished on disk.
                             this.expanded_dirs.remove(&dir);
                             this.loaded_dirs.remove(&dir);
+                            this.truncated_dirs.remove(&dir);
                         }
                     }
                 }
@@ -891,32 +1147,41 @@ impl SidebarFileManager {
     }
 
     fn sync_workspace_from_app_state(&mut self, cx: &mut Context<Self>) -> bool {
-        let next_root = self
+        let next_raw = self
             .app_state
             .read(cx)
             .workspace_root()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+            .map(Path::to_path_buf);
 
-        if next_root == self.workspace_root {
+        // Pure in-memory comparison: zero syscalls on 60Hz drag-resize or unrelated AppState updates.
+        if next_raw == self.raw_workspace_root {
             return false;
         }
 
-        self.workspace_root = next_root;
+        self.raw_workspace_root.clone_from(&next_raw);
+        self.workspace_root.clone_from(&next_raw);
+        self.workspace_root_valid = false;
+        self.git_workspace_prefix = None;
         self.loaded_dirs.clear();
         self.expanded_dirs.clear();
         self.loading_dirs.clear();
+        self.truncated_dirs.clear();
         self.selected_path = None;
         self.inline_input = None;
         self.error_message = None;
+        self.tree_stale = false;
         self.rows_dirty = true;
         self.load_gen = self.load_gen.wrapping_add(1);
 
-        if let Some(root) = self.workspace_root.clone()
-            && root.is_dir()
-        {
-            let load_gen = self.load_gen;
-            self.spawn_load_directory(root.clone(), root, load_gen, cx);
+        // Clear any leftover filter query from the previous workspace.
+        if !self.filter_query.is_empty() || !self.filter_editor.read(cx).text().is_empty() {
+            self.filter_query.clear();
+            self.filter_editor.update(cx, TextEditor::clear);
+        }
+
+        if let Some(raw) = next_raw {
+            self.spawn_load_workspace_root(raw, cx);
         }
         true
     }
@@ -942,7 +1207,9 @@ impl SidebarFileManager {
                 if next_git_rev != this.observed_git_rev {
                     this.observed_git_rev = next_git_rev;
                     this.sync_git_status_from_session(Some(&session), cx);
-                    cx.notify();
+                    if this.observed_visible {
+                        cx.notify();
+                    }
                 }
             })
         });
@@ -956,6 +1223,7 @@ impl SidebarFileManager {
     ) {
         self.git_status_by_rel.clear();
         self.dirty_dir_prefixes.clear();
+        self.untracked_dir_prefixes.clear();
         let Some(session) = session else {
             self.observed_git_rev = 0;
             return;
@@ -965,11 +1233,40 @@ impl SidebarFileManager {
         let Some(overview) = &vm.model.git_overview else {
             return;
         };
+        let prefix_with_slash = self
+            .git_workspace_prefix
+            .as_deref()
+            .map(|p| format!("{p}/"));
+
         for file in &overview.files {
-            self.git_status_by_rel
-                .entry(file.path.clone())
-                .or_insert(file.kind);
-            let mut cursor = Path::new(&file.path).parent();
+            let raw_rel = file.path.as_str();
+            let scoped_rel = if let Some(prefix) = prefix_with_slash.as_deref() {
+                let Some(stripped) = raw_rel.strip_prefix(prefix) else {
+                    continue;
+                };
+                stripped
+            } else {
+                raw_rel
+            };
+
+            let is_dir_entry = scoped_rel.ends_with('/');
+            let trimmed = scoped_rel.trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            if is_dir_entry {
+                self.dirty_dir_prefixes.insert(trimmed.to_owned());
+                if file.kind == GitFileChangeKind::Untracked {
+                    self.untracked_dir_prefixes.insert(trimmed.to_owned());
+                }
+            } else {
+                self.git_status_by_rel
+                    .entry(trimmed.to_owned())
+                    .or_insert(file.kind);
+            }
+
+            let mut cursor = Path::new(trimmed).parent();
             while let Some(parent) = cursor {
                 let rel = normalize_posix_relative(parent);
                 if rel.is_empty() {
@@ -979,6 +1276,26 @@ impl SidebarFileManager {
                 cursor = parent.parent();
             }
         }
+    }
+
+    fn git_kind_for_entry(&self, relative_path: &str) -> Option<GitFileChangeKind> {
+        if let Some(&kind) = self.git_status_by_rel.get(relative_path) {
+            return Some(kind);
+        }
+        if !self.untracked_dir_prefixes.is_empty() {
+            let mut cursor = Path::new(relative_path).parent();
+            while let Some(parent) = cursor {
+                let rel = normalize_posix_relative(parent);
+                if rel.is_empty() {
+                    break;
+                }
+                if self.untracked_dir_prefixes.contains(&rel) {
+                    return Some(GitFileChangeKind::Untracked);
+                }
+                cursor = parent.parent();
+            }
+        }
+        None
     }
 
     fn ensure_rows_synced(&mut self) {
@@ -1016,58 +1333,77 @@ impl SidebarFileManager {
             &self.loaded_dirs,
             &self.expanded_dirs,
             &self.loading_dirs,
+            &self.truncated_dirs,
             inline_create,
         );
     }
 
     fn build_search_rows(&self, root: &Path, query: &str) -> Vec<FileTreeFlatRow> {
         let query_wants_hidden = query.starts_with('.') || query.contains("/.");
+        let mut results: Vec<FileTreeFlatRow> = Vec::new();
+        let mut seen_rel: HashSet<String> = HashSet::new();
 
         if let Some(index) = &self.workspace_index
             && index.is_ready()
+            && index.workspace_root() == root
         {
-            return index
-                .search(query, MAX_FILTER_MATCHES)
-                .into_iter()
-                .filter(|m| {
-                    self.show_hidden
-                        || query_wants_hidden
-                        || !m.relative_path.split('/').any(|seg| seg.starts_with('.'))
-                })
-                .map(|m| FileTreeFlatRow::SearchMatch {
-                    relative_path: m.relative_path,
-                    absolute_path: m.absolute_path,
-                    is_dir: m.is_dir,
-                })
-                .collect();
+            // Over-fetch before applying the hidden-file filter so dotfiles cannot starve
+            // visible matches.
+            let overfetch = MAX_FILTER_MATCHES.saturating_mul(3);
+            for m in index.search(query, overfetch) {
+                let is_hidden = m.relative_path.split('/').any(|seg| seg.starts_with('.'));
+                if !self.show_hidden && !query_wants_hidden && is_hidden {
+                    continue;
+                }
+                if seen_rel.insert(m.relative_path.clone()) {
+                    results.push(FileTreeFlatRow::SearchMatch {
+                        relative_path: m.relative_path,
+                        absolute_path: m.absolute_path,
+                        is_dir: m.is_dir,
+                    });
+                    if results.len() >= MAX_FILTER_MATCHES {
+                        break;
+                    }
+                }
+            }
         }
 
-        // Fallback when WorkspaceIndexHandle is unavailable or still warming up:
-        // filter all currently loaded directory entries cleanly.
-        let needle = query.to_ascii_lowercase();
-        let mut hits: Vec<&FileTreeEntry> = self
-            .loaded_dirs
-            .values()
-            .flatten()
-            .filter(|entry| {
-                entry.path.starts_with(root)
-                    && (entry.relative_path.to_ascii_lowercase().contains(&needle)
-                        || entry.name.to_ascii_lowercase().contains(&needle))
-            })
-            .collect();
-        hits.sort_by(|a, b| {
-            a.is_dir
-                .cmp(&b.is_dir)
-                .then_with(|| a.relative_path.cmp(&b.relative_path))
-        });
-        hits.truncate(MAX_FILTER_MATCHES);
-        hits.into_iter()
-            .map(|entry| FileTreeFlatRow::SearchMatch {
-                relative_path: entry.relative_path.clone(),
-                absolute_path: entry.path.clone(),
-                is_dir: entry.is_dir,
-            })
-            .collect()
+        // Fallback (when index is unavailable/warming) and supplement (when `show_hidden` is
+        // enabled so `.gitignore`-d files visible in the tree remain filterable).
+        if results.is_empty() || self.show_hidden || query_wants_hidden {
+            let needle = query.to_ascii_lowercase();
+            let mut extra: Vec<&FileTreeEntry> = self
+                .loaded_dirs
+                .values()
+                .flatten()
+                .filter(|entry| {
+                    entry.path.starts_with(root)
+                        && !seen_rel.contains(&entry.relative_path)
+                        && (self.show_hidden || query_wants_hidden || !entry.is_hidden)
+                        && (entry.relative_path.to_ascii_lowercase().contains(&needle)
+                            || entry.name.to_ascii_lowercase().contains(&needle))
+                })
+                .collect();
+            extra.sort_by(|a, b| {
+                a.is_dir
+                    .cmp(&b.is_dir)
+                    .then_with(|| a.relative_path.cmp(&b.relative_path))
+            });
+            for entry in extra {
+                if results.len() >= MAX_FILTER_MATCHES {
+                    break;
+                }
+                if seen_rel.insert(entry.relative_path.clone()) {
+                    results.push(FileTreeFlatRow::SearchMatch {
+                        relative_path: entry.relative_path.clone(),
+                        absolute_path: entry.path.clone(),
+                        is_dir: entry.is_dir,
+                    });
+                }
+            }
+        }
+
+        results
     }
 
     fn render_filter_box(
@@ -1197,6 +1533,7 @@ impl SidebarFileManager {
         )
         .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
             this.refresh_tree(cx);
+            cx.emit(SidebarFileManagerEvent::RefreshGitOverview);
         }));
 
         div()
@@ -1297,15 +1634,15 @@ impl SidebarFileManager {
             )
     }
 
-    fn render_indent_guides(depth: usize, theme: &MedalTheme) -> Div {
-        let visual_depth = depth.min(MAX_VISUAL_DEPTH);
+    fn render_indent_guides(depth: usize, max_depth: usize, theme: &MedalTheme) -> Div {
+        let visual_depth = depth.min(max_depth);
         let mut guides = div().flex().flex_shrink_0().h_full();
         for _ in 0..visual_depth {
             guides = guides.child(
                 div()
                     .w(px(TREE_INDENT_STEP))
                     .h_full()
-                    .pl(px(5.0))
+                    .pl(px(4.0))
                     .child(div().w(px(1.0)).h_full().bg(theme.border_subtle)),
             );
         }
@@ -1335,6 +1672,7 @@ impl SidebarFileManager {
             return Self::render_inline_input_row(
                 *rename_depth,
                 *is_dir,
+                true,
                 &inline.editor,
                 theme,
                 cx,
@@ -1353,7 +1691,7 @@ impl SidebarFileManager {
                 theme.text_primary,
                 theme.text_primary,
             )
-        } else if entry.is_hidden {
+        } else if entry.is_hidden || entry.is_symlink {
             (
                 theme.bg_canvas.opacity(0.0),
                 theme.bg_surface_hover,
@@ -1399,33 +1737,44 @@ impl SidebarFileManager {
             icon_for_file_path(&entry.path)
         };
 
+        let symlink_badge = entry.is_symlink.then(|| {
+            div().flex_shrink_0().child(icons::icon(
+                IconName::ArrowUpRight,
+                px(10.0),
+                theme.text_muted,
+            ))
+        });
+
         let git_indicator: Option<AnyElement> = if entry.is_dir {
             self.dirty_dir_prefixes
                 .contains(&entry.relative_path)
                 .then(|| {
+                    let dot_color = if self.untracked_dir_prefixes.contains(&entry.relative_path) {
+                        theme.success
+                    } else {
+                        theme.warning
+                    };
                     div()
                         .flex_shrink_0()
                         .size(px(5.0))
                         .rounded_full()
-                        .bg(theme.warning)
+                        .bg(dot_color)
                         .group_hover(group_name.clone(), |s| s.opacity(0.0))
                         .into_any_element()
                 })
         } else {
-            self.git_status_by_rel
-                .get(&entry.relative_path)
-                .map(|&kind| {
-                    let (letter, color) = git_badge_for_kind(kind, theme);
-                    div()
-                        .flex_shrink_0()
-                        .font_family(MedalTheme::mono_font())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color)
-                        .group_hover(group_name.clone(), |s| s.opacity(0.0))
-                        .child(letter)
-                        .into_any_element()
-                })
+            self.git_kind_for_entry(&entry.relative_path).map(|kind| {
+                let (letter, color) = git_badge_for_kind(kind, theme);
+                div()
+                    .flex_shrink_0()
+                    .font_family(MedalTheme::mono_font())
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color)
+                    .group_hover(group_name.clone(), |s| s.opacity(0.0))
+                    .child(letter)
+                    .into_any_element()
+            })
         };
 
         let loading_indicator = is_loading.then(|| {
@@ -1460,6 +1809,7 @@ impl SidebarFileManager {
             .px(px(6.0))
             .rounded(MedalTheme::radius_md())
             .bg(bg)
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap(px(5.0))
@@ -1489,6 +1839,7 @@ impl SidebarFileManager {
                     .text_color(text_color)
                     .child(SharedString::from(name_label)),
             )
+            .children(symlink_badge)
             .children(loading_indicator)
             .children(git_indicator)
             .child(hover_actions);
@@ -1515,7 +1866,7 @@ impl SidebarFileManager {
             .flex()
             .items_center()
             .px(MedalTheme::space_2())
-            .child(Self::render_indent_guides(depth, theme))
+            .child(Self::render_indent_guides(depth, MAX_VISUAL_DEPTH, theme))
             .child(row)
     }
 
@@ -1535,16 +1886,16 @@ impl SidebarFileManager {
 
         let mut bar = div()
             .absolute()
-            .right(px(3.0))
-            .top(px(2.0))
-            .bottom(px(2.0))
-            .pl(px(8.0))
+            .right(px(2.0))
+            .top(px(3.0))
+            .bottom(px(3.0))
+            .pl(px(6.0))
             .pr(px(2.0))
             .rounded(MedalTheme::radius_sm())
             .bg(overlay_bg)
             .flex()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(1.0))
             .opacity(0.0)
             .group_hover(group_name, |s| s.opacity(1.0));
 
@@ -1558,7 +1909,7 @@ impl SidebarFileManager {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(20.0))
+                        .size(px(18.0))
                         .rounded(MedalTheme::radius_sm())
                         .cursor_pointer()
                         .hover(move |s| s.bg(action_hover_bg))
@@ -1577,7 +1928,7 @@ impl SidebarFileManager {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(20.0))
+                        .size(px(18.0))
                         .rounded(MedalTheme::radius_sm())
                         .cursor_pointer()
                         .hover(move |s| s.bg(action_hover_bg))
@@ -1597,7 +1948,7 @@ impl SidebarFileManager {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(20.0))
+                    .size(px(18.0))
                     .rounded(MedalTheme::radius_sm())
                     .cursor_pointer()
                     .hover(move |s| s.bg(action_hover_bg))
@@ -1627,7 +1978,7 @@ impl SidebarFileManager {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(20.0))
+                .size(px(18.0))
                 .rounded(MedalTheme::radius_sm())
                 .cursor_pointer()
                 .hover(move |s| s.bg(action_hover_bg))
@@ -1651,7 +2002,7 @@ impl SidebarFileManager {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(20.0))
+                .size(px(18.0))
                 .rounded(MedalTheme::radius_sm())
                 .cursor_pointer()
                 .hover(move |s| s.bg(danger_hover_bg))
@@ -1671,12 +2022,15 @@ impl SidebarFileManager {
     fn render_inline_input_row(
         depth: usize,
         is_dir: bool,
+        is_rename: bool,
         editor: &Entity<TextEditor>,
         theme: &MedalTheme,
         cx: &Context<Self>,
     ) -> Div {
         let hover_bg = theme.bg_surface_hover;
-        let icon_name = if is_dir {
+        let icon_name = if is_rename {
+            IconName::Pencil
+        } else if is_dir {
             IconName::FolderPlus
         } else {
             IconName::FilePlus
@@ -1688,7 +2042,11 @@ impl SidebarFileManager {
             .flex()
             .items_center()
             .px(MedalTheme::space_2())
-            .child(Self::render_indent_guides(depth, theme))
+            .child(Self::render_indent_guides(
+                depth,
+                MAX_INLINE_INPUT_DEPTH,
+                theme,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1788,16 +2146,16 @@ impl SidebarFileManager {
 
         let hover_actions = div()
             .absolute()
-            .right(px(3.0))
-            .top(px(2.0))
-            .bottom(px(2.0))
-            .pl(px(8.0))
+            .right(px(2.0))
+            .top(px(3.0))
+            .bottom(px(3.0))
+            .pl(px(6.0))
             .pr(px(2.0))
             .rounded(MedalTheme::radius_sm())
             .bg(hover_bg)
             .flex()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(1.0))
             .opacity(0.0)
             .group_hover(group_name.clone(), |s| s.opacity(1.0))
             .child(
@@ -1806,7 +2164,7 @@ impl SidebarFileManager {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(20.0))
+                    .size(px(18.0))
                     .rounded(MedalTheme::radius_sm())
                     .cursor_pointer()
                     .hover(move |s| s.bg(action_hover_bg))
@@ -1827,7 +2185,7 @@ impl SidebarFileManager {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(20.0))
+                    .size(px(18.0))
                     .rounded(MedalTheme::radius_sm())
                     .cursor_pointer()
                     .hover(move |s| s.bg(danger_hover_bg))
@@ -1852,7 +2210,8 @@ impl SidebarFileManager {
             .overflow_hidden()
             .child(
                 div()
-                    .flex_shrink_0()
+                    .min_w_0()
+                    .truncate()
                     .text_size(MedalTheme::text_sm())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(text_color)
@@ -1880,6 +2239,7 @@ impl SidebarFileManager {
             .px(px(8.0))
             .rounded(MedalTheme::radius_md())
             .bg(bg)
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -1892,7 +2252,14 @@ impl SidebarFileManager {
                     if let Some(root) = this.workspace_root.clone() {
                         this.expand_ancestors(&root, &target, cx);
                     }
-                    this.selected_path = Some(target);
+                    this.selected_path = Some(target.clone());
+                    this.ensure_rows_synced();
+                    if let Some(ix) = this.cached_rows.iter().position(|r| {
+                        matches!(r, FileTreeFlatRow::Entry { entry, .. } if entry.path == target)
+                    }) {
+                        this.list_scroll_handle
+                            .scroll_to_item(ix, ScrollStrategy::Center);
+                    }
                     cx.notify();
                 } else {
                     this.selected_path = Some(click_path.clone());
@@ -1934,7 +2301,7 @@ impl SidebarFileManager {
                 .into_any_element(),
             FileTreeFlatRow::InlineCreate { depth, is_dir, .. } => {
                 if let Some(inline) = &self.inline_input {
-                    Self::render_inline_input_row(*depth, *is_dir, &inline.editor, theme, cx)
+                    Self::render_inline_input_row(*depth, *is_dir, false, &inline.editor, theme, cx)
                         .into_any_element()
                 } else {
                     div().h(px(FILE_ROW_HEIGHT)).into_any_element()
@@ -1946,13 +2313,30 @@ impl SidebarFileManager {
                 .flex()
                 .items_center()
                 .px(MedalTheme::space_2())
-                .child(Self::render_indent_guides(*depth, theme))
+                .child(Self::render_indent_guides(*depth, MAX_VISUAL_DEPTH, theme))
                 .child(
                     div()
                         .pl(px(18.0))
                         .text_size(MedalTheme::text_xs())
                         .text_color(theme.text_muted)
                         .child("Empty folder"),
+                )
+                .into_any_element(),
+            FileTreeFlatRow::TruncatedNotice { depth } => div()
+                .w_full()
+                .h(px(FILE_ROW_HEIGHT))
+                .flex()
+                .items_center()
+                .px(MedalTheme::space_2())
+                .child(Self::render_indent_guides(*depth, MAX_VISUAL_DEPTH, theme))
+                .child(
+                    div()
+                        .pl(px(18.0))
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(format!(
+                            "Showing first {MAX_DIR_ENTRIES} items"
+                        ))),
                 )
                 .into_any_element(),
             FileTreeFlatRow::SearchMatch {
@@ -1973,7 +2357,29 @@ impl SidebarFileManager {
         theme: &MedalTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let root_loading = self
+            .raw_workspace_root
+            .as_ref()
+            .is_some_and(|r| self.loading_dirs.contains(r))
+            || self
+                .workspace_root
+                .as_ref()
+                .is_some_and(|r| self.loading_dirs.contains(r));
+
         if !has_workspace {
+            if root_loading {
+                return div()
+                    .id("sidebar-files-loading")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(MedalTheme::text_xs())
+                    .text_color(theme.text_muted)
+                    .child("Loading files…")
+                    .into_any_element();
+            }
             return div()
                 .id("sidebar-files-empty-workspace")
                 .flex_1()
@@ -2006,11 +2412,6 @@ impl SidebarFileManager {
         }
 
         if self.cached_rows.is_empty() {
-            let root_loading = self
-                .workspace_root
-                .as_ref()
-                .is_some_and(|r| self.loading_dirs.contains(r));
-
             if root_loading && !is_filtering {
                 return div()
                     .id("sidebar-files-loading")
@@ -2101,12 +2502,13 @@ impl Render for SidebarFileManager {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
         self.ensure_rows_synced();
 
-        let has_workspace = self.workspace_root.as_ref().is_some_and(|p| p.is_dir());
+        let has_workspace = self.workspace_root_valid && self.workspace_root.is_some();
         let is_filtering = !self.filter_query.trim().is_empty();
-        let toolbar = self
-            .workspace_root
-            .as_deref()
-            .filter(|p| p.is_dir())
+        let filter_box =
+            has_workspace.then(|| self.render_filter_box(is_filtering, window, &theme, cx));
+        let toolbar = has_workspace
+            .then_some(self.workspace_root.as_deref())
+            .flatten()
             .map(|root| self.render_workspace_toolbar(root, &theme, cx));
         let error_banner = self
             .error_message
@@ -2120,7 +2522,7 @@ impl Render for SidebarFileManager {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(self.render_filter_box(is_filtering, window, &theme, cx))
+            .children(filter_box)
             .child(chrome::divider(&theme))
             .children(toolbar)
             .children(error_banner)
@@ -2163,7 +2565,7 @@ mod tests {
     }
 
     #[test]
-    fn flatten_file_tree_orders_nested_entries_and_inline_create_row() {
+    fn flatten_file_tree_orders_nested_entries_inline_create_and_truncation() {
         let root = PathBuf::from("/work/repo");
         let src_dir = root.join("src");
         let empty_dir = root.join("empty");
@@ -2219,9 +2621,18 @@ mod tests {
         expanded.insert(src_dir.clone());
         expanded.insert(empty_dir.clone());
         let loading = HashSet::new();
+        let mut truncated = HashSet::new();
+        truncated.insert(src_dir.clone());
 
-        let rows = flatten_file_tree(&root, &loaded, &expanded, &loading, Some((&src_dir, false)));
-        assert_eq!(rows.len(), 6);
+        let rows = flatten_file_tree(
+            &root,
+            &loaded,
+            &expanded,
+            &loading,
+            &truncated,
+            Some((&src_dir, false)),
+        );
+        assert_eq!(rows.len(), 7);
         assert!(
             matches!(&rows[0], FileTreeFlatRow::Entry { entry, depth: 0, is_expanded: true, .. } if entry.name == "empty")
         );
@@ -2240,8 +2651,12 @@ mod tests {
         assert!(
             matches!(&rows[4], FileTreeFlatRow::Entry { entry, depth: 1, .. } if entry.name == "main.rs")
         );
+        assert!(matches!(
+            &rows[5],
+            FileTreeFlatRow::TruncatedNotice { depth: 1 }
+        ));
         assert!(
-            matches!(&rows[5], FileTreeFlatRow::Entry { entry, depth: 0, .. } if entry.name == "Cargo.toml")
+            matches!(&rows[6], FileTreeFlatRow::Entry { entry, depth: 0, .. } if entry.name == "Cargo.toml")
         );
     }
 
@@ -2281,8 +2696,12 @@ mod tests {
         // Hidden `.env` should be hidden by default -> 2 root entries: `src` and `README.md`.
         fm.read_with(vcx, |view, _| {
             assert_eq!(view.cached_rows.len(), 2);
-            assert!(matches!(&view.cached_rows[0], FileTreeFlatRow::Entry { entry, .. } if entry.name == "src"));
-            assert!(matches!(&view.cached_rows[1], FileTreeFlatRow::Entry { entry, .. } if entry.name == "README.md"));
+            assert!(
+                matches!(&view.cached_rows[0], FileTreeFlatRow::Entry { entry, .. } if entry.name == "src")
+            );
+            assert!(
+                matches!(&view.cached_rows[1], FileTreeFlatRow::Entry { entry, .. } if entry.name == "README.md")
+            );
         });
 
         // Click `src` row to expand it and load `src/lib.rs`.
@@ -2294,7 +2713,9 @@ mod tests {
 
         fm.read_with(vcx, |view, _| {
             assert_eq!(view.cached_rows.len(), 3);
-            assert!(matches!(&view.cached_rows[1], FileTreeFlatRow::Entry { entry, depth: 1, .. } if entry.name == "lib.rs"));
+            assert!(
+                matches!(&view.cached_rows[1], FileTreeFlatRow::Entry { entry, depth: 1, .. } if entry.name == "lib.rs")
+            );
         });
 
         // Click `lib.rs` row -> emits OpenFile.
@@ -2323,7 +2744,8 @@ mod tests {
     }
 
     #[gpui::test]
-    fn file_manager_creates_renames_filters_and_surfaces_duplicate_errors(
+    #[allow(clippy::too_many_lines)]
+    fn file_manager_creates_renames_remaps_nested_dirs_and_preserves_invalid_draft(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempdir().expect("tempdir");
@@ -2353,19 +2775,43 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        // Create a nested file via inline input.
+        // Invalid path (`../escape.rs`) keeps the inline editor open with the draft intact.
         fm.update_in(vcx, |view, window, cx| {
             view.begin_create(None, false, window, cx);
             if let Some(input) = &view.inline_input {
                 input
                     .editor
-                    .update(cx, |ed, cx| ed.set_text("notes/todo.md", cx));
+                    .update(cx, |ed, cx| ed.set_text("../escape.rs", cx));
+            }
+            view.commit_inline_input(cx);
+        });
+        vcx.run_until_parked();
+        fm.read_with(vcx, |view, cx| {
+            assert!(view.inline_input.is_some(), "invalid draft must stay open");
+            assert_eq!(
+                view.inline_input
+                    .as_ref()
+                    .expect("inline input")
+                    .editor
+                    .read(cx)
+                    .text(),
+                "../escape.rs"
+            );
+            assert!(view.error_message.is_some());
+        });
+
+        // Fix draft in place to `notes/sub/todo.md` and commit.
+        fm.update(vcx, |view, cx| {
+            if let Some(input) = &view.inline_input {
+                input
+                    .editor
+                    .update(cx, |ed, cx| ed.set_text("notes/sub/todo.md", cx));
             }
             view.commit_inline_input(cx);
         });
         vcx.run_until_parked();
 
-        let created = dir.path().join("notes/todo.md");
+        let created = dir.path().join("notes/sub/todo.md");
         assert!(created.is_file());
         assert!(events.borrow().iter().any(|ev| {
             matches!(
@@ -2374,14 +2820,42 @@ mod tests {
             )
         }));
 
-        // Creating the same file again surfaces a clean error banner instead of clobbering.
+        // Rename ancestor directory `notes` -> `archive`: nested expanded `sub` and selected
+        // `todo.md` must remap cleanly and old `notes` cache must be pruned.
+        let canonical_notes = std::fs::canonicalize(dir.path().join("notes")).expect("notes");
+        fm.update_in(vcx, |view, window, cx| {
+            view.begin_rename(canonical_notes.clone(), "notes", true, 0, window, cx);
+            if let Some(input) = &view.inline_input {
+                input.editor.update(cx, |ed, cx| ed.set_text("archive", cx));
+            }
+            view.commit_inline_input(cx);
+        });
+        vcx.run_until_parked();
+
+        let canonical_archive = std::fs::canonicalize(dir.path().join("archive")).expect("archive");
+        let canonical_todo = canonical_archive.join("sub/todo.md");
+        assert!(canonical_todo.is_file());
+        fm.read_with(vcx, |view, _| {
+            assert_eq!(view.selected_path(), Some(canonical_todo.as_path()));
+            assert!(view.expanded_dirs.contains(&canonical_archive));
+            assert!(view.expanded_dirs.contains(&canonical_archive.join("sub")));
+            assert!(
+                !view
+                    .loaded_dirs
+                    .keys()
+                    .any(|p| p.starts_with(&canonical_notes)),
+                "stale pre-rename loaded_dirs keys must be pruned"
+            );
+        });
+
+        // Creating a duplicate file surfaces a clean error banner instead of clobbering.
         fm.update_in(vcx, |view, window, cx| {
             let root = view.workspace_root.clone();
             view.begin_create(root, false, window, cx);
             if let Some(input) = &view.inline_input {
                 input
                     .editor
-                    .update(cx, |ed, cx| ed.set_text("notes/todo.md", cx));
+                    .update(cx, |ed, cx| ed.set_text("archive/sub/todo.md", cx));
             }
             view.commit_inline_input(cx);
         });
@@ -2394,35 +2868,15 @@ mod tests {
             );
         });
 
-        // Inline rename `notes/todo.md` -> `notes/done.md`.
-        let canonical_created = std::fs::canonicalize(&created).expect("canonical created");
-        fm.update_in(vcx, |view, window, cx| {
-            view.begin_rename(canonical_created.clone(), "todo.md", false, 1, window, cx);
-            if let Some(input) = &view.inline_input {
-                input.editor.update(cx, |ed, cx| ed.set_text("done.md", cx));
-            }
-            view.commit_inline_input(cx);
-        });
-        vcx.run_until_parked();
-
-        assert!(!created.exists());
-        assert!(dir.path().join("notes/done.md").is_file());
-        assert!(events.borrow().iter().any(|ev| {
-            matches!(
-                ev,
-                SidebarFileManagerEvent::PathRenamed { is_dir: false, .. }
-            )
-        }));
-
         // Filter query narrows rows to SearchMatch and clearing restores tree.
         let filter_ed = fm.read_with(vcx, |view, _| view.filter_editor().clone());
-        filter_ed.update(vcx, |ed, cx| ed.set_text("done", cx));
+        filter_ed.update(vcx, |ed, cx| ed.set_text("todo", cx));
         vcx.run_until_parked();
         fm.read_with(vcx, |view, _| {
             assert_eq!(view.cached_rows.len(), 1);
             assert!(matches!(
                 &view.cached_rows[0],
-                FileTreeFlatRow::SearchMatch { relative_path, .. } if relative_path == "notes/done.md"
+                FileTreeFlatRow::SearchMatch { relative_path, .. } if relative_path == "archive/sub/todo.md"
             ));
         });
 
@@ -2434,6 +2888,56 @@ mod tests {
                     .iter()
                     .all(|r| !matches!(r, FileTreeFlatRow::SearchMatch { .. }))
             );
+        });
+    }
+
+    #[gpui::test]
+    fn refresh_tree_clears_stale_loading_dirs_and_workspace_switch_clears_filter(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir_a = tempdir().expect("dir_a");
+        let dir_b = tempdir().expect("dir_b");
+        std::fs::create_dir(dir_a.path().join("alpha")).expect("alpha");
+        std::fs::write(dir_b.path().join("beta.rs"), "fn b() {}").expect("beta.rs");
+
+        cx.update(|cx| cx.set_global(MedalTheme::dark()));
+        let app_state = cx.update(|cx| AppState::create(DesktopPreferences::default(), cx));
+        app_state.update(cx, |state, _cx| {
+            let _ = state.set_active_session_pure(dir_a.path().to_path_buf(), None);
+        });
+
+        let (fm, vcx) =
+            cx.add_window_view(|_window, cx| SidebarFileManager::new(app_state.clone(), cx));
+        vcx.run_until_parked();
+
+        // Simulate a wedged loading_dirs entry -> refresh_tree must clear it immediately.
+        let canonical_alpha = std::fs::canonicalize(dir_a.path().join("alpha")).expect("alpha");
+        fm.update(vcx, |view, cx| {
+            view.loading_dirs.insert(canonical_alpha.clone());
+            view.refresh_tree(cx);
+        });
+        vcx.run_until_parked();
+        fm.read_with(vcx, |view, _| {
+            assert!(!view.loading_dirs.contains(&canonical_alpha));
+        });
+
+        // Type a filter query in Workspace A, then switch to Workspace B -> filter must reset.
+        let filter_ed = fm.read_with(vcx, |view, _| view.filter_editor().clone());
+        filter_ed.update(vcx, |ed, cx| ed.set_text("alpha", cx));
+        vcx.run_until_parked();
+
+        app_state.update(vcx, |state, cx| {
+            let _ = state.set_active_session_pure(dir_b.path().to_path_buf(), None);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        fm.read_with(vcx, |view, cx| {
+            assert!(view.filter_query.is_empty());
+            assert!(view.filter_editor().read(cx).text().is_empty());
+            assert!(view.cached_rows.iter().any(|row| {
+                matches!(row, FileTreeFlatRow::Entry { entry, .. } if entry.name == "beta.rs")
+            }));
         });
     }
 }

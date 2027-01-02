@@ -31,9 +31,10 @@ use medal_desktop::state::types::{
 use medal_desktop::state::{AppState, WindowRegistry};
 use medal_desktop::theme::MedalTheme;
 use medal_desktop::ui::chat::ChatViewEvent;
-use medal_desktop::ui::inspector::InspectorPaneKind;
+use medal_desktop::ui::inspector::{InspectorEvent, InspectorPaneKind};
 use medal_desktop::ui::modals::ModalEvent;
 use medal_desktop::ui::shell::MainShell;
+use medal_desktop::ui::shell::actions::ToggleFileManager;
 use medal_desktop::ui::sidebar::SidebarEvent;
 use medal_protocol::{
     ContentBlock, EntryPayload, PolicyMode, SessionEntry, SessionId, StopReason, TokenUsage,
@@ -1385,27 +1386,71 @@ fn sidebar_file_manager_opens_preview_mentions_in_composer_and_confirms_delete(
         );
     });
 
-    // Reference `src/demo.rs` in chat -> inserts `@src/demo.rs ` into composer editor.
+    // Reference `src/demo.rs` in chat while inspector is expanded -> collapses inspector and
+    // inserts `@src/demo.rs ` into composer editor.
     shell.update(vcx, |s, cx| {
-        s.sidebar().update(cx, |_sidebar, cx| {
-            cx.emit(SidebarEvent::ReferencePathInChat {
+        s.inspector().update(cx, |_inspector, cx| {
+            cx.emit(InspectorEvent::Expand(true));
+        });
+    });
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, _| {
+        assert!(s.is_inspector_expanded());
+    });
+
+    shell.update(vcx, |s, cx| {
+        s.inspector().update(cx, |_inspector, cx| {
+            cx.emit(InspectorEvent::ReferencePathInChat {
                 path: canonical_sample.clone(),
                 relative_path: "src/demo.rs".to_owned(),
-                is_dir: false,
             });
         });
     });
     vcx.run_until_parked();
 
     shell.read_with(vcx, |s, cx| {
+        assert!(
+            !s.is_inspector_expanded(),
+            "referencing a file from an expanded preview must collapse back to the composer"
+        );
         assert_eq!(
             s.composer().read(cx).editor().read(cx).text(),
             "@src/demo.rs "
         );
     });
 
-    // Request delete from sidebar -> opens ConfirmModal(DeleteWorkspacePath).
+    // Starting an inline file rename on a mounted tree row and toggling Cmd+Shift+E back to
+    // Threads cancels the edit (leaving disk untouched) and moves focus off the hidden editor.
+    let canonical_src = std::fs::canonicalize(ws.path().join("src")).expect("canonical src");
+    shell.update_in(vcx, |s, window, cx| {
+        window.activate_window();
+        let fm = s.sidebar().read(cx).file_manager().clone();
+        fm.update(cx, |fm, cx| {
+            fm.begin_rename(canonical_src.clone(), "src", true, 0, window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("x");
+    vcx.run_until_parked();
+    vcx.dispatch_action(ToggleFileManager);
+    vcx.run_until_parked();
+
+    assert!(
+        ws.path().join("src").is_dir(),
+        "toggling file manager closed during inline rename must cancel without modifying disk"
+    );
+    shell.update_in(vcx, |s, window, cx| {
+        assert_eq!(s.app_state().read(cx).sidebar_tab, SidebarTab::Threads);
+        assert!(
+            !s.sidebar().read(cx).has_focused_editor(window, cx),
+            "toggling file manager closed must move focus off the hidden file-manager editor"
+        );
+    });
+
+    // Switch back to Files tab and request delete -> opens ConfirmModal(DeleteWorkspacePath).
     shell.update(vcx, |s, cx| {
+        s.app_state()
+            .update(cx, |state, cx| state.set_sidebar_tab(SidebarTab::Files, cx));
         s.sidebar().update(cx, |_sidebar, cx| {
             cx.emit(SidebarEvent::RequestDeletePath {
                 path: canonical_sample.clone(),

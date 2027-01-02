@@ -8,7 +8,7 @@
 
 use std::cmp::Ordering;
 use std::fs::{self, OpenOptions};
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -96,6 +96,19 @@ pub struct DirectoryListing {
     pub truncated: bool,
 }
 
+/// Result of initializing a workspace root off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRootSnapshot {
+    /// Canonicalized workspace root directory.
+    pub canonical_root: PathBuf,
+    /// Optional POSIX prefix of `canonical_root` relative to its enclosing Git repository root
+    /// (for example `"desktop"` when opening `<repo>/desktop`), or `None` at the repo root /
+    /// outside Git.
+    pub git_workspace_prefix: Option<String>,
+    /// Initial directory listing of `canonical_root`.
+    pub listing: DirectoryListing,
+}
+
 /// Validate a single file or folder name for inline rename operations.
 ///
 /// Rejects empty names, `.`, `..`, path separators, NUL bytes, and ASCII control characters.
@@ -119,21 +132,43 @@ pub fn validate_entry_name(raw: &str) -> Result<&str, String> {
 /// Validate a relative creation path (such as `"mod.rs"` or `"nested/mod.rs"`).
 ///
 /// Allows creating nested subdirectories in one step while rejecting absolute paths, `..`,
-/// `.`, empty segments, backslashes, and control characters.
-pub fn validate_relative_create_path(raw: &str) -> Result<PathBuf, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
+/// `.`, empty segments, backslashes, Windows path prefixes, and control characters.
+/// When `allow_trailing_slash` is `false` (creating a file), a trailing `'/'` is rejected so
+/// directory-style input never silently creates a regular file.
+pub fn validate_relative_create_path_with_mode(
+    raw: &str,
+    allow_trailing_slash: bool,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Path cannot be empty.".to_owned());
     }
-    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+    if !allow_trailing_slash && trimmed.ends_with('/') {
+        return Err("File path cannot end with '/'.".to_owned());
+    }
+    let normalized = if allow_trailing_slash {
+        trimmed.trim_end_matches('/')
+    } else {
+        trimmed
+    };
+    if normalized.is_empty() {
+        return Err("Path cannot be empty.".to_owned());
+    }
+    if normalized.starts_with('/') || normalized.starts_with('\\') {
         return Err("Path must be relative to the selected folder.".to_owned());
     }
-    if trimmed.contains('\\') {
+    if normalized.contains('\\') {
         return Err("Use '/' as the path separator.".to_owned());
+    }
+    if Path::new(normalized)
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err("Path must be relative to the selected folder.".to_owned());
     }
 
     let mut clean = PathBuf::new();
-    for segment in trimmed.split('/') {
+    for segment in normalized.split('/') {
         let valid = validate_entry_name(segment)?;
         clean.push(valid);
     }
@@ -142,6 +177,11 @@ pub fn validate_relative_create_path(raw: &str) -> Result<PathBuf, String> {
         return Err("Path cannot be empty.".to_owned());
     }
     Ok(clean)
+}
+
+/// Validate a relative creation path allowing an optional trailing `'/'`.
+pub fn validate_relative_create_path(raw: &str) -> Result<PathBuf, String> {
+    validate_relative_create_path_with_mode(raw, true)
 }
 
 /// Convert a relative filesystem path to normalized POSIX-style `'/'` display text.
@@ -183,11 +223,44 @@ pub fn infer_language_from_path(path: &Path) -> Option<String> {
     }
 }
 
+/// Compute `canonical_root`'s relative POSIX prefix inside its enclosing Git repository root,
+/// if `canonical_root` is a subdirectory of a Git repo (e.g. `Some("desktop")`).
+pub fn find_git_workspace_prefix(canonical_root: &Path) -> Option<String> {
+    let mut cursor = canonical_root;
+    loop {
+        if fs::symlink_metadata(cursor.join(".git")).is_ok() {
+            let rel = canonical_root.strip_prefix(cursor).ok()?;
+            let prefix = normalize_posix_relative(rel);
+            return (!prefix.is_empty()).then_some(prefix);
+        }
+        cursor = cursor.parent()?;
+    }
+}
+
+/// Canonicalize `workspace_root`, compute its Git subdirectory prefix, and list its immediate
+/// children on a background thread.
+pub fn load_workspace_root_blocking(
+    workspace_root: &Path,
+    show_hidden: bool,
+) -> Result<WorkspaceRootSnapshot, String> {
+    let canonical_root = fs::canonicalize(workspace_root)
+        .map_err(|err| format!("Workspace root is unavailable: {err}"))?;
+    let listing = list_directory_blocking(&canonical_root, &canonical_root, show_hidden)?;
+    let git_workspace_prefix = find_git_workspace_prefix(&canonical_root);
+    Ok(WorkspaceRootSnapshot {
+        canonical_root,
+        git_workspace_prefix,
+        listing,
+    })
+}
+
 /// Verify that `target` resolves inside `workspace_root` without escaping via `..` or symlinks.
 ///
+/// For existing symlinks, keeps the final symlink anchored inside its canonical parent directory
+/// so rename and delete operations act on the symlink itself rather than its target. For reading
+/// file contents (which follows symlinks), use [`ensure_canonical_within_workspace`] instead.
+///
 /// When `allow_root` is `false`, rejects `target == workspace_root`.
-/// For non-existent paths (creation targets), canonicalizes the deepest existing ancestor and
-/// joins the remaining relative segments lexically after rejecting any `..` components.
 pub fn ensure_within_workspace(
     workspace_root: &Path,
     target: &Path,
@@ -206,8 +279,30 @@ pub fn ensure_within_workspace(
     Ok(resolved)
 }
 
+/// Verify that `target`, after following any symlinks via [`fs::canonicalize`], resolves strictly
+/// inside `workspace_root`.
+///
+/// Rejects dangling symlinks as well as symlinks pointing outside the active workspace.
+pub fn ensure_canonical_within_workspace(
+    workspace_root: &Path,
+    target: &Path,
+    allow_root: bool,
+) -> Result<PathBuf, String> {
+    let canonical_root = fs::canonicalize(workspace_root)
+        .map_err(|err| format!("Workspace root is unavailable: {err}"))?;
+    let canonical_target = fs::canonicalize(target)
+        .map_err(|err| format!("Cannot resolve path '{}': {err}", target.display()))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err("Target path escapes the active workspace.".to_owned());
+    }
+    if !allow_root && canonical_target == canonical_root {
+        return Err("Operation cannot target the workspace root folder.".to_owned());
+    }
+    Ok(canonical_target)
+}
+
 fn resolve_lexical_with_canonical_ancestor(target: &Path) -> Result<PathBuf, String> {
-    // If the target itself is a symlink, verify its parent directory canonically without
+    // If the target itself exists as a symlink, verify its parent directory canonically without
     // following the final symlink component so operations on symlinks stay anchored in place.
     if let Ok(meta) = fs::symlink_metadata(target) {
         if meta.file_type().is_symlink() {
@@ -225,9 +320,11 @@ fn resolve_lexical_with_canonical_ancestor(target: &Path) -> Result<PathBuf, Str
             .map_err(|err| format!("Cannot resolve path '{}': {err}", target.display()));
     }
 
+    // Walk ancestors using `symlink_metadata` (NOT `Path::exists`) so dangling symlinks stop the
+    // walk immediately and fail canonicalization instead of being silently treated as missing dirs.
     let mut pending: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = target;
-    while !cursor.exists() {
+    while fs::symlink_metadata(cursor).is_err() {
         let Some(name) = cursor.file_name() else {
             return Err(format!("Invalid target path '{}'.", target.display()));
         };
@@ -263,7 +360,7 @@ pub fn list_directory_blocking(
 ) -> Result<DirectoryListing, String> {
     let canonical_root = fs::canonicalize(workspace_root)
         .map_err(|err| format!("Workspace root is unavailable: {err}"))?;
-    let canonical_dir = ensure_within_workspace(&canonical_root, dir, true)?;
+    let canonical_dir = ensure_canonical_within_workspace(&canonical_root, dir, true)?;
     let dir_meta = fs::symlink_metadata(&canonical_dir)
         .map_err(|err| format!("Cannot inspect folder: {err}"))?;
     if !dir_meta.is_dir() {
@@ -347,17 +444,17 @@ pub fn create_file_blocking(
     parent_dir: &Path,
     rel_path: &str,
 ) -> Result<PathBuf, String> {
-    let canonical_parent = ensure_within_workspace(workspace_root, parent_dir, true)?;
-    let validated_rel = validate_relative_create_path(rel_path)?;
+    let canonical_parent = ensure_canonical_within_workspace(workspace_root, parent_dir, true)?;
+    let validated_rel = validate_relative_create_path_with_mode(rel_path, false)?;
     let target = canonical_parent.join(&validated_rel);
     let safe_target = ensure_within_workspace(workspace_root, &target, false)?;
 
-    if safe_target.exists() || fs::symlink_metadata(&safe_target).is_ok() {
+    if fs::symlink_metadata(&safe_target).is_ok() {
         return Err(format!("'{}' already exists.", validated_rel.display()));
     }
 
     if let Some(parent) = safe_target.parent()
-        && !parent.exists()
+        && fs::symlink_metadata(parent).is_err()
     {
         let _ = ensure_within_workspace(workspace_root, parent, true)?;
         fs::create_dir_all(parent)
@@ -379,12 +476,12 @@ pub fn create_directory_blocking(
     parent_dir: &Path,
     rel_path: &str,
 ) -> Result<PathBuf, String> {
-    let canonical_parent = ensure_within_workspace(workspace_root, parent_dir, true)?;
-    let validated_rel = validate_relative_create_path(rel_path)?;
+    let canonical_parent = ensure_canonical_within_workspace(workspace_root, parent_dir, true)?;
+    let validated_rel = validate_relative_create_path_with_mode(rel_path, true)?;
     let target = canonical_parent.join(&validated_rel);
     let safe_target = ensure_within_workspace(workspace_root, &target, false)?;
 
-    if safe_target.exists() || fs::symlink_metadata(&safe_target).is_ok() {
+    if fs::symlink_metadata(&safe_target).is_ok() {
         return Err(format!("'{}' already exists.", validated_rel.display()));
     }
 
@@ -399,6 +496,10 @@ pub fn create_directory_blocking(
 }
 
 /// Rename a file, folder, or symlink in place within its parent directory inside `workspace_root`.
+///
+/// Refuses to overwrite any distinct existing entry on both case-sensitive (Linux) and
+/// case-insensitive (macOS APFS) filesystems while permitting true case-only renames of the same
+/// inode.
 pub fn rename_entry_blocking(
     workspace_root: &Path,
     source: &Path,
@@ -420,15 +521,45 @@ pub fn rename_entry_blocking(
         return Ok(safe_source);
     }
 
-    let is_case_only_rename = current_name.eq_ignore_ascii_case(valid_name);
-    if !is_case_only_rename && fs::symlink_metadata(&safe_destination).is_ok() {
-        return Err(format!("'{valid_name}' already exists in this folder."));
+    if let Ok(dest_meta) = fs::symlink_metadata(&safe_destination) {
+        let same_entry = fs::symlink_metadata(&safe_source)
+            .ok()
+            .is_some_and(|src_meta| {
+                is_same_filesystem_entry(&src_meta, &dest_meta, parent, valid_name)
+            });
+        if !same_entry {
+            return Err(format!("'{valid_name}' already exists in this folder."));
+        }
     }
 
     fs::rename(&safe_source, &safe_destination)
         .map_err(|err| format!("Failed to rename to '{valid_name}': {err}"))?;
 
     Ok(safe_destination)
+}
+
+fn is_same_filesystem_entry(
+    src_meta: &fs::Metadata,
+    dest_meta: &fs::Metadata,
+    parent: &Path,
+    dest_name: &str,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let _ = (parent, dest_name);
+        src_meta.dev() == dest_meta.dev() && src_meta.ino() == dest_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src_meta, dest_meta);
+        // On non-Unix platforms, treat as same entry only when no exact-case entry exists.
+        fs::read_dir(parent).ok().is_some_and(|entries| {
+            !entries
+                .filter_map(Result::ok)
+                .any(|e| e.file_name() == std::ffi::OsStr::new(dest_name))
+        })
+    }
 }
 
 /// Permanently delete a file, symlink, or directory strictly inside `workspace_root`.
@@ -452,15 +583,20 @@ pub fn delete_entry_blocking(workspace_root: &Path, target: &Path) -> Result<(),
 }
 
 /// Load a bounded preview of `target` inside `workspace_root` for the File Preview pane.
+///
+/// Strictly follows symlinks during canonicalization and rejects any target escaping
+/// `workspace_root` (including external or dangling symlinks).
 pub fn load_file_preview_blocking(
     workspace_root: &Path,
     target: &Path,
 ) -> Result<FilePreviewData, String> {
     let canonical_root = fs::canonicalize(workspace_root)
         .map_err(|err| format!("Workspace root is unavailable: {err}"))?;
-    let safe_target = ensure_within_workspace(&canonical_root, target, false)?;
+    let safe_anchored = ensure_within_workspace(&canonical_root, target, false)?;
+    let canonical_target =
+        ensure_canonical_within_workspace(&canonical_root, &safe_anchored, false)?;
 
-    let meta = fs::metadata(&safe_target).map_err(|err| format!("Cannot read file: {err}"))?;
+    let meta = fs::metadata(&canonical_target).map_err(|err| format!("Cannot read file: {err}"))?;
     if meta.is_dir() {
         return Err("Directories cannot be previewed as files.".to_owned());
     }
@@ -469,50 +605,23 @@ pub fn load_file_preview_blocking(
     }
 
     let size_bytes = meta.len();
-    let relative_path = safe_target.strip_prefix(&canonical_root).map_or_else(
-        |_| safe_target.display().to_string(),
+    let relative_path = safe_anchored.strip_prefix(&canonical_root).map_or_else(
+        |_| canonical_target.display().to_string(),
         normalize_posix_relative,
     );
 
     let mut file =
-        fs::File::open(&safe_target).map_err(|err| format!("Cannot open file: {err}"))?;
-    let mut sniff = vec![0u8; SNIFF_PREFIX_BYTES.min(usize::try_from(size_bytes).unwrap_or(0))];
-    let sniff_read = file
-        .read(&mut sniff)
+        fs::File::open(&canonical_target).map_err(|err| format!("Cannot open file: {err}"))?;
+    let sniff = read_up_to(&mut file, SNIFF_PREFIX_BYTES)
         .map_err(|err| format!("Failed reading file header: {err}"))?;
-    sniff.truncate(sniff_read);
 
     if let Some(mime) = detect_image_mime(&sniff) {
-        let size_usize = usize::try_from(size_bytes).unwrap_or(usize::MAX);
-        if size_usize > MAX_PREVIEW_IMAGE_BYTES {
-            let max_mib = MAX_PREVIEW_IMAGE_BYTES / (1024 * 1024);
-            return Ok(FilePreviewData {
-                path: safe_target,
-                relative_path,
-                size_bytes,
-                content: FilePreviewContent::Binary {
-                    reason: format!("Image exceeds the {max_mib} MiB inline preview limit."),
-                },
-            });
-        }
-        let mut bytes = Vec::with_capacity(size_usize);
-        bytes.extend_from_slice(&sniff);
-        file.read_to_end(&mut bytes)
-            .map_err(|err| format!("Failed reading image bytes: {err}"))?;
-        return Ok(FilePreviewData {
-            path: safe_target,
-            relative_path,
-            size_bytes,
-            content: FilePreviewContent::Image {
-                media_type: mime.to_owned(),
-                bytes: Arc::new(bytes),
-            },
-        });
+        return read_image_preview(file, &sniff, mime, safe_anchored, relative_path, size_bytes);
     }
 
     if sniff.contains(&0) {
         return Ok(FilePreviewData {
-            path: safe_target,
+            path: safe_anchored,
             relative_path,
             size_bytes,
             content: FilePreviewContent::Binary {
@@ -521,7 +630,11 @@ pub fn load_file_preview_blocking(
         });
     }
 
-    let remaining_budget = MAX_PREVIEW_TEXT_BYTES.saturating_sub(sniff.len());
+    // Read 1 extra byte beyond MAX_PREVIEW_TEXT_BYTES so truncation detection is exact even if
+    // the file changed size since `metadata()`.
+    let remaining_budget = MAX_PREVIEW_TEXT_BYTES
+        .saturating_sub(sniff.len())
+        .saturating_add(1);
     let mut raw = sniff;
     if remaining_budget > 0 {
         let mut limited = file.take(u64::try_from(remaining_budget).unwrap_or(u64::MAX));
@@ -532,7 +645,7 @@ pub fn load_file_preview_blocking(
 
     if raw.contains(&0) {
         return Ok(FilePreviewData {
-            path: safe_target,
+            path: safe_anchored,
             relative_path,
             size_bytes,
             content: FilePreviewContent::Binary {
@@ -541,15 +654,23 @@ pub fn load_file_preview_blocking(
         });
     }
 
-    let truncated_bytes = u64::try_from(raw.len()).unwrap_or(u64::MAX) < size_bytes;
+    let truncated_bytes = raw.len() > MAX_PREVIEW_TEXT_BYTES;
+    if truncated_bytes {
+        raw.truncate(MAX_PREVIEW_TEXT_BYTES);
+    }
+    let effective_size = if truncated_bytes {
+        size_bytes.max(u64::try_from(raw.len()).unwrap_or(u64::MAX))
+    } else {
+        u64::try_from(raw.len()).unwrap_or(size_bytes)
+    };
     let decoded = decode_utf8_preview(&raw, truncated_bytes);
     let (content, line_count, truncated_lines) = cap_preview_lines(&decoded, MAX_PREVIEW_LINES);
-    let language = infer_language_from_path(&safe_target);
+    let language = infer_language_from_path(&safe_anchored);
 
     Ok(FilePreviewData {
-        path: safe_target,
+        path: safe_anchored,
         relative_path,
-        size_bytes,
+        size_bytes: effective_size,
         content: FilePreviewContent::Text {
             content,
             language,
@@ -558,6 +679,65 @@ pub fn load_file_preview_blocking(
             truncated_lines,
         },
     })
+}
+
+fn read_image_preview(
+    file: fs::File,
+    sniff: &[u8],
+    mime: &str,
+    path: PathBuf,
+    relative_path: String,
+    size_bytes: u64,
+) -> Result<FilePreviewData, String> {
+    let remaining_cap = MAX_PREVIEW_IMAGE_BYTES
+        .saturating_sub(sniff.len())
+        .saturating_add(1);
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(size_bytes)
+            .unwrap_or(MAX_PREVIEW_IMAGE_BYTES)
+            .min(MAX_PREVIEW_IMAGE_BYTES),
+    );
+    bytes.extend_from_slice(sniff);
+    let mut limited = file.take(u64::try_from(remaining_cap).unwrap_or(u64::MAX));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Failed reading image bytes: {err}"))?;
+    if bytes.len() > MAX_PREVIEW_IMAGE_BYTES {
+        let max_mib = MAX_PREVIEW_IMAGE_BYTES / (1024 * 1024);
+        return Ok(FilePreviewData {
+            path,
+            relative_path,
+            size_bytes: size_bytes.max(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+            content: FilePreviewContent::Binary {
+                reason: format!("Image exceeds the {max_mib} MiB inline preview limit."),
+            },
+        });
+    }
+    let actual_len = u64::try_from(bytes.len()).unwrap_or(size_bytes);
+    Ok(FilePreviewData {
+        path,
+        relative_path,
+        size_bytes: actual_len,
+        content: FilePreviewContent::Image {
+            media_type: mime.to_owned(),
+            bytes: Arc::new(bytes),
+        },
+    })
+}
+
+fn read_up_to<R: io::Read>(reader: &mut R, limit: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(limit.min(4096));
+    let mut buf = [0u8; 1024];
+    while out.len() < limit {
+        let want = buf.len().min(limit - out.len());
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(out)
 }
 
 fn decode_utf8_preview(bytes: &[u8], truncated_bytes: bool) -> String {
@@ -600,30 +780,45 @@ fn cap_preview_lines(text: &str, max_lines: usize) -> (String, usize, bool) {
     (out, count, truncated)
 }
 
+/// Reveal `path` inside `workspace_root` in the operating system's native file manager
+/// (Finder on macOS, default file manager on Linux), waiting for exit to reap the child process.
+///
+/// Must be called on a background thread.
+pub fn reveal_in_file_manager_blocking(workspace_root: &Path, path: &Path) -> Result<(), String> {
+    let safe_path = ensure_within_workspace(workspace_root, path, true)?;
+    reveal_in_file_manager(&safe_path)
+}
+
 /// Reveal `path` in the operating system's native file manager (Finder on macOS, default file
-/// manager on Linux).
+/// manager on Linux), reaping the spawned helper process cleanly.
 pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
+        let status = std::process::Command::new("open")
             .arg("-R")
             .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|err| format!("Failed to reveal in Finder: {err}"))
+            .status()
+            .map_err(|err| format!("Failed to reveal in Finder: {err}"))?;
+        if !status.success() {
+            return Err(format!("Finder exited with status {status}."));
+        }
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
-        let target = if path.is_dir() {
+        let target = if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
             path
         } else {
             path.parent().unwrap_or(path)
         };
-        std::process::Command::new("xdg-open")
+        let status = std::process::Command::new("xdg-open")
             .arg(target)
-            .spawn()
-            .map(|_| ())
-            .map_err(|err| format!("Failed to open file manager: {err}"))
+            .status()
+            .map_err(|err| format!("Failed to open file manager: {err}"))?;
+        if !status.success() {
+            return Err(format!("File manager exited with status {status}."));
+        }
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -658,6 +853,7 @@ mod tests {
             validate_relative_create_path("nested/dir/").unwrap(),
             PathBuf::from("nested/dir")
         );
+        assert!(validate_relative_create_path_with_mode("notes/", false).is_err());
         assert!(validate_relative_create_path("/etc/passwd").is_err());
         assert!(validate_relative_create_path("../escape.txt").is_err());
         assert!(validate_relative_create_path("src/../escape.txt").is_err());
@@ -720,6 +916,7 @@ mod tests {
             create_file_blocking(&root, &root, "src/notes.md").expect("create nested file");
         assert!(created_file.is_file());
         assert!(create_file_blocking(&root, &root, "src/notes.md").is_err());
+        assert!(create_file_blocking(&root, &root, "trailing_slash/").is_err());
 
         let created_dir =
             create_directory_blocking(&root, &root, "docs/guides").expect("create nested dir");
@@ -731,6 +928,10 @@ mod tests {
         assert!(!created_file.exists());
         assert!(renamed.is_file());
 
+        // Case-only rename on the same file succeeds without clobbering anything else.
+        let cased = rename_entry_blocking(&root, &renamed, "README.md").expect("case-only rename");
+        assert!(cased.is_file());
+
         // Reject escaping workspace or deleting root.
         assert!(ensure_within_workspace(&root, &outside_file, false).is_err());
         assert!(delete_entry_blocking(&root, &outside_file).is_err());
@@ -738,10 +939,83 @@ mod tests {
         assert!(outside_file.is_file());
 
         // Delete file and directory cleanly.
-        delete_entry_blocking(&root, &renamed).expect("delete file");
-        assert!(!renamed.exists());
+        delete_entry_blocking(&root, &cased).expect("delete file");
+        assert!(!cased.exists());
         delete_entry_blocking(&root, &root.join("docs")).expect("delete dir");
         assert!(!root.join("docs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_and_dangling_symlink_traversal_are_blocked() {
+        use std::os::unix::fs::symlink;
+
+        let outer = tempdir().expect("outer tempdir");
+        let root = outer.path().join("workspace");
+        let outside_secret = outer.path().join("secret.txt");
+        let outside_missing_dir = outer.path().join("missing_outside_dir");
+        fs::create_dir(&root).expect("create workspace");
+        fs::write(&outside_secret, "TOP_SECRET_TOKEN").expect("write secret");
+
+        // 1. Live symlink pointing outside workspace must NEVER be readable via preview.
+        let leak_link = root.join("leak.txt");
+        symlink(&outside_secret, &leak_link).expect("create leak symlink");
+        assert!(
+            load_file_preview_blocking(&root, &leak_link).is_err(),
+            "preview must reject external file symlink"
+        );
+
+        // 2. Dangling symlink pointing outside workspace must block preview AND nested creation.
+        let dangling_dir_link = root.join("escape_dir");
+        symlink(&outside_missing_dir, &dangling_dir_link).expect("create dangling symlink");
+        assert!(
+            ensure_within_workspace(&root, &dangling_dir_link.join("pwn.txt"), false).is_err(),
+            "dangling symlink ancestor must not pass workspace containment"
+        );
+        assert!(
+            create_file_blocking(&root, &root, "escape_dir/pwn.txt").is_err(),
+            "create_file_blocking must reject dangling symlink traversal"
+        );
+        assert!(
+            create_directory_blocking(&root, &root, "escape_dir/sub").is_err(),
+            "create_directory_blocking must reject dangling symlink traversal"
+        );
+        assert!(!outside_missing_dir.exists());
+
+        // 3. Deleting an external symlink unlinks ONLY the symlink and preserves the outside file.
+        delete_entry_blocking(&root, &leak_link).expect("unlink symlink");
+        assert!(fs::symlink_metadata(&leak_link).is_err());
+        assert!(outside_secret.is_file());
+
+        // 4. Internal symlink pointing inside workspace IS previewable cleanly.
+        let inside_file = root.join("real.txt");
+        let inside_link = root.join("alias.txt");
+        fs::write(&inside_file, "safe inside content").expect("write inside");
+        symlink(&inside_file, &inside_link).expect("create inside symlink");
+        let preview =
+            load_file_preview_blocking(&root, &inside_link).expect("internal symlink allowed");
+        assert_eq!(preview.relative_path, "alias.txt");
+        assert!(matches!(
+            preview.content,
+            FilePreviewContent::Text { ref content, .. } if content == "safe inside content"
+        ));
+    }
+
+    #[test]
+    fn git_workspace_prefix_detects_subdirectory_workspaces() {
+        let outer = tempdir().expect("outer tempdir");
+        let repo = outer.path().join("repo");
+        let nested = repo.join("desktop/crates");
+        fs::create_dir_all(repo.join(".git")).expect("create .git");
+        fs::create_dir_all(&nested).expect("create nested");
+
+        let canonical_repo = fs::canonicalize(&repo).expect("canonical repo");
+        let canonical_nested = fs::canonicalize(&nested).expect("canonical nested");
+        assert_eq!(find_git_workspace_prefix(&canonical_repo), None);
+        assert_eq!(
+            find_git_workspace_prefix(&canonical_nested).as_deref(),
+            Some("desktop/crates")
+        );
     }
 
     #[test]
@@ -791,5 +1065,32 @@ mod tests {
             png_preview.content,
             FilePreviewContent::Image { ref media_type, .. } if media_type == "image/png"
         ));
+    }
+
+    #[test]
+    fn rename_rejects_distinct_existing_target_and_reveal_enforces_workspace_boundary() {
+        let outer = tempdir().expect("outer tempdir");
+        let root = outer.path().join("ws");
+        let outside = outer.path().join("outside.txt");
+        fs::create_dir_all(&root).expect("create ws");
+        fs::write(&outside, "secret").expect("write outside");
+
+        let file_a = root.join("a.txt");
+        let file_b = root.join("b.txt");
+        fs::write(&file_a, "alpha").expect("write a");
+        fs::write(&file_b, "beta").expect("write b");
+
+        // Renaming over a distinct existing file must fail and preserve both files untouched.
+        let err = rename_entry_blocking(&root, &file_a, "b.txt")
+            .expect_err("must reject overwriting distinct existing file");
+        assert!(err.contains("already exists"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&file_a).expect("read a"), "alpha");
+        assert_eq!(fs::read_to_string(&file_b).expect("read b"), "beta");
+
+        // Revealing a path outside workspace_root must be rejected before spawning any OS tool.
+        assert!(
+            reveal_in_file_manager_blocking(&root, &outside).is_err(),
+            "reveal must reject paths escaping workspace root"
+        );
     }
 }

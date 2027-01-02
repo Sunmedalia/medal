@@ -115,8 +115,8 @@ pub enum SidebarEvent {
         /// Whether the renamed entry is a directory.
         is_dir: bool,
     },
-    /// Reveal a workspace path in the operating system's native file manager.
-    RevealInFileManager(PathBuf),
+    /// Request a Git overview refresh for workspace file-tree status badges.
+    RefreshGitOverview,
 }
 
 /// Collapsible project/folder group of persisted sessions rendered in [`SidebarView`].
@@ -420,8 +420,8 @@ impl SidebarView {
                         is_dir: *is_dir,
                     });
                 }
-                SidebarFileManagerEvent::RevealInFileManager(path) => {
-                    cx.emit(SidebarEvent::RevealInFileManager(path.clone()));
+                SidebarFileManagerEvent::RefreshGitOverview => {
+                    cx.emit(SidebarEvent::RefreshGitOverview);
                 }
             },
         )
@@ -448,10 +448,23 @@ impl SidebarView {
             .update(cx, |fm, cx| fm.set_workspace_index(index, cx));
     }
 
-    /// Reload currently expanded directories in the embedded file manager.
+    /// Reload expanded directories when the Files view is visible, or defer until next reveal.
+    pub fn mark_file_tree_stale_or_refresh(&mut self, cx: &mut Context<Self>) {
+        self.file_manager
+            .update(cx, SidebarFileManager::mark_tree_stale_or_refresh);
+    }
+
+    /// Reload currently expanded directories in the embedded file manager immediately.
     pub fn refresh_file_tree(&mut self, cx: &mut Context<Self>) {
         self.file_manager
             .update(cx, SidebarFileManager::refresh_tree);
+    }
+
+    /// Cancel any active inline rename or file/folder creation input inside the sidebar.
+    pub fn cancel_inline_input(&mut self, cx: &mut Context<Self>) {
+        self.cancel_rename(cx);
+        self.file_manager
+            .update(cx, SidebarFileManager::cancel_inline_input);
     }
 
     /// Notify the embedded file manager that `deleted_path` was permanently removed from disk.
@@ -477,24 +490,40 @@ impl SidebarView {
             .update(cx, |state, cx| state.set_session_search(String::new(), cx));
     }
 
-    /// Whether any editor inside the sidebar (search, rename, or file manager) has active IME preedit.
+    /// Whether any visible editor inside the sidebar has active IME preedit.
     pub fn has_composing_editor(&self, cx: &App) -> bool {
-        self.search_editor.read(cx).is_composing()
-            || self
-                .renaming
-                .as_ref()
-                .is_some_and(|r| r.editor.read(cx).is_composing())
-            || self.file_manager.read(cx).has_composing_editor(cx)
+        let state = self.app_state.read(cx);
+        if !state.sidebar_open {
+            return false;
+        }
+        match state.sidebar_tab {
+            SidebarTab::Threads => {
+                self.search_editor.read(cx).is_composing()
+                    || self
+                        .renaming
+                        .as_ref()
+                        .is_some_and(|r| r.editor.read(cx).is_composing())
+            }
+            SidebarTab::Files => self.file_manager.read(cx).has_composing_editor(cx),
+        }
     }
 
-    /// Whether any editor inside the sidebar currently holds window focus.
+    /// Whether any visible editor inside the sidebar currently holds window focus.
     pub fn has_focused_editor(&self, window: &Window, cx: &App) -> bool {
-        self.search_editor.read(cx).is_focused(window)
-            || self
-                .renaming
-                .as_ref()
-                .is_some_and(|r| r.editor.read(cx).is_focused(window))
-            || self.file_manager.read(cx).has_focused_editor(window, cx)
+        let state = self.app_state.read(cx);
+        if !state.sidebar_open {
+            return false;
+        }
+        match state.sidebar_tab {
+            SidebarTab::Threads => {
+                self.search_editor.read(cx).is_focused(window)
+                    || self
+                        .renaming
+                        .as_ref()
+                        .is_some_and(|r| r.editor.read(cx).is_focused(window))
+            }
+            SidebarTab::Files => self.file_manager.read(cx).has_focused_editor(window, cx),
+        }
     }
 
     /// Enter inline rename mode for `session_id`, prefilling and focusing a single-line
@@ -791,8 +820,14 @@ impl SidebarView {
                             s.bg(hover_bg).text_color(text_primary)
                         }
                     })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.cancel_inline_input(cx);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
-                        this.cancel_rename(cx);
+                        this.cancel_inline_input(cx);
                         this.app_state
                             .update(cx, |state, cx| state.set_sidebar_tab(tab, cx));
                     }))
@@ -3013,8 +3048,10 @@ mod tests {
         cx.update(|cx| cx.set_global(MedalTheme::dark()));
         let app_state = cx.update(|cx| AppState::create(DesktopPreferences::default(), cx));
 
-        let (sidebar, vcx) =
-            cx.add_window_view(|_window, cx| SidebarView::new(app_state.clone(), cx));
+        let (sidebar, vcx) = cx.add_window_view(|window, cx| {
+            window.activate_window();
+            SidebarView::new(app_state.clone(), cx)
+        });
         vcx.run_until_parked();
 
         // Segmented switcher shares the exact horizontal rail with New Chat / Open Folder / Search.
@@ -3028,7 +3065,7 @@ mod tests {
         assert_eq!(switcher.right(), search.right());
         assert!(vcx.debug_bounds("sidebar-file-manager").is_none());
 
-        // Click "Files" tab -> switches AppState::sidebar_tab and mounts SidebarFileManager.
+        // Click "Files" tab without an active workspace -> mounts file manager and hides filter box.
         let files_tab = vcx
             .debug_bounds("sidebar-tab-files")
             .expect("files tab bounds");
@@ -3040,24 +3077,62 @@ mod tests {
             assert_eq!(state.preferences.active_sidebar_tab, SidebarTab::Files);
         });
         assert!(vcx.debug_bounds("sidebar-file-manager").is_some());
+        assert!(
+            vcx.debug_bounds("sidebar-files-filter").is_none(),
+            "file filter box must stay hidden when no workspace is bound"
+        );
+
+        // Bind a real workspace -> filter box appears and aligns with switcher / thread search.
+        let ws = tempfile::tempdir().expect("tempdir");
+        let sample = ws.path().join("README.md");
+        std::fs::write(&sample, "# hello\n").expect("write README.md");
+        let canonical_sample = std::fs::canonicalize(&sample).expect("canonical README");
+        let session = vcx.update(|_window, cx| {
+            SessionViewModel::create(TabId::new(), ws.path().to_path_buf(), cx)
+        });
+        app_state.update(vcx, |state, cx| {
+            let _ = state.set_active_session(ws.path().to_path_buf(), session, cx);
+        });
+        vcx.run_until_parked();
+
         let file_filter = vcx
             .debug_bounds("sidebar-files-filter")
             .expect("file filter bounds");
         assert_eq!(file_filter.left(), switcher.left());
         assert_eq!(file_filter.right(), switcher.right());
 
-        // Cmd+Shift+F routes focus to the file filter while on the Files tab.
+        // Cmd+Shift+F routes focus to the file filter while on the Files tab, and has_focused_editor
+        // respects both active tab and sidebar visibility.
         sidebar.update_in(vcx, |view, window, cx| {
-            window.activate_window();
             view.focus_search(window, cx);
         });
         vcx.run_until_parked();
         sidebar.update_in(vcx, |view, window, cx| {
             assert!(view.file_manager().read(cx).has_focused_editor(window, cx));
+            assert!(view.has_focused_editor(window, cx));
             assert!(!view.search_editor().read(cx).is_focused(window));
         });
 
-        // Click "Threads" tab -> switches cleanly back to threads and routes focus to thread search.
+        app_state.update(vcx, |state, cx| state.set_sidebar_open(false, cx));
+        sidebar.update_in(vcx, |view, window, cx| {
+            assert!(
+                !view.has_focused_editor(window, cx),
+                "hidden sidebar must not report focused editors to global shortcut guards"
+            );
+        });
+        app_state.update(vcx, |state, cx| state.set_sidebar_open(true, cx));
+        vcx.run_until_parked();
+
+        // Starting an inline file rename and clicking Threads must cancel without renaming on disk.
+        sidebar.update_in(vcx, |view, window, cx| {
+            view.file_manager().update(cx, |fm, cx| {
+                fm.begin_rename(canonical_sample.clone(), "README.md", false, 0, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("x");
+        vcx.run_until_parked();
+
         let threads_tab = vcx
             .debug_bounds("sidebar-tab-threads")
             .expect("threads tab bounds");
@@ -3067,10 +3142,21 @@ mod tests {
         app_state.read_with(vcx, |state, _| {
             assert_eq!(state.sidebar_tab, SidebarTab::Threads);
         });
-        sidebar.update_in(vcx, |view, window, cx| view.focus_search(window, cx));
+        assert!(
+            sample.exists(),
+            "switching tabs during inline rename must cancel without modifying files on disk"
+        );
+        sidebar.update_in(vcx, |view, window, cx| {
+            assert!(
+                !view.has_focused_editor(window, cx),
+                "inactive Files tab editor must not report focused on Threads tab"
+            );
+            view.focus_search(window, cx);
+        });
         vcx.run_until_parked();
         sidebar.update_in(vcx, |view, window, cx| {
             assert!(view.search_editor().read(cx).is_focused(window));
+            assert!(view.has_focused_editor(window, cx));
         });
     }
 }
