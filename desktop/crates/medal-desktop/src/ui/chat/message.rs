@@ -37,15 +37,15 @@ const MAX_EXPANDED_THINKING_LINES: usize = 400;
 pub type MessageCallback = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 
 /// Wrap a transcript row element inside the centered `860px` reading column with generous side
-/// margins (including clearance for the `22px` left turn rail) for comfortable reading on all
-/// window widths.
+/// margins (including clearance for the `22px` right-edge turn rail / scrollbar) for comfortable
+/// reading on all window widths.
 pub fn reading_column(child: AnyElement) -> AnyElement {
     div()
         .w_full()
         .flex()
         .justify_center()
-        .pl(px(30.0))
-        .pr(px(24.0))
+        .pl(px(24.0))
+        .pr(px(30.0))
         .child(
             div()
                 .w_full()

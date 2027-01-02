@@ -1798,7 +1798,7 @@ impl ChatView {
         div()
             .absolute()
             .bottom(px(16.0))
-            .right(px(24.0))
+            .right(px(28.0))
             .child(pill)
             .into_any_element()
     }
@@ -1844,21 +1844,25 @@ impl ChatView {
         let mut rail = div()
             .id("turn-rail")
             .absolute()
-            .left_0()
+            .right_0()
             .top_0()
             .bottom_0()
             .w(px(22.))
+            .py(px(8.))
             .flex()
             .flex_col()
             .justify_center()
-            .items_center()
+            .items_end()
             .debug_selector(|| "turn-rail".into())
             .on_hover(cx.listener(move |this, open: &bool, _, cx| {
                 this.preview = open.then_some(active_ix);
                 cx.notify();
             }));
         if self.preview.is_none() {
-            return rail.child(self.scroll_thumb(theme)).into_any_element();
+            return rail
+                .pr(px(5.))
+                .child(self.scroll_thumb(theme))
+                .into_any_element();
         }
         let last_turn_ix = self.turn_indices.last().copied();
         let mut ticks = div()
@@ -1877,9 +1881,10 @@ impl ChatView {
                     .h(px(14.))
                     .flex_shrink_0()
                     .w_full()
-                    .pl(px(4.))
+                    .pr(px(5.))
                     .flex()
                     .items_center()
+                    .justify_end()
                     .cursor_pointer()
                     .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                         if *over {
@@ -1948,7 +1953,8 @@ impl ChatView {
                 .join(" ")
         };
         gpui::anchored()
-            .position(window.mouse_position() + point(px(24.), px(-40.)))
+            .anchor(gpui::Corner::TopRight)
+            .position(window.mouse_position() + point(px(-24.), px(-40.)))
             .snap_to_window_with_margin(px(8.))
             .child(
                 chrome::card_shell(theme)

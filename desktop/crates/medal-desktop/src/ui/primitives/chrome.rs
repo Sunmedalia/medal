@@ -60,7 +60,6 @@ impl CopyFeedbackState {
 #[derive(Clone, Copy)]
 pub(crate) enum ToolbarIcon {
     Plus,
-    Branch,
     Folder,
     Permissions,
     Chevron(bool),
@@ -71,7 +70,6 @@ pub(crate) enum ToolbarIcon {
 pub(crate) fn toolbar_icon(icon: ToolbarIcon, color: Hsla) -> impl IntoElement {
     match icon {
         ToolbarIcon::Plus => icons::icon_sm(IconName::Plus, color).into_any_element(),
-        ToolbarIcon::Branch => icons::icon_sm(IconName::GitBranch, color).into_any_element(),
         ToolbarIcon::Folder => icons::icon_sm(IconName::Folder, color).into_any_element(),
         ToolbarIcon::Permissions => {
             icons::icon_sm(IconName::SlidersHorizontal, color).into_any_element()
@@ -769,7 +767,6 @@ mod tests {
 
             for icon_kind in [
                 ToolbarIcon::Plus,
-                ToolbarIcon::Branch,
                 ToolbarIcon::Folder,
                 ToolbarIcon::Permissions,
                 ToolbarIcon::Chevron(false),
