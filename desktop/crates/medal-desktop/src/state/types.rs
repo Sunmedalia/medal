@@ -472,6 +472,30 @@ pub struct PendingQuestionView {
     pub request: UserQuestionRequest,
 }
 
+/// Active view displayed inside the collapsible left sidebar (`Threads` or `Files`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarTab {
+    /// Cross-project conversation thread history.
+    #[default]
+    Threads,
+    /// Workspace file tree and file manager.
+    Files,
+}
+
+impl SidebarTab {
+    /// All sidebar tabs in canonical segmented-control order.
+    pub const ALL: [Self; 2] = [Self::Threads, Self::Files];
+
+    /// Human-readable short segment label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Threads => "Threads",
+            Self::Files => "Files",
+        }
+    }
+}
+
 /// Active tab selected in the right-hand collapsible inspector drawer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -581,6 +605,15 @@ pub enum ConfirmAction {
         /// Provider ID to remove.
         provider_id: String,
     },
+    /// Permanently deleting a file or folder from the active workspace via the sidebar file manager.
+    DeleteWorkspacePath {
+        /// Absolute filesystem path to delete.
+        path: PathBuf,
+        /// Workspace-relative display path shown in the confirmation prompt.
+        relative_path: String,
+        /// Whether the target entry is a directory.
+        is_dir: bool,
+    },
 }
 
 /// Active top-level modal overlay displayed above the main workbench shell.
@@ -650,6 +683,9 @@ pub struct DesktopPreferences {
     pub sidebar_visible: bool,
     /// Width of the left sidebar in logical pixels.
     pub sidebar_width: f32,
+    /// Last active left sidebar mode (`Threads` or `Files`).
+    #[serde(default)]
+    pub active_sidebar_tab: SidebarTab,
     /// Whether the right inspector drawer is open.
     pub inspector_visible: bool,
     /// Width of the right inspector drawer in logical pixels.
@@ -681,6 +717,7 @@ impl Default for DesktopPreferences {
             theme: ThemePreference::System,
             sidebar_visible: true,
             sidebar_width: metrics::SIDEBAR_DEFAULT_WIDTH,
+            active_sidebar_tab: SidebarTab::Threads,
             inspector_visible: false,
             inspector_width: metrics::INSPECTOR_DEFAULT_WIDTH,
             active_inspector_tab: InspectorTab::Changes,

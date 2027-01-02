@@ -10,6 +10,7 @@ pub mod model_picker;
 pub mod settings;
 
 use std::fmt;
+use std::path::PathBuf;
 
 use gpui::{
     App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
@@ -53,6 +54,8 @@ pub enum ModalEvent {
     SetThemePreference(ThemePreference),
     /// Permanently delete a persisted session from disk (after explicit confirmation).
     DeleteSession(SessionId),
+    /// Permanently delete a workspace file or folder from disk (after explicit confirmation).
+    DeleteWorkspacePath(PathBuf),
     /// Active modal overlay was dismissed.
     Close,
 }
@@ -249,6 +252,10 @@ impl ModalHostView {
                     cx.emit(ModalEvent::DeleteSession(*session_id));
                     this.dismiss_nested_confirm(cx);
                 }
+                ConfirmModalEvent::DeleteWorkspacePath(path) => {
+                    cx.emit(ModalEvent::DeleteWorkspacePath(path.clone()));
+                    this.dismiss_nested_confirm(cx);
+                }
                 ConfirmModalEvent::Cancel => this.dismiss_nested_confirm(cx),
             },
         );
@@ -372,6 +379,10 @@ impl ModalHostView {
                             }
                             ConfirmModalEvent::DeleteSession(session_id) => {
                                 cx.emit(ModalEvent::DeleteSession(*session_id));
+                                this.dismiss(cx);
+                            }
+                            ConfirmModalEvent::DeleteWorkspacePath(path) => {
+                                cx.emit(ModalEvent::DeleteWorkspacePath(path.clone()));
                                 this.dismiss(cx);
                             }
                             ConfirmModalEvent::Cancel => this.dismiss(cx),

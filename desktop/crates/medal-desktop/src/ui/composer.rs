@@ -646,6 +646,40 @@ impl ComposerView {
             .update(cx, |editor, cx| editor.focus(window, cx));
     }
 
+    /// Insert a formatted `@relative/path ` reference into the composer editor and focus it.
+    pub fn insert_at_reference(
+        &mut self,
+        relative_path: &str,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = relative_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut snippet = crate::ui::at_popup::format_at_replacement(trimmed, is_dir);
+        let needs_leading_space = {
+            let ed = self.editor.read(cx);
+            let cursor = ed.cursor_byte_offset().min(ed.text().len());
+            ed.text()
+                .get(..cursor)
+                .and_then(|prefix| prefix.chars().next_back())
+                .is_some_and(|ch| !ch.is_whitespace())
+        };
+        if needs_leading_space {
+            snippet.insert(0, ' ');
+        }
+        self.close_all_popovers(cx);
+        self.dismissed_mention = None;
+        self.editor.update(cx, |editor, cx| {
+            editor.insert_text(&snippet, cx);
+            editor.focus(window, cx);
+        });
+        self.refresh_at_popup(cx);
+        cx.notify();
+    }
+
     /// Access the embedded multiline [`TextEditor`] entity.
     pub const fn editor(&self) -> &Entity<TextEditor> {
         &self.editor

@@ -18,7 +18,10 @@
   - `Cmd+N` 在当前窗口开启新会话，`Cmd+Shift+N` 打开新窗口，`Cmd+W` 关闭当前窗口并立即释放会话写锁；在其他窗口点击已被占用的会话时自动聚焦原窗口。
 - **清爽标题栏、侧边栏与输入控制 / Clean Titlebar, Sidebar & Composer**：
   - **Titlebar**：`40px` macOS 融合透明标题栏，左侧提供侧边栏切换（收起时附带新建会话入口），右上角仅保留工作台开关。
-  - **Sidebar**：顶部并排显示 New Chat 和 Open Folder，下方提供多工作区条件化快捷切换、线程实时搜索、按时间分组的单行历史会话列表（悬停重命名/导出/删除）与底部 Settings 入口。
+  - **Sidebar**：顶部并排显示 New Chat 和 Open Folder，下方提供 **Threads / Files** 分段切换：
+    - **Threads**：按工作区分组的折叠会话列表、实时搜索、悬停重命名/导出/删除。
+    - **Files**：延迟加载的虚拟化工作区文件树，支持模糊过滤、隐藏文件开关、Git 状态标记、内联新建文件/文件夹与重命名、二次确认删除、一键 `@path` 引用/附加入聊天框，以及点击文件在右侧工作台打开语法高亮只读预览。
+    - 底部统一放置 Settings 入口。
   - **Composer**：支持多行编辑、macOS CJK IME 完整组合输入保护、`@path` 模糊文件引用与图片粘贴/拖拽，底部同一行放置 **Policy Mode**、**Model · Effort**、上下文用量环和发送按钮。模型列表优先显示当前模型和已配置的模型，可按模型或供应商搜索。权限菜单支持上下键选择、回车确认和 Esc 关闭。点击下方项目名可选择文件夹，点击分支向上弹出分支面板，可直接搜索、切换或新建本地分支。点击右下角的用量环或 Token 数值，向上展开任务、Token 分解与手动压缩。
   - **会话导航**：悬停在聊天区右侧滚动条，预览每轮提问和回复，点击刻度跳转。悬停在自己的消息上，选择 Edit 复制原文到输入框，或选择 Rewind 从该轮之前分叉并回填原文。Rewind + files 需确认后才恢复文件。
 - **统一设置中心 / Settings Center (`Cmd+,`)**：
@@ -82,9 +85,10 @@ sh desktop/scripts/bundle-macos.sh --skip-build --dmg
 | `Cmd+O` | 打开原生目录选择器切换工作区 / Open workspace folder picker |
 | `Cmd+P` | 打开模型与思考强度模糊切换器 / Open model & reasoning effort picker |
 | `Cmd+B` | 切换左侧会话与工作区侧边栏 / Toggle left sidebar |
-| `Cmd+I` | 切换右侧工作台（Changes / Git / Terminal） / Toggle right developer workbench |
+| `Cmd+Shift+E` | 打开/切换侧边栏文件管理器 / Toggle sidebar file manager |
+| `Cmd+I` | 切换右侧工作台（Changes / Git / Terminal / File Preview） / Toggle right developer workbench |
 | `Cmd+,` | 打开设置中心 / Open Settings Center |
-| `Cmd+Shift+F` | 聚焦侧边栏线程搜索框 / Focus sidebar thread search |
+| `Cmd+Shift+F` | 聚焦侧边栏搜索/过滤框 / Focus sidebar thread search or file filter |
 | `Shift+Tab` | 循环切换审批策略模式 / Cycle approval policy mode |
 | `Enter` / `Shift+Enter` | 发送消息（运行中发送 Steer 引导） / 插入换行（Send or steer / Insert newline） |
 | `Esc` | 关闭当前弹窗或取消运行中的对话轮次 / Dismiss modal or cancel active turn |

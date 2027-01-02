@@ -107,8 +107,12 @@ pub enum IconName {
     Folder,
     /// Open workspace folder.
     FolderOpen,
+    /// Create new folder.
+    FolderPlus,
     /// Generic file document.
     File,
+    /// Create new file document.
+    FilePlus,
     /// Text / markdown / `read_file` document.
     FileText,
     /// Source code file.
@@ -250,7 +254,9 @@ impl IconName {
         Self::CornerDownLeft,
         Self::Folder,
         Self::FolderOpen,
+        Self::FolderPlus,
         Self::File,
+        Self::FilePlus,
         Self::FileText,
         Self::FileCode,
         Self::FileDiff,
@@ -341,7 +347,9 @@ impl IconName {
             Self::CornerDownLeft => "icons/corner-down-left.svg",
             Self::Folder => "icons/folder.svg",
             Self::FolderOpen => "icons/folder-open.svg",
+            Self::FolderPlus => "icons/folder-plus.svg",
             Self::File => "icons/file.svg",
+            Self::FilePlus => "icons/file-plus.svg",
             Self::FileText => "icons/file-text.svg",
             Self::FileCode => "icons/file-code.svg",
             Self::FileDiff => "icons/file-diff.svg",

@@ -26,11 +26,12 @@ use medal_desktop::runtime::protocol::UiCommand;
 use medal_desktop::runtime::session_store::DesktopSessionStore;
 use medal_desktop::state::types::{
     ActiveModal, ConfirmAction, DesktopPreferences, DesktopTranscriptItem, SettingsSection,
-    ThemePreference,
+    SidebarTab, ThemePreference,
 };
 use medal_desktop::state::{AppState, WindowRegistry};
 use medal_desktop::theme::MedalTheme;
 use medal_desktop::ui::chat::ChatViewEvent;
+use medal_desktop::ui::inspector::InspectorPaneKind;
 use medal_desktop::ui::modals::ModalEvent;
 use medal_desktop::ui::shell::MainShell;
 use medal_desktop::ui::sidebar::SidebarEvent;
@@ -1313,6 +1314,133 @@ fn event_batching_applies_high_frequency_stream_burst_cleanly(cx: &mut TestAppCo
                 DesktopTranscriptItem::AssistantText { markdown, .. } if markdown == &expected
             )
         }));
+    });
+
+    shutdown_and_drain_bridges(&shell, vcx);
+}
+
+#[gpui::test]
+#[allow(clippy::too_many_lines)]
+fn sidebar_file_manager_opens_preview_mentions_in_composer_and_confirms_delete(
+    cx: &mut TestAppContext,
+) {
+    let ws = tempdir().expect("workspace tempdir");
+    let session_dir = tempdir().expect("session tempdir");
+    let session_dir_path = session_dir.path().to_path_buf();
+
+    std::fs::create_dir(ws.path().join("src")).expect("create src");
+    let sample_file = ws.path().join("src/demo.rs");
+    std::fs::write(&sample_file, "pub const VALUE: u32 = 7;\n").expect("write demo.rs");
+    let canonical_sample = std::fs::canonicalize(&sample_file).expect("canonical demo.rs");
+
+    cx.update(|cx| {
+        let _ = TokioRuntime::init_global(cx).expect("init TokioRuntime");
+    });
+
+    let (shell, vcx) = cx.add_window_view(|window, cx| {
+        MainShell::new_with_bridge_factory(
+            DesktopPreferences::default(),
+            ws.path().to_path_buf(),
+            move |rt, ws_root, resume| {
+                let launch = build_offline_launch(&ws_root, &session_dir_path, None);
+                spawn_session_bridge_with_launch(rt, launch, resume)
+            },
+            window,
+            cx,
+        )
+    });
+
+    wait_until(
+        vcx,
+        WAIT_TIMEOUT,
+        "SessionOpened for file manager e2e",
+        |vcx| {
+            shell.read_with(vcx, |s, cx| {
+                s.active_session(cx)
+                    .is_some_and(|session| session.read(cx).model.session_id.is_some())
+            })
+        },
+    );
+
+    // Switch sidebar to Files tab.
+    shell.update(vcx, |s, cx| {
+        s.app_state()
+            .update(cx, |state, cx| state.set_sidebar_tab(SidebarTab::Files, cx));
+    });
+    vcx.run_until_parked();
+
+    // Open `src/demo.rs` from sidebar -> opens inspector drawer on FilePreview tab.
+    shell.update(vcx, |s, cx| {
+        s.sidebar().update(cx, |_sidebar, cx| {
+            cx.emit(SidebarEvent::OpenFile(canonical_sample.clone()));
+        });
+    });
+    vcx.run_until_parked();
+
+    shell.read_with(vcx, |s, cx| {
+        assert!(s.app_state().read(cx).inspector_open);
+        assert_eq!(
+            s.inspector().read(cx).active_pane_kind(),
+            InspectorPaneKind::FilePreview
+        );
+    });
+
+    // Reference `src/demo.rs` in chat -> inserts `@src/demo.rs ` into composer editor.
+    shell.update(vcx, |s, cx| {
+        s.sidebar().update(cx, |_sidebar, cx| {
+            cx.emit(SidebarEvent::ReferencePathInChat {
+                path: canonical_sample.clone(),
+                relative_path: "src/demo.rs".to_owned(),
+                is_dir: false,
+            });
+        });
+    });
+    vcx.run_until_parked();
+
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(
+            s.composer().read(cx).editor().read(cx).text(),
+            "@src/demo.rs "
+        );
+    });
+
+    // Request delete from sidebar -> opens ConfirmModal(DeleteWorkspacePath).
+    shell.update(vcx, |s, cx| {
+        s.sidebar().update(cx, |_sidebar, cx| {
+            cx.emit(SidebarEvent::RequestDeletePath {
+                path: canonical_sample.clone(),
+                relative_path: "src/demo.rs".to_owned(),
+                is_dir: false,
+            });
+        });
+    });
+    vcx.run_until_parked();
+
+    shell.read_with(vcx, |s, cx| {
+        assert!(matches!(
+            s.app_state().read(cx).active_modal,
+            Some(ActiveModal::Confirm(ConfirmAction::DeleteWorkspacePath {
+                ref relative_path,
+                is_dir: false,
+                ..
+            })) if relative_path == "src/demo.rs"
+        ));
+    });
+
+    // Confirm deletion -> removes file from disk and closes its open FilePreview tab.
+    shell.update(vcx, |s, cx| {
+        s.modal_host().update(cx, |_host, cx| {
+            cx.emit(ModalEvent::DeleteWorkspacePath(canonical_sample.clone()));
+        });
+    });
+    vcx.run_until_parked();
+
+    assert!(!sample_file.exists());
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(
+            s.inspector().read(cx).active_pane_kind(),
+            InspectorPaneKind::Launcher
+        );
     });
 
     shutdown_and_drain_bridges(&shell, vcx);
