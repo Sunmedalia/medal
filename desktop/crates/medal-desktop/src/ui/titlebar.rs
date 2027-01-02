@@ -3,7 +3,7 @@
 //! inspector toggle.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, InteractiveElement as _,
@@ -15,6 +15,7 @@ use medal_protocol::{PolicyMode, ThinkingConfig, ThinkingMode};
 use crate::state::app_state::AppState;
 use crate::state::types::{InspectorTab, TabId};
 use crate::theme::MedalTheme;
+use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{BadgeTone, ButtonVariant, chrome};
 
 /// Events emitted by [`TitlebarView`] for the root workbench shell to coordinate.
@@ -39,11 +40,43 @@ struct ActiveSessionSnapshot {
     git_branch: Option<String>,
 }
 
+/// Compact fingerprint of [`AppState`] fields that affect [`TitlebarView`] rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TitlebarAppSnapshot {
+    sidebar_open: bool,
+    sidebar_width_bits: u32,
+    inspector_open: bool,
+    active_tab: Option<TabId>,
+    has_session: bool,
+    tab_workspace: Option<PathBuf>,
+    tab_branch: Option<String>,
+}
+
+impl TitlebarAppSnapshot {
+    fn capture(state: &AppState) -> Self {
+        let active_tab_entry = state.active_tab_entry();
+        Self {
+            sidebar_open: state.sidebar_open,
+            sidebar_width_bits: state.preferences.sidebar_width.to_bits(),
+            inspector_open: state.inspector_open,
+            active_tab: state.active_tab,
+            has_session: state.active_session().is_some(),
+            tab_workspace: active_tab_entry.map(|t| t.workspace_root.clone()),
+            tab_branch: active_tab_entry.and_then(|t| t.git_branch.clone()),
+        }
+    }
+}
+
 /// Custom macOS `40px` unified transparent titlebar view.
 pub struct TitlebarView {
     app_state: Entity<AppState>,
     align_with_sidebar: bool,
+    inspector_expanded: bool,
     observed_session_tab: Option<TabId>,
+    observed_header_rev: u64,
+    observed_workspace: PathBuf,
+    observed_git_branch: Option<String>,
+    last_app_snapshot: TitlebarAppSnapshot,
     _app_subscription: Subscription,
     session_subscription: Option<Subscription>,
 }
@@ -52,7 +85,9 @@ impl fmt::Debug for TitlebarView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TitlebarView")
             .field("align_with_sidebar", &self.align_with_sidebar)
+            .field("inspector_expanded", &self.inspector_expanded)
             .field("observed_session_tab", &self.observed_session_tab)
+            .field("observed_header_rev", &self.observed_header_rev)
             .finish_non_exhaustive()
     }
 }
@@ -62,19 +97,29 @@ impl EventEmitter<TitlebarEvent> for TitlebarView {}
 impl TitlebarView {
     /// Create a [`TitlebarView`] bound to `app_state`.
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let app_subscription = cx.observe(&app_state, |this, _app_state, cx| {
-            this.sync_active_session_observer(cx);
-            cx.notify();
+        let initial_snapshot = TitlebarAppSnapshot::capture(app_state.read(cx));
+        let app_subscription = cx.observe(&app_state, |this, app_state, cx| {
+            let rebound = this.sync_active_session_observer(cx);
+            let next_snapshot = TitlebarAppSnapshot::capture(app_state.read(cx));
+            if rebound || next_snapshot != this.last_app_snapshot {
+                this.last_app_snapshot = next_snapshot;
+                cx.notify();
+            }
         });
 
         let mut view = Self {
             app_state,
             align_with_sidebar: true,
+            inspector_expanded: false,
             observed_session_tab: None,
+            observed_header_rev: 0,
+            observed_workspace: PathBuf::new(),
+            observed_git_branch: None,
+            last_app_snapshot: initial_snapshot,
             _app_subscription: app_subscription,
             session_subscription: None,
         };
-        view.sync_active_session_observer(cx);
+        let _ = view.sync_active_session_observer(cx);
         view
     }
 
@@ -94,7 +139,16 @@ impl TitlebarView {
         }
     }
 
-    fn sync_active_session_observer(&mut self, cx: &mut Context<Self>) {
+    /// Inform the titlebar whether the right inspector drawer is currently expanded to full width
+    /// (suppressing the sidebar column vertical divider while the sidebar is hidden).
+    pub fn set_inspector_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if self.inspector_expanded != expanded {
+            self.inspector_expanded = expanded;
+            cx.notify();
+        }
+    }
+
+    fn sync_active_session_observer(&mut self, cx: &mut Context<Self>) -> bool {
         let (active_tab_id, active_session) = {
             let state = self.app_state.read(cx);
             (state.active_tab, state.active_session())
@@ -103,12 +157,37 @@ impl TitlebarView {
         if self.observed_session_tab == active_tab_id
             && (active_session.is_some() == self.session_subscription.is_some())
         {
-            return;
+            return false;
         }
 
         self.observed_session_tab = active_tab_id;
-        self.session_subscription =
-            active_session.map(|session| cx.observe(&session, |_this, _session, cx| cx.notify()));
+        if let Some(session) = &active_session {
+            let vm = session.read(cx);
+            self.observed_header_rev = vm.revisions().header;
+            self.observed_workspace.clone_from(&vm.model.workspace_root);
+            self.observed_git_branch.clone_from(&vm.model.git_branch);
+        } else {
+            self.observed_header_rev = 0;
+            self.observed_workspace.clear();
+            self.observed_git_branch = None;
+        }
+
+        self.session_subscription = active_session.map(|session| {
+            cx.observe(&session, |this, session, cx| {
+                let vm = session.read(cx);
+                let header_rev = vm.revisions().header;
+                let changed = header_rev != this.observed_header_rev
+                    || vm.model.workspace_root != this.observed_workspace
+                    || vm.model.git_branch != this.observed_git_branch;
+                if changed {
+                    this.observed_header_rev = header_rev;
+                    this.observed_workspace.clone_from(&vm.model.workspace_root);
+                    this.observed_git_branch.clone_from(&vm.model.git_branch);
+                    cx.notify();
+                }
+            })
+        });
+        true
     }
 
     fn read_active_snapshot(&self, cx: &Context<Self>) -> ActiveSessionSnapshot {
@@ -144,10 +223,11 @@ impl TitlebarView {
         theme: &MedalTheme,
         cx: &mut Context<Self>,
     ) -> Div {
+        let sidebar_visible = sidebar_open && !self.inspector_expanded;
         let sidebar_toggle = render_panel_toggle_button(
             "titlebar-toggle-sidebar",
             true,
-            sidebar_open,
+            sidebar_visible,
             theme,
             cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
                 cx.emit(TitlebarEvent::ToggleSidebar);
@@ -160,7 +240,7 @@ impl TitlebarView {
             .as_deref()
             .map(|branch| Self::render_git_branch_chip(branch, theme, cx));
 
-        if self.align_with_sidebar && sidebar_open {
+        if self.align_with_sidebar && sidebar_visible {
             div()
                 .flex()
                 .items_center()
@@ -197,12 +277,16 @@ impl TitlebarView {
             } else {
                 MedalTheme::space_3()
             };
-            let new_chat_btn =
-                chrome::icon_button("titlebar-new-chat", "+", ButtonVariant::Ghost, theme)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
-                        cx.emit(TitlebarEvent::NewSession);
-                    }));
+            let new_chat_btn = chrome::svg_icon_button(
+                "titlebar-new-chat",
+                IconName::Plus,
+                ButtonVariant::Ghost,
+                theme,
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                cx.emit(TitlebarEvent::NewSession);
+            }));
 
             div()
                 .flex()
@@ -266,13 +350,7 @@ impl TitlebarView {
                     .text_ellipsis()
                     .child(label),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(9.0))
-                    .text_color(theme.text_muted)
-                    .child("▾"),
-            )
+            .child(icons::icon_xs(IconName::ChevronDown, theme.text_muted))
     }
 
     fn render_git_branch_chip(
@@ -306,10 +384,7 @@ impl TitlebarView {
                 cx.emit(TitlebarEvent::OpenInspectorTab(InspectorTab::Git));
             }))
             .gap(px(5.))
-            .child(chrome::toolbar_icon(
-                chrome::ToolbarIcon::Branch,
-                theme.text_secondary,
-            ))
+            .child(icons::icon_sm(IconName::GitBranch, theme.text_secondary))
             .child(label)
     }
 
@@ -390,7 +465,7 @@ impl Render for TitlebarView {
     }
 }
 
-/// Render a sharp geometric left-sidebar or right-inspector toggle icon button.
+/// Render a crisp SVG left-sidebar or right-inspector toggle icon button.
 fn render_panel_toggle_button(
     id: &'static str,
     is_left_panel: bool,
@@ -403,11 +478,6 @@ fn render_panel_toggle_button(
     } else {
         theme.text_muted
     };
-    let pane_fill = if is_open {
-        theme.accent
-    } else {
-        theme.text_muted.opacity(0.35)
-    };
     let bg = if is_open {
         theme.bg_surface_active.opacity(0.65)
     } else {
@@ -415,27 +485,10 @@ fn render_panel_toggle_button(
     };
     let hover_bg = theme.bg_surface_hover;
     let active_bg = theme.bg_surface_active;
-
-    let inner_pane = div().w(px(4.0)).h_full().bg(pane_fill);
-    let inner_body = div().flex_1().h_full();
-
-    let mut glyph = div()
-        .flex()
-        .w(px(14.0))
-        .h(px(11.0))
-        .rounded(px(2.5))
-        .border_1()
-        .border_color(icon_color)
-        .overflow_hidden();
-
-    glyph = if is_left_panel {
-        glyph
-            .child(inner_pane.border_r_1().border_color(icon_color))
-            .child(inner_body)
+    let icon_name = if is_left_panel {
+        IconName::PanelLeft
     } else {
-        glyph
-            .child(inner_body)
-            .child(inner_pane.border_l_1().border_color(icon_color))
+        IconName::PanelRight
     };
 
     div()
@@ -452,12 +505,12 @@ fn render_panel_toggle_button(
         .active(move |s| s.bg(active_bg))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
-        .child(glyph)
+        .child(icons::icon(icon_name, px(15.0), icon_color))
 }
 
-/// Small geometric folder mark drawn purely with GPUI primitives (no icon font dependency).
+/// Small crisp vector folder icon backed by [`crate::assets::MedalAssets`].
 pub(crate) fn render_folder_glyph(theme: &MedalTheme) -> impl IntoElement {
-    chrome::toolbar_icon(chrome::ToolbarIcon::Folder, theme.text_secondary)
+    icons::icon_sm(IconName::Folder, theme.text_secondary)
 }
 
 /// Human-readable short pill label for a [`PolicyMode`].
@@ -677,7 +730,7 @@ mod tests {
         cx.update(|cx| cx.set_global(MedalTheme::dark()));
         let app_state = cx.update(|cx| AppState::create(DesktopPreferences::default(), cx));
 
-        let (_titlebar, cx) =
+        let (titlebar, cx) =
             cx.add_window_view(|_window, cx| TitlebarView::new(app_state.clone(), cx));
         cx.run_until_parked();
 
@@ -694,8 +747,26 @@ mod tests {
         session.update(cx, |vm, cx| {
             vm.model.provider_ready = false;
             vm.model.git_branch = Some("main".to_owned());
+            vm.model.revisions.bump_header();
             cx.notify();
         });
         cx.run_until_parked();
+
+        // Streaming-only revision bumps must not advance the titlebar's observed header revision.
+        let rev_before = titlebar.read_with(cx, |tb, _| tb.observed_header_rev);
+        session.update(cx, |vm, cx| {
+            vm.model.revisions.bump_streaming();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            titlebar.read_with(cx, |tb, _| tb.observed_header_rev),
+            rev_before
+        );
+
+        // Inspector expanded state suppresses sidebar alignment cleanly.
+        titlebar.update(cx, |tb, cx| tb.set_inspector_expanded(true, cx));
+        cx.run_until_parked();
+        assert!(titlebar.read_with(cx, |tb, _| tb.inspector_expanded));
     }
 }
