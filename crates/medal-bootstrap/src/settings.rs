@@ -485,6 +485,27 @@ pub async fn set_default_approver(
     name: &str,
     profile: Option<Reviewer>,
 ) -> Result<(), CliError> {
+    apply_approver(wired, cfg, catalog, Some(store), name, profile).await
+}
+
+/// Change the current session's approver without modifying the saved default.
+pub async fn set_session_approver(
+    wired: &mut WiredSession,
+    cfg: &mut ResolvedConfig,
+    catalog: &ModelCatalog,
+    name: &str,
+) -> Result<(), CliError> {
+    apply_approver(wired, cfg, catalog, None, name, None).await
+}
+
+async fn apply_approver(
+    wired: &mut WiredSession,
+    cfg: &mut ResolvedConfig,
+    catalog: &ModelCatalog,
+    store: Option<&mut ConfigStore<'_>>,
+    name: &str,
+    profile: Option<Reviewer>,
+) -> Result<(), CliError> {
     let revision = wired.sync_live_settings(cfg).await?;
     let mut next = cfg.clone();
     name.clone_into(&mut next.approval.provider);
@@ -492,16 +513,16 @@ pub async fn set_default_approver(
         next.approval.providers.insert(name.into(), choice.clone());
     }
     let router = crate::reviewer::build(&next, Some(catalog), name)?;
-    let (saved, write) = if next.ephemeral {
-        (None, None)
-    } else {
+    let (saved, write) = if let Some(store) = store.filter(|_| !next.ephemeral) {
         let (_, edit) = store.writable_edit(cfg)?;
         let (saved, write) = edit.stage(|_, raw| {
             let body = render_approver_config(raw, name, profile.as_ref(), true)?;
             let parsed = toml::from_str(&body).map_err(|e| CliError::Parse(e.to_string()))?;
             Ok((body, parsed))
         })?;
-        (Some(saved), Some(write))
+        (Some((store, saved)), Some(write))
+    } else {
+        (None, None)
     };
     let receipt = wired
         .handle
@@ -510,7 +531,7 @@ pub async fn set_default_approver(
     wired.acknowledge_adapters(receipt.revision);
     cfg.approval = next.approval;
     cfg.explicit_cli_approver = None;
-    if let Some(saved) = saved {
+    if let Some((store, saved)) = saved {
         store.store_saved(cfg, saved);
     }
     Ok(())

@@ -446,6 +446,33 @@ impl SessionController {
         Ok(msg)
     }
 
+    pub(super) async fn session_approver<S: CommandSink>(
+        &mut self,
+        name: Option<&str>,
+        renderer: &mut S,
+    ) -> Result<(), CliError> {
+        if let Some(name) = name {
+            medal_bootstrap::settings::set_session_approver(
+                &mut self.wired,
+                &mut self.cfg,
+                &self.catalog,
+                name,
+            )
+            .await?;
+            self.policy_mode = self.cfg.policy_mode;
+        }
+        let settings = &self.cfg.approval;
+        let names = std::iter::once("human")
+            .chain(settings.providers.keys().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(", ");
+        renderer.write_notice(&format!(
+            "Approver: {} · timeout {}s · available: {names} (tip: /approver test <name>)",
+            settings.provider, settings.timeout_secs
+        ))?;
+        Ok(())
+    }
+
     pub(crate) async fn set_default_approver(
         &mut self,
         name: &str,
@@ -465,6 +492,8 @@ impl SessionController {
             name,
             profile,
         )
-        .await
+        .await?;
+        self.policy_mode = self.cfg.policy_mode;
+        Ok(())
     }
 }

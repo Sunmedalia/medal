@@ -1299,6 +1299,13 @@ async fn lost_reconfigure_ack_activates_editor_protection_and_requires_recovery(
     drop(request);
     assert!(tracker.require_read_before_edit());
     assert!(ctrl.reconfigure_live(ctrl.cfg.clone()).await.is_err());
+    let committed = handle.runtime_state().revision;
+    let mut sink = TerminalRenderer::new(Vec::new(), Theme::new(false), None);
+    for (name, arg) in [("effort", "off"), ("approver", "human")] {
+        let err = ctrl.execute_slash(name, arg, &mut sink).await.unwrap_err();
+        assert!(err.to_string().contains("without acknowledgement"));
+        assert_eq!(handle.runtime_state().revision, committed);
+    }
     assert!(tracker.require_read_before_edit());
     ctrl.reload_from_disk(None).await?;
     assert!(ctrl.cfg.strict_read_before_edit);
@@ -1367,6 +1374,26 @@ async fn selecting_a_model_preserves_an_independent_live_mode_change() -> TestRe
     assert_eq!(ctrl.wired.handle.policy_mode().await?, PolicyMode::Plan);
     assert_eq!(ctrl.cfg.policy_mode, PolicyMode::Plan);
     assert_eq!(ctrl.policy_mode, PolicyMode::Plan);
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn slash_approver_acknowledges_session_only_change_before_next_edit() -> TestResult {
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
+    let mut sink = TerminalRenderer::new(Vec::new(), Theme::new(false), None);
+    let before = ctrl.wired.checked_runtime()?.revision;
+    ctrl.execute_slash("approver", "human", &mut sink).await?;
+    let after = ctrl.wired.checked_runtime()?;
+    assert_ne!(after.adapters, before);
+    ctrl.execute_slash("effort", "off", &mut sink).await?;
+    assert_eq!(ctrl.cfg.thinking, medal_core::ThinkingConfig::disabled());
+    assert_eq!(ctrl.wired.checked_runtime()?.adapters, after.adapters);
+    assert!(!root.path().join("config.toml").exists());
+    ctrl.set_policy_mode_live(PolicyMode::Plan, &mut sink)
+        .await?;
+    assert_eq!(ctrl.wired.handle.policy_mode().await?, PolicyMode::Plan);
     ctrl.wired.shutdown().await;
     Ok(())
 }

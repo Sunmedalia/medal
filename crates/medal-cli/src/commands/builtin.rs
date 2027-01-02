@@ -65,10 +65,7 @@ pub async fn execute_builtin<S: CommandSink>(
         "settings" => Ok(CommandAction::OpenSettings),
         "fullscreen" => settings::handle_fullscreen_cmd(trimmed_opt.as_deref()),
         "statusbar" => settings::handle_statusbar_cmd(trimmed_opt.as_deref(), ctx),
-        "effort" => {
-            settings::handle_effort_cmd(trimmed_opt.as_deref(), ctx).await?;
-            Ok(CommandAction::Continue)
-        }
+        "effort" => settings::handle_effort_cmd(trimmed_opt.as_deref(), ctx).await,
         "mode" => settings::handle_mode_cmd(trimmed_opt.as_deref(), ctx),
         "yolo" => settings::handle_yolo_cmd(trimmed_opt.as_deref()),
         "plan" => settings::handle_plan_cmd(trimmed_opt.as_deref(), ctx),

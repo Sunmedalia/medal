@@ -333,6 +333,14 @@ impl SessionController {
                 renderer.write_notice(&summary)?;
                 Ok(CommandAction::Continue)
             }
+            CommandAction::SetThinking(thinking) => {
+                self.set_thinking_live(thinking, renderer).await?;
+                Ok(CommandAction::Continue)
+            }
+            CommandAction::Approver(name) => {
+                self.session_approver(name.as_deref(), renderer).await?;
+                Ok(CommandAction::Continue)
+            }
             CommandAction::SetPolicyMode(target) => {
                 if target == PolicyMode::Yolo && !self.yolo_confirmed {
                     self.validate_can_enable_yolo()?;

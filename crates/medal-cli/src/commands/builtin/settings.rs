@@ -76,7 +76,7 @@ pub(super) async fn handle_model_cmd<S: CommandSink>(
 pub(super) async fn handle_effort_cmd<S: CommandSink>(
     arg: Option<&str>,
     ctx: &mut CommandExecContext<'_, S>,
-) -> Result<(), CliError> {
+) -> Result<CommandAction, CliError> {
     let Some(raw) = arg else {
         let snap = ctx.handle.status().await?;
         let desc = snap
@@ -86,11 +86,9 @@ pub(super) async fn handle_effort_cmd<S: CommandSink>(
         ctx.renderer.write_notice(&format!(
             "current thinking effort: {desc} (options: low | medium | high | xhigh | max | off)"
         ))?;
-        return Ok(());
+        return Ok(CommandAction::Continue);
     };
-    let thinking = parse_thinking_spec(raw)?;
-    let event = medal_app::apply_thinking(ctx.handle, thinking, &mut ctx.cfg.thinking).await?;
-    ctx.renderer.render_event(&event)
+    Ok(CommandAction::SetThinking(parse_thinking_spec(raw)?))
 }
 
 pub(super) fn handle_mode_cmd<S: CommandSink>(
@@ -747,21 +745,8 @@ pub(super) async fn handle_approver<S: CommandSink>(
                 .write_notice(&format!("Approver test '{target}' · {summary}"))?;
             return Ok(CommandAction::Continue);
         }
-        let reviewer = crate::reviewer::build(ctx.cfg, Some(ctx.catalog), raw)?;
-        ctx.handle.set_reviewer(reviewer).await?;
-        raw.clone_into(&mut ctx.cfg.approval.provider);
-        ctx.cfg.explicit_cli_approver = None;
     }
-    let settings = &ctx.cfg.approval;
-    let names = std::iter::once("human")
-        .chain(settings.providers.keys().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(", ");
-    ctx.renderer.write_notice(&format!(
-        "Approver: {} · timeout {}s · available: {names} (tip: /approver test <name>)",
-        settings.provider, settings.timeout_secs
-    ))?;
-    Ok(CommandAction::Continue)
+    Ok(CommandAction::Approver(arg.map(str::to_owned)))
 }
 
 pub(super) async fn show_approvals<S: CommandSink>(
