@@ -639,13 +639,11 @@ pub(super) struct Terminal {
     shared_title: Arc<Mutex<Option<String>>>,
     title_dirty: Arc<AtomicBool>,
     cached_title: Option<String>,
-    cached_scroll_offset: usize,
     visible: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
     awaiting_frame: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     wakeup_tx: async_channel::Sender<()>,
-    owner: gpui::WeakEntity<super::InspectorView>,
     focus: FocusHandle,
     origin: Point<Pixels>,
     width: Pixels,
@@ -771,7 +769,7 @@ impl Terminal {
 
         spawn_vt_parser_thread(output, Arc::clone(&term), sync, wakeup_tx.clone());
 
-        let pump_task = Self::spawn_pump_task(wakeup_rx, pump_sync, owner.clone(), cx);
+        let pump_task = Self::spawn_pump_task(wakeup_rx, pump_sync, owner, cx);
 
         Self {
             shell,
@@ -779,13 +777,11 @@ impl Terminal {
             shared_title,
             title_dirty,
             cached_title: None,
-            cached_scroll_offset: 0,
             visible,
             dirty,
             awaiting_frame,
             stop_flag,
             wakeup_tx,
-            owner,
             focus: cx.focus_handle(),
             origin: Point::default(),
             width: px(8.0),
@@ -871,18 +867,6 @@ impl Terminal {
         guard.grid.grid_mut().clear_history();
     }
 
-    /// Terminate the running shell process while keeping the exited surface visible for inspection.
-    #[allow(dead_code)]
-    pub(super) fn kill(&mut self, cx: &mut Context<Self>) {
-        self.stop_flag.store(true, Ordering::Release);
-        self.pump_task = None;
-        self.resize_task = None;
-        self.shell.reap();
-        self.exited = true;
-        cx.notify();
-        self.notify_owner(cx);
-    }
-
     /// Clear the visible viewport, scrollback history, and any active text selection (`Cmd+K`).
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
         {
@@ -893,10 +877,8 @@ impl Terminal {
             guard.grid.selection = None;
         }
         self.pending_click_selection = None;
-        self.cached_scroll_offset = 0;
         self.row_cache.clear();
         cx.notify();
-        self.notify_owner(cx);
     }
 
     /// Toggle whether the terminal is currently visible on screen.
@@ -929,37 +911,7 @@ impl Terminal {
         self.cached_title.as_deref()
     }
 
-    /// Number of scrollback lines scrolled above the live bottom of the terminal.
-    #[allow(dead_code)]
-    pub(super) const fn scroll_offset(&self) -> usize {
-        self.cached_scroll_offset
-    }
-
-    /// Jump scrollback back to the live bottom and notify both terminal and inspector header.
-    #[allow(dead_code)]
-    pub(super) fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
-        let changed = {
-            let mut guard = self.term.lock().unwrap_or_else(PoisonError::into_inner);
-            let before = guard.grid.grid().display_offset();
-            guard.grid.scroll_display(Scroll::Bottom);
-            before != 0
-        };
-        if changed || self.cached_scroll_offset != 0 {
-            self.cached_scroll_offset = 0;
-            cx.notify();
-            self.notify_owner(cx);
-        }
-    }
-
-    fn notify_owner(&self, cx: &mut Context<Self>) {
-        let owner = self.owner.clone();
-        cx.defer(move |cx| {
-            let _ = owner.update(cx, |_, cx| cx.notify());
-        });
-    }
-
     fn sync_header_meta(&mut self) -> bool {
-        let mut changed = false;
         if self.title_dirty.swap(false, Ordering::AcqRel) {
             let next = self
                 .shared_title
@@ -968,21 +920,10 @@ impl Terminal {
                 .clone();
             if self.cached_title != next {
                 self.cached_title = next;
-                changed = true;
+                return true;
             }
         }
-        let offset = self
-            .term
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .grid
-            .grid()
-            .display_offset();
-        if self.cached_scroll_offset != offset {
-            self.cached_scroll_offset = offset;
-            changed = true;
-        }
-        changed
+        false
     }
 
     /// Send raw protocol bytes (mouse/wheel/focus reports) without disturbing scrollback/selection.
@@ -992,31 +933,20 @@ impl Terminal {
 
     /// Send interactive user input, snapping scrollback to bottom and clearing selection.
     fn send_user_input(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
-        let scroll_changed = {
+        {
             let mut guard = self.term.lock().unwrap_or_else(PoisonError::into_inner);
-            let before = guard.grid.grid().display_offset();
             guard.grid.scroll_display(Scroll::Bottom);
             guard.grid.selection = None;
-            before != 0
-        };
+        }
         self.pending_click_selection = None;
         let _ = self.shell.input.send(data);
-        if scroll_changed || self.cached_scroll_offset != 0 {
-            self.cached_scroll_offset = 0;
-            self.notify_owner(cx);
-        }
         cx.notify();
     }
 
     fn scroll_local(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
-        let offset = {
+        {
             let mut guard = self.term.lock().unwrap_or_else(PoisonError::into_inner);
             guard.grid.scroll_display(scroll);
-            guard.grid.grid().display_offset()
-        };
-        if self.cached_scroll_offset != offset {
-            self.cached_scroll_offset = offset;
-            self.notify_owner(cx);
         }
         cx.notify();
     }
@@ -1345,7 +1275,7 @@ impl Terminal {
 
         // Snapshot dirty row plans under a brief lock so CoreText shaping and GPU painting never
         // contend with the off-thread VT parser.
-        let (screen_lines, display_offset, dirty_plans, cursor_overlay, preedit_cursor_pos) = {
+        let (screen_lines, dirty_plans, cursor_overlay, preedit_cursor_pos) = {
             let guard = self.term.lock().unwrap_or_else(PoisonError::into_inner);
             let term = &guard.grid;
             let cols = term.columns();
@@ -1600,7 +1530,6 @@ impl Terminal {
 
             (
                 screen_lines,
-                display_offset,
                 dirty_plans,
                 cursor_overlay,
                 preedit_cursor_pos,
@@ -1766,10 +1695,6 @@ impl Terminal {
             let _ = line.paint(preedit_origin, line_h, window, cx);
         }
 
-        if self.cached_scroll_offset != display_offset {
-            self.cached_scroll_offset = display_offset;
-            self.notify_owner(cx);
-        }
         self.awaiting_frame.store(false, Ordering::Release);
         if self.dirty.load(Ordering::Acquire) && self.visible.load(Ordering::Acquire) {
             let _ = self.wakeup_tx.try_send(());

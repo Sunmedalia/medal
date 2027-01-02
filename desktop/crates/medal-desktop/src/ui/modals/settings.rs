@@ -783,6 +783,58 @@ impl EnabledModelFilter {
     }
 }
 
+fn infer_custom_model_provider(model_id: &str) -> &'static str {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.starts_with("claude") || lower.starts_with("opus") || lower.starts_with("sonnet") {
+        "anthropic"
+    } else if lower.starts_with("gpt-") || lower.starts_with("o3") || lower.starts_with("o4") {
+        "openai"
+    } else if lower.contains("deepseek") {
+        "deepseek"
+    } else if lower.starts_with("gemini") {
+        "google"
+    } else {
+        "openai-compatible"
+    }
+}
+
+/// Resolve `(qualified_id, provider_id, model_id)` for a custom `[models.<id>]` entry using the
+/// same precedence and provider-inference rules as `medal_bootstrap::config::build_effective_catalog_entry`.
+fn canonical_custom_model_id(
+    id: &str,
+    provider: Option<&str>,
+    catalog: &[CatalogModelChoice],
+) -> (String, String, String) {
+    let trimmed_id = id.trim();
+    if let Some(explicit_provider) = provider
+        .map(normalize_provider_id)
+        .filter(|p| !p.is_empty())
+    {
+        return (
+            format!("{explicit_provider}/{trimmed_id}"),
+            explicit_provider,
+            trimmed_id.to_owned(),
+        );
+    }
+    if let Some(choice) = catalog
+        .iter()
+        .find(|c| c.qualified_id() == trimmed_id)
+        .or_else(|| catalog.iter().find(|c| c.model_id == trimmed_id))
+    {
+        return (
+            choice.qualified_id(),
+            choice.provider_id.clone(),
+            choice.model_id.clone(),
+        );
+    }
+    let inferred = infer_custom_model_provider(trimmed_id).to_owned();
+    (
+        format!("{inferred}/{trimmed_id}"),
+        inferred,
+        trimmed_id.to_owned(),
+    )
+}
+
 #[derive(Debug, Clone)]
 enum EnabledModelEntry {
     Catalog(usize),
@@ -883,7 +935,7 @@ pub struct SettingsModal {
     cached_enabled_catalog: Arc<Vec<CatalogModelChoice>>,
     cached_enabled_query: String,
     cached_enabled_filter: EnabledModelFilter,
-    cached_enabled_custom_count: usize,
+    cached_enabled_config_rev: u64,
     cached_enabled_prefs_rev: u64,
     cached_enabled_entries: Vec<EnabledModelEntry>,
     enabled_models_cache_ready: bool,
@@ -1076,7 +1128,7 @@ impl SettingsModal {
             cached_enabled_catalog: Arc::new(Vec::new()),
             cached_enabled_query: String::new(),
             cached_enabled_filter: EnabledModelFilter::All,
-            cached_enabled_custom_count: 0,
+            cached_enabled_config_rev: 0,
             cached_enabled_prefs_rev: 0,
             cached_enabled_entries: Vec::new(),
             enabled_models_cache_ready: false,
@@ -1979,6 +2031,7 @@ impl SettingsModal {
             let state = self.app_state.read(cx);
             (state.preferences.enabled_models.clone(), state.prefs_rev)
         };
+        let config_rev = self.session.read(cx).revisions().config;
         let custom_models: Vec<(String, CustomModelConfig)> =
             self.config_snapshot(cx).map_or_else(Vec::new, |snap| {
                 snap.custom_models
@@ -1986,14 +2039,13 @@ impl SettingsModal {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
             });
-        let custom_count = custom_models.len();
 
         let filter_depends_on_prefs = self.enabled_models_filter == EnabledModelFilter::Enabled;
         let is_valid = self.enabled_models_cache_ready
             && Arc::ptr_eq(&self.cached_enabled_catalog, &catalog)
             && self.cached_enabled_query == self.enabled_models_query
             && self.cached_enabled_filter == self.enabled_models_filter
-            && self.cached_enabled_custom_count == custom_count
+            && self.cached_enabled_config_rev == config_rev
             && (!filter_depends_on_prefs || self.cached_enabled_prefs_rev == prefs_rev);
         if is_valid {
             return;
@@ -2042,16 +2094,8 @@ impl SettingsModal {
         };
 
         for (id, cfg) in &custom_models {
-            let provider_id = cfg
-                .provider
-                .clone()
-                .filter(|p| !p.trim().is_empty())
-                .unwrap_or_else(|| "custom".to_owned());
-            let qualified_id = if id.contains('/') && cfg.provider.is_none() {
-                id.clone()
-            } else {
-                format!("{provider_id}/{id}")
-            };
+            let (qualified_id, provider_id, model_id) =
+                canonical_custom_model_id(id, cfg.provider.as_deref(), &catalog);
             if !seen_qualified.insert(qualified_id.clone()) {
                 continue;
             }
@@ -2064,7 +2108,7 @@ impl SettingsModal {
                 extras.push(EnabledModelEntry::Extra {
                     qualified_id,
                     provider_id,
-                    model_id: id.clone(),
+                    model_id,
                     context_window: cfg.context_window,
                     supports_thinking: cfg.supports_thinking.unwrap_or(false),
                     auth_ready: true,
@@ -2079,7 +2123,7 @@ impl SettingsModal {
             if matches_tokens(enabled_id) {
                 let (provider_id, model_id) = enabled_id
                     .split_once('/')
-                    .map_or_else(|| ("custom", enabled_id.as_str()), |(p, m)| (p, m));
+                    .unwrap_or(("custom", enabled_id.as_str()));
                 extras.push(EnabledModelEntry::Extra {
                     qualified_id: enabled_id.clone(),
                     provider_id: provider_id.to_owned(),
@@ -2099,7 +2143,7 @@ impl SettingsModal {
         self.cached_enabled_query
             .clone_from(&self.enabled_models_query);
         self.cached_enabled_filter = self.enabled_models_filter;
-        self.cached_enabled_custom_count = custom_count;
+        self.cached_enabled_config_rev = config_rev;
         self.cached_enabled_prefs_rev = prefs_rev;
         self.cached_enabled_entries = entries;
         self.enabled_models_cache_ready = true;
@@ -2269,26 +2313,28 @@ impl SettingsModal {
 
         match build_custom_model_config(&draft, existing.as_ref()) {
             Ok((id, config)) => {
-                let renamed_from = self
-                    .editing_custom_model_id
-                    .take()
-                    .filter(|old_id| old_id != &id);
-                let provider_for_enable = config
-                    .provider
-                    .as_deref()
-                    .map(normalize_provider_id)
-                    .filter(|s| !s.is_empty());
-                let enabled_spec = provider_for_enable
-                    .as_deref()
-                    .map_or_else(|| id.clone(), |p| format!("{p}/{id}"));
-                let old_enabled_spec = renamed_from.as_deref().map(|old| {
-                    provider_for_enable
-                        .as_deref()
-                        .map_or_else(|| old.to_owned(), |p| format!("{p}/{old}"))
+                let previous_id = self.editing_custom_model_id.take();
+                let renamed_from = previous_id.clone().filter(|old_id| old_id != &id);
+                let catalog = self.catalog_models_arc(cx);
+                let (enabled_spec, _, _) =
+                    canonical_custom_model_id(&id, config.provider.as_deref(), &catalog);
+                let old_id_for_cleanup = previous_id.as_deref().unwrap_or(id.as_str());
+                let old_enabled_spec = existing.as_ref().map(|prev| {
+                    canonical_custom_model_id(
+                        old_id_for_cleanup,
+                        prev.provider.as_deref(),
+                        &catalog,
+                    )
+                    .0
                 });
                 self.app_state.update(cx, |state, cx| {
-                    if let Some(old_spec) = old_enabled_spec.as_deref() {
+                    if let Some(old_spec) = old_enabled_spec.as_deref()
+                        && old_spec != enabled_spec
+                    {
                         state.set_model_enabled(old_spec, false, cx);
+                    }
+                    if old_id_for_cleanup != enabled_spec {
+                        state.set_model_enabled(old_id_for_cleanup, false, cx);
                     }
                     state.set_model_enabled(&enabled_spec, true, cx);
                 });
@@ -2315,6 +2361,19 @@ impl SettingsModal {
         if self.editing_custom_model_id.as_deref() == Some(id.as_str()) {
             self.clear_custom_model_form(cx);
         }
+        let catalog = self.catalog_models_arc(cx);
+        let existing_provider = self
+            .config_snapshot(cx)
+            .and_then(|snap| snap.custom_models.get(&id))
+            .and_then(|cfg| cfg.provider.clone());
+        let (canonical_spec, _, _) =
+            canonical_custom_model_id(&id, existing_provider.as_deref(), &catalog);
+        self.app_state.update(cx, |state, cx| {
+            state.set_model_enabled(&canonical_spec, false, cx);
+            if id != canonical_spec {
+                state.set_model_enabled(&id, false, cx);
+            }
+        });
         self.feedback = Some((format!("Removed custom model '{id}'."), false));
         self.send_settings_command(UiCommand::RemoveCustomModel { id }, cx);
         cx.notify();
@@ -6678,7 +6737,7 @@ mod tests {
             m.include_dev_caches = true;
             m.remove_writable_path(0, cx);
             assert!(m.sandbox_dirty);
-            assert!(m.session_writable_paths.is_empty());
+            assert_eq!(m.session_writable_paths, Vec::<String>::new());
         });
 
         // Simulate a live ConfigSnapshot arriving (e.g. after toggling .git write) that still
@@ -6693,7 +6752,7 @@ mod tests {
         modal.read_with(vcx, |m, _| {
             assert!(m.sandbox_dirty);
             assert!(m.include_dev_caches);
-            assert!(m.session_writable_paths.is_empty());
+            assert_eq!(m.session_writable_paths, Vec::<String>::new());
         });
 
         // Saving sandbox defaults clears dirty state so the persisted snapshot syncs cleanly.
@@ -6886,5 +6945,149 @@ mod tests {
             outer_after_list_scroll, outer_after_outer_scroll,
             "scrolling inside enabled models list must not simultaneously scroll outer Settings"
         );
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn custom_model_without_provider_auto_enables_canonically_and_cleans_up_on_edit_and_delete(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::runtime::protocol::BridgeEvent;
+        use crate::state::types::{DesktopPreferences, TabId};
+
+        let app_state = cx.update(|cx| {
+            cx.set_global(MedalTheme::dark());
+            AppState::create(DesktopPreferences::default(), cx)
+        });
+        let session = cx.update(|cx| {
+            SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/medal-custom-ids"), cx)
+        });
+        let mut snap = sample_config_snapshot();
+        snap.custom_models.clear();
+        session.update(cx, |vm, cx| {
+            let _ = vm.apply_event(BridgeEvent::ConfigSnapshot(Box::new(snap)), cx);
+        });
+
+        let app_clone = app_state.clone();
+        let session_clone = session.clone();
+        let (modal, vcx) = cx.add_window_view(|_window, cx| {
+            SettingsModal::new_for_section(
+                app_clone,
+                session_clone,
+                SettingsSection::Models,
+                None,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        // Save a custom model with NO explicit provider: must auto-enable as
+        // `openai-compatible/my-local-llama` matching `build_effective_catalog_entry`.
+        modal.update(vcx, |m, cx| {
+            let ed = m.models_editors.as_ref().expect("models editors");
+            ed.custom_model_id_editor
+                .update(cx, |e, cx| e.set_text("my-local-llama", cx));
+            ed.custom_model_provider_editor
+                .update(cx, TextEditor::clear);
+            m.save_custom_model(cx);
+        });
+        vcx.run_until_parked();
+
+        app_state.read_with(vcx, |s, _| {
+            assert_eq!(
+                s.preferences.enabled_models,
+                vec!["openai-compatible/my-local-llama".to_owned()]
+            );
+        });
+
+        // Simulate backend inserting the catalog entry + config snapshot: Enabled Models cache
+        // must contain ONLY ONE row for `openai-compatible/my-local-llama` (no duplicates!).
+        let mut updated_snap = sample_config_snapshot();
+        updated_snap.custom_models.clear();
+        updated_snap.custom_models.insert(
+            "my-local-llama".to_owned(),
+            CustomModelConfig {
+                provider: None,
+                ..CustomModelConfig::default()
+            },
+        );
+        app_state.update(vcx, |state, cx| {
+            state.set_catalog(
+                vec![CatalogModelChoice {
+                    provider_id: "openai-compatible".to_owned(),
+                    model_id: "my-local-llama".to_owned(),
+                    display_name: "my-local-llama".to_owned(),
+                    protocol: WireProtocol::OpenAiChat,
+                    context_window: 128_000,
+                    max_output_tokens: 8_192,
+                    supports_thinking: false,
+                    pricing: None,
+                    auth_ready: true,
+                    auth_tag: None,
+                }],
+                Vec::new(),
+                Vec::new(),
+                cx,
+            );
+        });
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(BridgeEvent::ConfigSnapshot(Box::new(updated_snap)), cx);
+        });
+        vcx.run_until_parked();
+
+        modal.read_with(vcx, |m, _| {
+            assert_eq!(m.cached_enabled_entries.len(), 1);
+            assert!(matches!(
+                m.cached_enabled_entries[0],
+                EnabledModelEntry::Catalog(0)
+            ));
+        });
+
+        // Editing the model's provider from None -> "ollama" disables the old canonical ID and
+        // enables `ollama/my-local-llama`.
+        modal.update(vcx, |m, cx| {
+            m.load_custom_model_for_edit(
+                "my-local-llama".to_owned(),
+                &CustomModelConfig::default(),
+                cx,
+            );
+            let ed = m.models_editors.as_ref().expect("models editors");
+            ed.custom_model_provider_editor
+                .update(cx, |e, cx| e.set_text("ollama", cx));
+            m.save_custom_model(cx);
+        });
+        vcx.run_until_parked();
+
+        app_state.read_with(vcx, |s, _| {
+            assert_eq!(
+                s.preferences.enabled_models,
+                vec!["ollama/my-local-llama".to_owned()]
+            );
+        });
+
+        // Update snapshot to reflect provider = "ollama", then delete the custom model:
+        // `enabled_models` must be cleaned up with zero ghost entries left behind.
+        let mut ollama_snap = sample_config_snapshot();
+        ollama_snap.custom_models.clear();
+        ollama_snap.custom_models.insert(
+            "my-local-llama".to_owned(),
+            CustomModelConfig {
+                provider: Some("ollama".to_owned()),
+                ..CustomModelConfig::default()
+            },
+        );
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(BridgeEvent::ConfigSnapshot(Box::new(ollama_snap)), cx);
+        });
+        vcx.run_until_parked();
+
+        modal.update(vcx, |m, cx| {
+            m.remove_custom_model("my-local-llama".to_owned(), cx);
+        });
+        vcx.run_until_parked();
+
+        app_state.read_with(vcx, |s, _| {
+            assert_eq!(s.preferences.enabled_models, Vec::<String>::new());
+        });
     }
 }

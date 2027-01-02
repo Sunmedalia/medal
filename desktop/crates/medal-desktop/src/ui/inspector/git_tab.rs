@@ -2450,7 +2450,7 @@ mod tests {
     use std::path::PathBuf;
     use std::rc::Rc;
 
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui::TestAppContext;
 
     use super::*;
     use crate::runtime::protocol::{BridgeEvent, UiCommand};

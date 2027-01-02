@@ -1467,8 +1467,7 @@ impl Element for SelectableText {
         let hovering_link = !self.link_ranges.is_empty()
             && text_layout
                 .index_for_position(window.mouse_position())
-                .ok()
-                .is_some_and(|ix| self.link_ranges.iter().any(|r| r.contains(&ix)));
+                .is_ok_and(|ix| self.link_ranges.iter().any(|r| r.contains(&ix)));
         if hovering_link {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         } else {

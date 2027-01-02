@@ -271,6 +271,10 @@ pub struct SessionModel {
     pub bg_job_output: Option<(String, String, String)>,
     /// Diagnostic message if the target session is locked by another process (`SessionBusy`).
     pub session_busy_error: Option<String>,
+    /// Most recent configuration/control error (`BridgeEvent::ConfigError`).
+    pub config_error: Option<String>,
+    /// Monotonic sequence number for [`Self::config_error`] updates.
+    pub config_error_seq: u64,
     /// Most recent error message surfaced in this session.
     pub last_error: Option<String>,
     /// Whether the underlying `SessionBridge` actor has terminated.
@@ -351,6 +355,8 @@ impl SessionModel {
             bg_jobs: Vec::new(),
             bg_job_output: None,
             session_busy_error: None,
+            config_error: None,
+            config_error_seq: 0,
             last_error: None,
             bridge_closed: false,
         }
@@ -514,6 +520,7 @@ impl SessionModel {
         if text.trim().is_empty() && attachments.is_empty() {
             return effects;
         }
+        self.config_error = None;
         if self.title.is_none() {
             let preview = collapse_whitespace_preview(&text, 60);
             if !preview.is_empty() {
@@ -993,9 +1000,11 @@ pub fn apply_bridge_event_at(
         } => {
             model.provider_ready = provider_ready;
             model.auth_status_message = Some(message);
+            model.config_error = None;
             model.revisions.bump_modals();
             model.revisions.bump_config();
             model.revisions.bump_header();
+            model.revisions.bump_composer();
             model.revisions.bump_sidebar_meta();
             effects.tab_meta_changed = true;
         }
@@ -1210,9 +1219,12 @@ pub fn apply_bridge_event_at(
             effects.tab_meta_changed = true;
         }
         BridgeEvent::ConfigError(text) => {
-            model.last_error = Some(text);
+            model.last_error = Some(text.clone());
             model.error_seq = model.error_seq.wrapping_add(1);
+            model.config_error = Some(text);
+            model.config_error_seq = model.config_error_seq.wrapping_add(1);
             model.revisions.bump_modals();
+            model.revisions.bump_composer();
         }
         BridgeEvent::Notice { text, is_error } => {
             if is_error {
@@ -1372,6 +1384,7 @@ fn on_session_opened(
     model.bg_jobs.clear();
     model.bg_job_output = None;
     model.session_busy_error = None;
+    model.config_error = None;
     model.last_error = None;
     model.bridge_closed = false;
     model.revisions.bump_all();
@@ -1683,6 +1696,7 @@ fn apply_agent_event(
         }
         AgentEvent::PolicyModeChanged { current, .. } => {
             model.policy_mode = current;
+            model.config_error = None;
             model.revisions.bump_header();
             model.revisions.bump_composer();
             model.revisions.bump_changes();
@@ -1690,12 +1704,14 @@ fn apply_agent_event(
         }
         AgentEvent::ThinkingChanged { thinking } => {
             model.thinking = thinking;
+            model.config_error = None;
             model.revisions.bump_header();
             model.revisions.bump_composer();
             model.revisions.bump_modals();
             effects.tab_meta_changed = true;
         }
         AgentEvent::ModelChanged { previous, current } => {
+            model.config_error = None;
             if previous != current {
                 model.pricing = None;
                 model.estimated_cost_usd = None;

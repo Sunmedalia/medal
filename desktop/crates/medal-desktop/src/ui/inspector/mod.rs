@@ -10,8 +10,9 @@ use std::fmt;
 
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, px,
 };
 
 use crate::runtime::protocol::UiCommand;
@@ -91,6 +92,7 @@ pub struct InspectorView {
     tabs: Vec<InspectorPaneTab>,
     active_pane_id: u64,
     next_pane_id: u64,
+    tabs_scroll: ScrollHandle,
     drawer_visible: bool,
     width: f32,
     expanded: bool,
@@ -181,6 +183,7 @@ impl InspectorView {
             tabs: vec![initial_tab],
             active_pane_id: 1,
             next_pane_id: 2,
+            tabs_scroll: ScrollHandle::new(),
             drawer_visible: true,
             width: metrics::INSPECTOR_DEFAULT_WIDTH,
             expanded: false,
@@ -513,7 +516,52 @@ impl InspectorView {
         self.active_pane_id = id;
         self.confirming_forget_restore = false;
         self.sync_terminal_visibility(cx);
+        self.scroll_active_tab_into_view();
         cx.notify();
+    }
+
+    fn scroll_active_tab_into_view(&self) {
+        let mut child_idx = 0usize;
+        let tab_count = self.tabs.len();
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let active = tab.id == self.active_pane_id;
+            if active {
+                self.tabs_scroll.scroll_to_item(child_idx);
+                return;
+            }
+            child_idx += 1;
+            let next_active = self
+                .tabs
+                .get(idx + 1)
+                .is_some_and(|next| next.id == self.active_pane_id);
+            if idx + 1 < tab_count && !next_active {
+                child_idx += 1;
+            }
+        }
+    }
+
+    fn activate_tab_side_effects(
+        &self,
+        tab: InspectorTab,
+        emit_tab_changed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session
+            .update(cx, |session, cx| session.set_inspector_tab(tab, cx));
+        if emit_tab_changed {
+            cx.emit(InspectorEvent::TabChanged(tab));
+        }
+        match tab {
+            InspectorTab::Git => {
+                cx.emit(InspectorEvent::SendCommand(UiCommand::RefreshGitOverview));
+            }
+            InspectorTab::Terminal => {
+                cx.emit(InspectorEvent::SendCommand(UiCommand::RefreshBgJobs));
+                self.focus_terminal(window, cx);
+            }
+            InspectorTab::Changes => {}
+        }
     }
 
     /// Activate or open a concrete [`InspectorTab`] pane, returning whether the active tab changed.
@@ -1136,19 +1184,8 @@ impl InspectorView {
         }
         self.confirming_forget_restore = false;
         self.sync_terminal_visibility(cx);
-        self.session
-            .update(cx, |session, cx| session.set_inspector_tab(tab, cx));
-        cx.emit(InspectorEvent::TabChanged(tab));
-        match tab {
-            InspectorTab::Git => {
-                cx.emit(InspectorEvent::SendCommand(UiCommand::RefreshGitOverview));
-            }
-            InspectorTab::Terminal => {
-                cx.emit(InspectorEvent::SendCommand(UiCommand::RefreshBgJobs));
-                self.focus_terminal(window, cx);
-            }
-            InspectorTab::Changes => {}
-        }
+        self.scroll_active_tab_into_view();
+        self.activate_tab_side_effects(tab, true, window, cx);
         cx.notify();
     }
 
@@ -1165,24 +1202,11 @@ impl InspectorView {
         self.active_pane_id = pane_id;
         self.confirming_forget_restore = false;
         self.sync_terminal_visibility(cx);
+        self.scroll_active_tab_into_view();
         if let Some(tab) = kind.as_inspector_tab() {
             let tab_changed = self.active_tab != tab;
             self.active_tab = tab;
-            self.session
-                .update(cx, |session, cx| session.set_inspector_tab(tab, cx));
-            if tab_changed {
-                cx.emit(InspectorEvent::TabChanged(tab));
-            }
-            match tab {
-                InspectorTab::Git => {
-                    cx.emit(InspectorEvent::SendCommand(UiCommand::RefreshGitOverview));
-                }
-                InspectorTab::Terminal => {
-                    cx.emit(InspectorEvent::SendCommand(UiCommand::RefreshBgJobs));
-                    self.focus_terminal(window, cx);
-                }
-                InspectorTab::Changes => {}
-            }
+            self.activate_tab_side_effects(tab, tab_changed, window, cx);
         }
         cx.notify();
     }
@@ -1202,6 +1226,7 @@ impl InspectorView {
             ts.close(cx);
         }
 
+        let mut activated_tab = None;
         if self.tabs.is_empty() {
             let fresh_id = self.alloc_pane_id();
             self.tabs.push(InspectorPaneTab {
@@ -1216,15 +1241,16 @@ impl InspectorView {
             self.active_pane_id = next.id;
             if let Some(tab) = next.kind.as_inspector_tab() {
                 self.active_tab = tab;
-                self.session
-                    .update(cx, |session, cx| session.set_inspector_tab(tab, cx));
-                cx.emit(InspectorEvent::TabChanged(tab));
+                activated_tab = Some(tab);
             }
         }
 
         self.confirming_forget_restore = false;
         self.sync_terminal_visibility(cx);
-        if self.active_pane_kind() == InspectorPaneKind::Terminal {
+        self.scroll_active_tab_into_view();
+        if let Some(tab) = activated_tab {
+            self.activate_tab_side_effects(tab, true, window, cx);
+        } else if self.active_pane_kind() == InspectorPaneKind::Terminal {
             self.focus_terminal(window, cx);
         }
         cx.notify();
@@ -1283,13 +1309,14 @@ impl InspectorView {
     fn render_header(&self, theme: &MedalTheme, cx: &Context<Self>) -> Div {
         let badges = self.collect_tab_badges(cx);
 
-        let mut tabs_row = div()
-            .flex_1()
+        let mut tabs_scroll = div()
+            .id("inspector-tabs-scroll")
+            .track_scroll(&self.tabs_scroll)
             .min_w_0()
             .flex()
             .items_center()
             .gap(px(2.0))
-            .overflow_hidden();
+            .overflow_x_scroll();
 
         let tab_count = self.tabs.len();
         for (idx, tab) in self.tabs.iter().enumerate() {
@@ -1300,14 +1327,15 @@ impl InspectorView {
                 InspectorPaneKind::Terminal => (badges[2].0.as_deref(), badges[2].1),
                 InspectorPaneKind::Launcher => (None, BadgeTone::Neutral),
             };
-            tabs_row = tabs_row.child(self.render_pane_tab(tab, active, badge, tone, theme, cx));
+            tabs_scroll =
+                tabs_scroll.child(self.render_pane_tab(tab, active, badge, tone, theme, cx));
 
             let next_active = self
                 .tabs
                 .get(idx + 1)
                 .is_some_and(|next| next.id == self.active_pane_id);
             if idx + 1 < tab_count && !active && !next_active {
-                tabs_row = tabs_row.child(
+                tabs_scroll = tabs_scroll.child(
                     div()
                         .w(px(1.0))
                         .h(px(14.0))
@@ -1332,7 +1360,15 @@ impl InspectorView {
             this.open_new_tab(cx);
         }));
 
-        tabs_row = tabs_row.child(new_tab_btn);
+        let tabs_row = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .overflow_hidden()
+            .child(tabs_scroll)
+            .child(new_tab_btn);
 
         let expand_btn = chrome::svg_icon_button_sized(
             "inspector-expand",
@@ -1345,6 +1381,7 @@ impl InspectorView {
             ButtonVariant::Ghost,
             theme,
         )
+        .debug_selector(|| "inspector-expand".into())
         .w(px(26.0))
         .h(px(26.0))
         .flex_shrink_0()
@@ -2433,5 +2470,72 @@ mod tests {
                 .iter()
                 .any(|ev| matches!(ev, InspectorEvent::Close))
         );
+    }
+
+    #[gpui::test]
+    fn inspector_many_tabs_keep_new_tab_and_expand_buttons_inside_drawer_and_refresh_on_close(
+        cx: &mut TestAppContext,
+    ) {
+        let session =
+            cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/ws"), cx));
+        let emitted: Rc<RefCell<Vec<InspectorEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let emitted_clone = Rc::clone(&emitted);
+
+        let (inspector, vcx) = cx.add_window_view(|_window, cx| {
+            let mut view = InspectorView::new_launcher(session.clone(), cx);
+            view.set_width(metrics::INSPECTOR_MIN_WIDTH, cx);
+            let entity = cx.entity();
+            cx.subscribe(&entity, move |_this, _emitter, ev: &InspectorEvent, _cx| {
+                emitted_clone.borrow_mut().push(ev.clone());
+            })
+            .detach();
+            view
+        });
+        vcx.run_until_parked();
+
+        // Open Git + 5 Terminal tabs (6 total) inside minimum-width 320px drawer.
+        let launch_git = vcx.debug_bounds("inspector-launch-git").unwrap();
+        vcx.simulate_click(launch_git.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+
+        for expected in 2..=6 {
+            let new_tab = vcx.debug_bounds("inspector-new-tab").unwrap();
+            vcx.simulate_click(new_tab.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            let launch_term = vcx.debug_bounds("inspector-launch-terminal").unwrap();
+            vcx.simulate_click(launch_term.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+            inspector.read_with(vcx, |view, _| {
+                assert_eq!(view.open_tab_count(), expected);
+            });
+        }
+
+        // '+' and expand buttons must remain strictly inside the 320px drawer (never clipped).
+        let drawer = vcx.debug_bounds("inspector-drawer").unwrap();
+        let new_tab = vcx.debug_bounds("inspector-new-tab").unwrap();
+        let expand = vcx.debug_bounds("inspector-expand").unwrap();
+        assert!(
+            new_tab.right() <= expand.left() && expand.right() <= drawer.right(),
+            "header buttons clipped: new_tab={new_tab:?}, expand={expand:?}, drawer={drawer:?}"
+        );
+
+        // Close Terminal tabs back down to Git: falling back to Git must emit RefreshGitOverview.
+        for _ in 0..4 {
+            let close_btn = vcx.debug_bounds("inspector-active-tab-close").unwrap();
+            vcx.simulate_click(close_btn.center(), gpui::Modifiers::default());
+            vcx.run_until_parked();
+        }
+        emitted.borrow_mut().clear();
+        let close_last_term = vcx.debug_bounds("inspector-active-tab-close").unwrap();
+        vcx.simulate_click(close_last_term.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+
+        inspector.read_with(vcx, |view, _| {
+            assert_eq!(view.active_pane_kind(), InspectorPaneKind::Git);
+        });
+        assert!(emitted.borrow().iter().any(|ev| matches!(
+            ev,
+            InspectorEvent::SendCommand(UiCommand::RefreshGitOverview)
+        )));
     }
 }

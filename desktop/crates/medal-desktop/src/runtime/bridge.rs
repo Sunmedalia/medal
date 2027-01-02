@@ -1041,7 +1041,7 @@ fn thinking_effort_config_value(thinking: &ThinkingConfig) -> String {
 }
 
 async fn persist_active_model_default(client: &mut Client, strategy: &mut LaunchStrategy) {
-    let (ephemeral, has_explicit_path, provider_id, model_id) = {
+    let (ephemeral, has_explicit_path, provider_id, model_id, thinking) = {
         let cfg = client.host().config();
         strategy.remember_active_model(cfg);
         (
@@ -1049,13 +1049,14 @@ async fn persist_active_model_default(client: &mut Client, strategy: &mut Launch
             cfg.explicit_config_path.is_some(),
             cfg.catalog_entry.provider_id.clone(),
             cfg.model_id.clone(),
+            cfg.thinking.clone(),
         )
     };
     if matches!(strategy, LaunchStrategy::DesktopDisk { .. }) && !ephemeral && !has_explicit_path {
         let patch = DefaultSettingsPatch {
             provider: Some(provider_id),
             model: Some(model_id),
-            effort: None,
+            effort: Some(thinking_effort_config_value(&thinking)),
             policy_mode: None,
             cache_ttl: None,
         };
@@ -2093,7 +2094,10 @@ async fn handle_ui_command(
         },
         UiCommand::ReloadConfig { trust_project } => {
             match Box::pin(client.reload_config(trust_project)).await {
-                Ok(_report) => {
+                Ok(report) => {
+                    for warn in report.warnings {
+                        tracing::warn!(warning = %warn, "config reload warning");
+                    }
                     if !emit_catalog_updated(client.host(), event_tx).await {
                         return false;
                     }
@@ -2145,6 +2149,7 @@ async fn handle_ui_command(
         UiCommand::RemoveProviderAuth { provider_id } => {
             match Box::pin(client.remove_provider_auth(&provider_id)).await {
                 Ok(removed) => {
+                    strategy.remember_active_model(client.host().config());
                     let provider_ready = client.host().provider_ready();
                     let message = if removed {
                         format!("Removed credentials for '{provider_id}'.")

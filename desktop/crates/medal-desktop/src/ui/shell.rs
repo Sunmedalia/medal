@@ -2414,7 +2414,6 @@ impl MainShell {
                 })
                 .detach();
             }
-            ComposerEvent::OpenModelPicker => self.open_model_picker(cx),
             ComposerEvent::OpenProject => Self::open_workspace_folder_picker(window, cx),
             ComposerEvent::OpenModelsSettings => {
                 self.open_settings_section(SettingsSection::Models, cx);
@@ -3010,17 +3009,20 @@ impl MainShell {
                 || local_prefs.notifications_enabled != shared_notif
                 || local_prefs.enabled_models != shared_enabled_models
             {
-                self.app_state.update(cx, |state, _cx| {
+                let next_rev = self.app_state.update(cx, |state, _cx| {
                     state.preferences.theme = shared_theme;
                     state.preferences.notifications_enabled = shared_notif;
                     state
                         .preferences
                         .enabled_models
                         .clone_from(&shared_enabled_models);
+                    state.prefs_rev = state.prefs_rev.wrapping_add(1);
+                    state.prefs_rev
                 });
                 self.last_persisted_preferences.theme = shared_theme;
                 self.last_persisted_preferences.notifications_enabled = shared_notif;
                 self.last_persisted_preferences.enabled_models = shared_enabled_models;
+                self.last_persisted_prefs_rev = next_rev;
             }
         }
     }
@@ -3614,7 +3616,8 @@ mod tests {
         assert!((mode.left() - menu.left()).abs() <= px(1.));
         assert!(menu.size.height <= px(250.), "{menu:?}");
 
-        // Model and effort upward menus both anchor cleanly above their triggers.
+        // Model and effort upward menus anchor cleanly above their triggers and toggle closed on
+        // second click.
         let model_btn = vcx.debug_bounds("composer-model").unwrap();
         vcx.simulate_click(model_btn.center(), gpui::Modifiers::default());
         vcx.run_until_parked();
@@ -3623,6 +3626,12 @@ mod tests {
             model_menu.bottom() <= model_btn.top(),
             "{model_menu:?} {model_btn:?}"
         );
+        vcx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!shell.read_with(vcx, |s, cx| s.composer.read(cx).is_model_menu_open()));
+
+        vcx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
         let effort_btn = vcx.debug_bounds("composer-effort").unwrap();
         vcx.simulate_click(effort_btn.center(), gpui::Modifiers::default());
         vcx.run_until_parked();
@@ -3632,6 +3641,13 @@ mod tests {
             effort_menu.bottom() <= effort_btn.top(),
             "{effort_menu:?} {effort_btn:?}"
         );
+        vcx.simulate_click(effort_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!shell.read_with(vcx, |s, cx| s.composer.read(cx).is_effort_menu_open()));
+
+        vcx.simulate_click(effort_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(shell.read_with(vcx, |s, cx| s.composer.read(cx).is_effort_menu_open()));
 
         vcx.simulate_click(button.center(), gpui::Modifiers::default());
         vcx.run_until_parked();

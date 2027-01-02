@@ -11,7 +11,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Corner, Deferred, Div, Entity, EventEmitter, ExternalPaths,
     FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement as _, Render, SharedString, Stateful,
+    MouseButton, MouseDownEvent, ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, anchored, deferred, div,
     point, px,
 };
@@ -24,6 +24,7 @@ use crate::runtime::protocol::{
     AttachmentDraft, CatalogModelChoice, ClipboardImageData, UiCommand,
 };
 use crate::runtime::workspace_index::WorkspaceIndexHandle;
+use crate::state::types::ActiveModal;
 use crate::state::{AppState, SessionViewModel};
 use crate::theme::MedalTheme;
 use crate::ui::at_popup::{AtMentionSelection, AtPopupEvent, AtPopupView, detect_at_mention};
@@ -58,8 +59,6 @@ pub enum ComposerEvent {
     SendCommand(UiCommand),
     /// Open the native file picker to attach one or more files to the active session.
     OpenAttachPicker,
-    /// Open the fuzzy model & reasoning effort picker modal.
-    OpenModelPicker,
     /// Pick a new workspace folder.
     OpenProject,
     /// Open Settings directly on the Models & Providers section (when provider is unconfigured).
@@ -333,6 +332,8 @@ struct ComposerSessionSnapshot {
     workspace_root: PathBuf,
     branch_pending: bool,
     has_branch_error: bool,
+    has_config_error: bool,
+    config_error_seq: u64,
     /// Git-domain revision, tracked only while the branch popover is open so background
     /// overview refreshes do not repaint a closed composer.
     git_rev: u64,
@@ -354,6 +355,8 @@ impl ComposerSessionSnapshot {
             workspace_root: vm.model.workspace_root.clone(),
             branch_pending: vm.model.branch_pending,
             has_branch_error: vm.model.branch_error.is_some(),
+            has_config_error: vm.model.config_error.is_some(),
+            config_error_seq: vm.model.config_error_seq,
             git_rev: if branch_menu_open { revs.git } else { 0 },
         }
     }
@@ -377,6 +380,7 @@ struct EnabledModelOption {
     model_id: String,
     short_name: String,
     context_window: Option<u64>,
+    auth_ready: bool,
     is_active: bool,
 }
 
@@ -397,7 +401,10 @@ pub struct ComposerView {
     _branch_subscription: Subscription,
     policy_cursor: Option<PolicyMode>,
     model_menu_cursor: Option<usize>,
+    model_menu_scroll: ScrollHandle,
     effort_menu_cursor: Option<ThinkingEffortChoice>,
+    inline_error: Option<String>,
+    last_seen_config_error_seq: u64,
     dismissed_mention: Option<(usize, String)>,
     observed_snapshot: ComposerSessionSnapshot,
     observed_enabled_models: Vec<String>,
@@ -491,6 +498,7 @@ impl ComposerView {
 
         let session_subscription = Self::observe_session(&session, cx);
         let observed_snapshot = ComposerSessionSnapshot::capture(session.read(cx), false);
+        let last_seen_config_error_seq = observed_snapshot.config_error_seq;
 
         let compact_input =
             cx.new(|cx| TextEditor::single_line("Optional focus instructions…", cx));
@@ -542,7 +550,10 @@ impl ComposerView {
             at_popup,
             policy_cursor: None,
             model_menu_cursor: None,
+            model_menu_scroll: ScrollHandle::new(),
             effort_menu_cursor: None,
+            inline_error: None,
+            last_seen_config_error_seq,
             dismissed_mention: None,
             observed_snapshot,
             observed_enabled_models,
@@ -573,8 +584,10 @@ impl ComposerView {
         self.policy_cursor = None;
         self.model_menu_cursor = None;
         self.effort_menu_cursor = None;
+        self.inline_error = None;
         self.dismissed_mention = None;
         self.observed_snapshot = ComposerSessionSnapshot::capture(self.session.read(cx), false);
+        self.last_seen_config_error_seq = self.observed_snapshot.config_error_seq;
         self.session_subscription = Self::observe_session(&self.session, cx);
         self.consume_session_prefill(cx);
         self.sync_placeholder(cx);
@@ -783,12 +796,17 @@ impl ComposerView {
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
         cx.observe(session, |this, session, cx| {
-            let (next, branch_pending, has_branch_error) = {
+            let (next, branch_pending, has_branch_error, fresh_config_error) = {
                 let vm = session.read(cx);
+                let next = ComposerSessionSnapshot::capture(vm, this.is_branch_menu_open());
+                let fresh_err = (next.config_error_seq != this.last_seen_config_error_seq)
+                    .then(|| vm.model.config_error.clone())
+                    .flatten();
                 (
-                    ComposerSessionSnapshot::capture(vm, this.is_branch_menu_open()),
+                    next,
                     vm.model.branch_pending,
                     vm.model.branch_error.is_some(),
+                    fresh_err,
                 )
             };
             if this.branch_switch_requested && !branch_pending {
@@ -797,7 +815,22 @@ impl ComposerView {
                     this.close_branch(cx);
                 }
             }
-            if next != this.observed_snapshot {
+            let mut error_changed = false;
+            if next.config_error_seq != this.last_seen_config_error_seq {
+                this.last_seen_config_error_seq = next.config_error_seq;
+                let config_modal_open = matches!(
+                    this.app_state.read(cx).active_modal,
+                    Some(ActiveModal::Settings | ActiveModal::Auth { .. })
+                );
+                if !config_modal_open {
+                    this.inline_error = fresh_config_error;
+                    error_changed = true;
+                }
+            } else if !next.has_config_error && this.inline_error.is_some() {
+                this.inline_error = None;
+                error_changed = true;
+            }
+            if next != this.observed_snapshot || error_changed {
                 this.observed_snapshot = next;
                 this.consume_session_prefill(cx);
                 this.sync_placeholder(cx);
@@ -881,6 +914,7 @@ impl ComposerView {
         let attachments = self.session.update(cx, SessionViewModel::take_attachments);
 
         self.close_all_popovers(cx);
+        self.inline_error = None;
         self.dismissed_mention = None;
         self.at_popup.update(cx, |popup, cx| {
             if popup.dismiss_changed() {
@@ -1077,14 +1111,19 @@ impl ComposerView {
             match event.keystroke.key.as_str() {
                 "up" if len > 0 => {
                     let idx = cursor.min(len - 1);
-                    self.model_menu_cursor = Some((idx + len - 1) % len);
+                    let next_idx = (idx + len - 1) % len;
+                    self.model_menu_cursor = Some(next_idx);
+                    self.model_menu_scroll.scroll_to_item(next_idx);
                 }
                 "down" if len > 0 => {
                     let idx = cursor.min(len - 1);
-                    self.model_menu_cursor = Some((idx + 1) % len);
+                    let next_idx = (idx + 1) % len;
+                    self.model_menu_cursor = Some(next_idx);
+                    self.model_menu_scroll.scroll_to_item(next_idx);
                 }
                 "enter" => {
                     self.model_menu_cursor = None;
+                    self.inline_error = None;
                     if let Some(opt) = options.get(cursor.min(len.saturating_sub(1))) {
                         if !opt.is_active {
                             cx.emit(ComposerEvent::SendCommand(UiCommand::SwitchModel {
@@ -1121,6 +1160,7 @@ impl ComposerView {
                 }
                 "enter" => {
                     self.effort_menu_cursor = None;
+                    self.inline_error = None;
                     let target = cursor.to_config();
                     if self.session.read(cx).model.thinking != target {
                         cx.emit(ComposerEvent::SendCommand(UiCommand::SetThinking {
@@ -1293,12 +1333,13 @@ impl ComposerView {
                     model_id: choice.model_id.clone(),
                     short_name,
                     context_window: (choice.context_window > 0).then_some(choice.context_window),
+                    auth_ready: choice.auth_ready,
                     is_active,
                 });
             } else {
                 let (provider_id, model_id) = qualified_id
                     .split_once('/')
-                    .map_or_else(|| ("custom", qualified_id.as_str()), |(p, m)| (p, m));
+                    .unwrap_or(("custom", qualified_id.as_str()));
                 let short_name = model_id.rsplit('/').next().unwrap_or(model_id).to_owned();
                 let is_active = (active_model == model_id
                     && (active_provider.is_empty() || active_provider == provider_id))
@@ -1309,6 +1350,7 @@ impl ComposerView {
                     model_id: model_id.to_owned(),
                     short_name,
                     context_window: None,
+                    auth_ready: true,
                     is_active,
                 });
             }
@@ -1363,18 +1405,20 @@ impl ComposerView {
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    let was_open = this.is_model_menu_open();
+                    // Use render-time `open` because `on_mouse_down_out` runs in Capture phase
+                    // before this Bubble listener and already closed the popover.
                     this.close_all_popovers(cx);
-                    if !provider_ready {
+                    let options = this.resolve_enabled_model_options(cx);
+                    if !provider_ready && !options.iter().any(|opt| opt.auth_ready) {
                         cx.emit(ComposerEvent::OpenModelsSettings);
                         cx.notify();
                         return;
                     }
                     this.focus_editor(window, cx);
-                    if !was_open {
-                        let options = this.resolve_enabled_model_options(cx);
+                    if !open {
                         let initial_idx = options.iter().position(|opt| opt.is_active).unwrap_or(0);
                         this.model_menu_cursor = Some(initial_idx);
+                        this.model_menu_scroll.scroll_to_item(initial_idx);
                         if this.app_state.read(cx).catalog_models.is_empty() {
                             cx.emit(ComposerEvent::SendCommand(UiCommand::RefreshCatalog));
                         }
@@ -1506,6 +1550,7 @@ impl ComposerView {
             let clamped_cursor = cursor.min(options.len() - 1);
             let mut list = div()
                 .id("composer-model-list")
+                .track_scroll(&self.model_menu_scroll)
                 .w_full()
                 .max_h(max_list_h)
                 .overflow_y_scroll()
@@ -1515,6 +1560,7 @@ impl ComposerView {
 
             for (idx, opt) in options.into_iter().enumerate() {
                 let selected = opt.is_active;
+                let auth_ready = opt.auth_ready;
                 let highlighted = idx == clamped_cursor;
                 let spec = opt.qualified_id.clone();
                 let selector_spec = opt.qualified_id;
@@ -1541,6 +1587,7 @@ impl ComposerView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let _ = this.close_model_menu(cx);
+                            this.inline_error = None;
                             this.focus_editor(window, cx);
                             if !selected {
                                 cx.emit(ComposerEvent::SendCommand(UiCommand::SwitchModel {
@@ -1582,6 +1629,9 @@ impl ComposerView {
                                         .child(sub),
                                 ),
                         )
+                        .when(!auth_ready && !selected, |row| {
+                            row.child(chrome::badge("No key", BadgeTone::Neutral, theme))
+                        })
                         .when(selected, |row| {
                             row.child(chrome::toolbar_icon(
                                 chrome::ToolbarIcon::Check,
@@ -1643,10 +1693,11 @@ impl ComposerView {
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    let was_open = this.is_effort_menu_open();
+                    // Use render-time `open` because `on_mouse_down_out` runs in Capture phase
+                    // before this Bubble listener and already closed the popover.
                     this.close_all_popovers(cx);
                     this.focus_editor(window, cx);
-                    if !was_open {
+                    if !open {
                         this.effort_menu_cursor = Some(active);
                     }
                     cx.notify();
@@ -1731,6 +1782,7 @@ impl ComposerView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let _ = this.close_effort_menu(cx);
+                        this.inline_error = None;
                         this.focus_editor(window, cx);
                         let target = choice.to_config();
                         if this.session.read(cx).model.thinking != target {
@@ -2857,6 +2909,64 @@ impl ComposerView {
             .with_priority(2),
         )
     }
+    fn render_inline_error_banner(
+        err: String,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id("composer-inline-error")
+            .debug_selector(|| "composer-inline-error".into())
+            .w_full()
+            .mb(px(6.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(10.0))
+            .bg(theme.danger_subtle)
+            .border_1()
+            .border_color(theme.danger.opacity(0.35))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(icons::icon_xs(IconName::AlertTriangle, theme.danger)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(MedalTheme::text_xs())
+                            .text_color(theme.danger)
+                            .child(SharedString::from(err)),
+                    ),
+            )
+            .child(
+                chrome::svg_icon_button_sized(
+                    "composer-inline-error-dismiss",
+                    IconName::X,
+                    px(12.0),
+                    ButtonVariant::Ghost,
+                    theme,
+                )
+                .debug_selector(|| "composer-inline-error-dismiss".into())
+                .size(px(20.0))
+                .flex_shrink_0()
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.inline_error = None;
+                    cx.notify();
+                })),
+            )
+    }
 }
 
 impl Render for ComposerView {
@@ -2937,6 +3047,10 @@ impl Render for ComposerView {
 
         if popup_open {
             anchor = anchor.child(self.render_at_popup_overlay(window));
+        }
+
+        if let Some(err) = self.inline_error.clone() {
+            anchor = anchor.child(Self::render_inline_error_banner(err, &theme, cx));
         }
 
         div()
@@ -3757,8 +3871,25 @@ mod tests {
                 if model == "openai/gpt-6.3"
         ));
 
-        // Clicking effort opens its own upward menu and switches thinking effort independently.
+        // Clicking the model trigger a second time toggles the popover closed.
+        let model_btn = vcx.debug_bounds("composer-model").unwrap();
+        vcx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(composer.read_with(vcx, |v, _| v.is_model_menu_open()));
+        vcx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!composer.read_with(vcx, |v, _| v.is_model_menu_open()));
+
+        // Clicking effort opens its own upward menu, toggles closed on second click, and switches
+        // thinking effort independently.
         let effort_btn = vcx.debug_bounds("composer-effort").unwrap();
+        vcx.simulate_click(effort_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(composer.read_with(vcx, |v, _| v.is_effort_menu_open()));
+        vcx.simulate_click(effort_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!composer.read_with(vcx, |v, _| v.is_effort_menu_open()));
+
         vcx.simulate_click(effort_btn.center(), gpui::Modifiers::default());
         vcx.run_until_parked();
         assert!(composer.read_with(vcx, |v, _| v.is_effort_menu_open()));
@@ -3778,6 +3909,78 @@ mod tests {
             [ComposerEvent::SendCommand(UiCommand::SetThinking { thinking })]
                 if *thinking == ThinkingConfig::adaptive(ReasoningEffort::High)
         ));
+
+        // Even when the current session's provider is unready, clicking the model pill opens
+        // the popover if at least one enabled model has ready credentials.
+        session.update(vcx, |vm, cx| {
+            vm.model.provider_ready = false;
+            vm.model.revisions.bump_composer();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let model_btn = vcx.debug_bounds("composer-model").unwrap();
+        events.borrow_mut().clear();
+        vcx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(composer.read_with(vcx, |v, _| v.is_model_menu_open()));
+        assert_eq!(events.borrow().len(), 0);
+    }
+
+    #[gpui::test]
+    fn config_error_surfaces_inline_above_composer_only_when_settings_closed(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::runtime::protocol::BridgeEvent;
+
+        let ComposerTestFixture {
+            app_state,
+            session,
+            composer,
+            vcx,
+            ..
+        } = setup_composer_fixture(Path::new("/tmp/project"), None, None, cx);
+
+        let model_top_before = vcx.debug_bounds("composer-model").unwrap().top();
+
+        // When Settings modal is open, ConfigError stays inside Settings rather than duplicating
+        // above the composer.
+        app_state.update(vcx, |state, cx| {
+            state.open_modal(ActiveModal::Settings, cx);
+        });
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(
+                BridgeEvent::ConfigError("invalid setting in modal".to_owned()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("composer-inline-error").is_none());
+        assert_eq!(composer.read_with(vcx, |v, _| v.inline_error.clone()), None);
+
+        // When no Settings modal is open (e.g. switching to an unconfigured model from Composer),
+        // ConfigError renders as a dismissible banner above the composer without transcript noise.
+        app_state.update(vcx, |state, cx| {
+            state.close_modal(cx);
+        });
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(
+                BridgeEvent::ConfigError("Failed to switch model: missing API key".to_owned()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("composer-inline-error").is_some());
+        assert!(vcx.debug_bounds("composer-model").unwrap().top() > model_top_before);
+        assert_eq!(session.read_with(vcx, |vm, _| vm.model.items.len()), 0);
+
+        let dismiss = vcx.debug_bounds("composer-inline-error-dismiss").unwrap();
+        vcx.simulate_click(dismiss.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(composer.read_with(vcx, |v, _| v.inline_error.clone()), None);
+        assert_eq!(
+            vcx.debug_bounds("composer-model").unwrap().top(),
+            model_top_before
+        );
     }
 
     #[gpui::test]
