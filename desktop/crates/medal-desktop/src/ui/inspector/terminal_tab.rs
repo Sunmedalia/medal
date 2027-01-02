@@ -1,6 +1,6 @@
 //! Interactive PTY and collapsible Background Jobs inspector tab.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _,
@@ -10,7 +10,6 @@ use gpui::{
 
 use crate::runtime::protocol::{BgJobView, UiCommand};
 use crate::runtime::pty::{DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS, Shell};
-use crate::state::types::InspectorTab;
 use crate::theme::MedalTheme;
 use crate::ui::inspector::{
     InspectorEvent, InspectorView, disabled_icon_label_button, icon_label_button,
@@ -24,7 +23,6 @@ pub const BG_JOB_PEEK_MAX_BYTES: usize = 16_384;
 pub(super) struct TerminalTabState {
     pub(super) shell: Option<Entity<super::pty::Terminal>>,
     pub(super) shell_error: Option<String>,
-    pub(super) bg_jobs_expanded: bool,
     spawn_task: Option<gpui::Task<()>>,
     spawn_root: Option<PathBuf>,
     spawn_generation: u64,
@@ -49,7 +47,6 @@ impl TerminalTabState {
         }
     }
 
-    #[allow(dead_code)]
     pub(super) fn title(&self, cx: &App) -> Option<String> {
         self.shell
             .as_ref()
@@ -75,17 +72,19 @@ impl TerminalTabState {
 
     pub(super) fn restart(
         &mut self,
+        pane_id: u64,
         root: PathBuf,
         window: &mut Window,
         cx: &mut Context<InspectorView>,
     ) {
         self.close(cx);
-        self.start_shell_async(root, window, cx);
+        self.start_shell_async(pane_id, root, window, cx);
         cx.notify();
     }
 
     fn start_shell_async(
         &mut self,
+        pane_id: u64,
         root: PathBuf,
         window: &mut Window,
         cx: &mut Context<InspectorView>,
@@ -104,8 +103,13 @@ impl TerminalTabState {
             };
             let _ = weak.update_in(cx, |this, window, cx| {
                 let is_terminal_visible =
-                    this.is_drawer_visible() && this.active_tab() == InspectorTab::Terminal;
-                let state = &mut this.terminal_state;
+                    this.is_drawer_visible() && this.active_pane_id() == pane_id;
+                let Some(state) = this.terminal_state_mut(pane_id) else {
+                    if let Ok((mut shell, _)) = result {
+                        shell.reap();
+                    }
+                    return;
+                };
                 if state.spawn_generation != spawn_gen {
                     if let Ok((mut shell, _)) = result {
                         shell.reap();
@@ -163,13 +167,6 @@ pub fn bg_job_status_badge(job: &BgJobView) -> (String, BadgeTone) {
     (job.status.clone(), BadgeTone::Neutral)
 }
 
-fn format_workspace_short_name(root: &Path) -> String {
-    root.file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.trim().is_empty())
-        .map_or_else(|| root.display().to_string(), str::to_owned)
-}
-
 fn format_bg_job_copy_payload(stdout: &str, stderr: &str) -> String {
     match (stdout.is_empty(), stderr.is_empty()) {
         (false, true) => stdout.to_owned(),
@@ -182,13 +179,16 @@ fn format_bg_job_copy_payload(stdout: &str, stderr: &str) -> String {
 /// Render the Terminal & Background Jobs inspector tab for [`InspectorView`].
 pub(super) fn render_terminal_tab(
     view: &mut InspectorView,
+    pane_id: u64,
     theme: &MedalTheme,
     window: &mut Window,
     cx: &mut Context<InspectorView>,
 ) -> AnyElement {
     let drawer_visible = view.is_drawer_visible();
     let root = view.session().read(cx).model.workspace_root.clone();
-    let state = &mut view.terminal_state;
+    let Some(state) = view.terminal_state_mut(pane_id) else {
+        return div().size_full().into_any_element();
+    };
 
     // Kick off non-blocking shell startup off the UI thread whenever no shell is active or the
     // workspace root changed while a prior startup was still pending.
@@ -196,7 +196,7 @@ pub(super) fn render_terminal_tab(
         && state.shell_error.is_none()
         && (state.spawn_task.is_none() || state.spawn_root.as_deref() != Some(root.as_path()))
     {
-        state.start_shell_async(root.clone(), window, cx);
+        state.start_shell_async(pane_id, root.clone(), window, cx);
     }
     if let Some(shell) = &state.shell {
         shell.read(cx).set_visible(drawer_visible);
@@ -206,28 +206,10 @@ pub(super) fn render_terminal_tab(
     let is_starting =
         terminal.is_none() && state.shell_error.is_none() && state.spawn_task.is_some();
     let error = state.shell_error.clone();
-    let (exited, osc_title, scroll_offset) = terminal.as_ref().map_or((false, None, 0), |t| {
-        let term = t.read(cx);
-        (
-            term.exited,
-            term.title().map(str::to_owned),
-            term.scroll_offset(),
-        )
-    });
-    let show_new_shell = error.is_some() || exited;
-    let is_running = terminal.is_some() && !exited && error.is_none();
-
-    let header_bar = render_terminal_header(
-        &root,
-        osc_title.as_deref(),
-        scroll_offset,
-        is_running,
-        show_new_shell,
-        theme,
-        cx,
-    );
+    let exited = terminal.as_ref().is_some_and(|t| t.read(cx).exited);
 
     let mut surface = div()
+        .relative()
         .flex_1()
         .min_h_0()
         .w_full()
@@ -250,9 +232,25 @@ pub(super) fn render_terminal_tab(
         surface = surface.child(
             div()
                 .p(px(12.0))
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.danger)
-                .child(err),
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(MedalTheme::space_2())
+                .child(
+                    div()
+                        .text_size(MedalTheme::text_xs())
+                        .text_color(theme.danger)
+                        .child(err),
+                )
+                .child(render_new_shell_button(pane_id, &root, theme, cx)),
+        );
+    } else if exited {
+        surface = surface.child(
+            div()
+                .absolute()
+                .bottom(px(8.0))
+                .right(px(8.0))
+                .child(render_new_shell_button(pane_id, &root, theme, cx)),
         );
     }
 
@@ -261,7 +259,6 @@ pub(super) fn render_terminal_tab(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .child(header_bar)
         .child(surface);
 
     // Borrow `bg_jobs` and `bg_job_output` directly from `SessionModel` without cloning per frame.
@@ -278,201 +275,26 @@ pub(super) fn render_terminal_tab(
     panel.into_any_element()
 }
 
-fn render_terminal_header(
-    root: &Path,
-    osc_title: Option<&str>,
-    scroll_offset: usize,
-    is_running: bool,
-    show_new_shell: bool,
+fn render_new_shell_button(
+    pane_id: u64,
+    root: &std::path::Path,
     theme: &MedalTheme,
     cx: &Context<InspectorView>,
-) -> Div {
-    let mut left = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .overflow_hidden()
-        .child(icons::icon_xs(IconName::Terminal, theme.text_muted).flex_shrink_0());
-
-    if let Some(title) = osc_title {
-        left = left.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_family(MedalTheme::mono_font())
-                .text_size(MedalTheme::text_xs())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_primary)
-                .child(SharedString::from(title.to_owned())),
-        );
-    } else {
-        let cwd_name = format_workspace_short_name(root);
-        left = left
-            .child(chrome::badge(cwd_name, BadgeTone::Neutral, theme))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(MedalTheme::text_xs())
-                    .text_color(theme.text_muted)
-                    .child("Local host shell"),
-            );
-    }
-
-    let actions =
-        render_terminal_header_actions(root, scroll_offset, is_running, show_new_shell, theme, cx);
-
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(MedalTheme::space_2())
-        .px(MedalTheme::space_3())
-        .py(px(4.0))
-        .border_b_1()
-        .border_color(theme.border_subtle)
-        .child(left)
-        .child(actions)
-}
-
-fn render_scroll_offset_controls(
-    scroll_offset: usize,
-    theme: &MedalTheme,
-    cx: &Context<InspectorView>,
-) -> Div {
-    div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap(px(3.0))
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(MedalTheme::radius_sm())
-                .bg(theme.accent_subtle)
-                .border_1()
-                .border_color(theme.accent_border)
-                .text_color(theme.accent)
-                .text_size(MedalTheme::text_xs())
-                .font_weight(FontWeight::MEDIUM)
-                .whitespace_nowrap()
-                .child(icons::icon_xs(IconName::ArrowUp, theme.accent))
-                .child(SharedString::from(scroll_offset.to_string())),
-        )
-        .child(
-            icon_label_button(
-                "shell-scroll-bottom",
-                IconName::ArrowDown,
-                "Bottom",
-                ButtonVariant::Secondary,
-                ButtonSize::Sm,
-                theme,
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                if let Some(shell) = this.terminal_state.shell.clone() {
-                    shell.update(cx, super::pty::Terminal::scroll_to_bottom);
-                    shell.read(cx).focus(window);
-                }
-            })),
-        )
-}
-
-fn render_terminal_header_actions(
-    root: &Path,
-    scroll_offset: usize,
-    is_running: bool,
-    show_new_shell: bool,
-    theme: &MedalTheme,
-    cx: &Context<InspectorView>,
-) -> Div {
-    let mut actions = div().flex_shrink_0().flex().items_center().gap(px(4.0));
-
-    if scroll_offset > 0 {
-        actions = actions.child(render_scroll_offset_controls(scroll_offset, theme, cx));
-    }
-
-    if is_running {
-        let root_for_restart = root.to_path_buf();
-        actions = actions
-            .child(
-                chrome::svg_icon_button_sized(
-                    "shell-clear",
-                    IconName::Trash2,
-                    px(13.0),
-                    ButtonVariant::Ghost,
-                    theme,
-                )
-                .w(px(24.0))
-                .h(px(24.0))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if let Some(shell) = this.terminal_state.shell.clone() {
-                        shell.update(cx, super::pty::Terminal::clear);
-                        shell.read(cx).focus(window);
-                    }
-                })),
-            )
-            .child(
-                chrome::svg_icon_button_sized(
-                    "shell-restart",
-                    IconName::RotateCcw,
-                    px(13.0),
-                    ButtonVariant::Ghost,
-                    theme,
-                )
-                .w(px(24.0))
-                .h(px(24.0))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.terminal_state
-                        .restart(root_for_restart.clone(), window, cx);
-                })),
-            )
-            .child(
-                chrome::svg_icon_button_sized(
-                    "shell-kill",
-                    IconName::Square,
-                    px(13.0),
-                    ButtonVariant::Ghost,
-                    theme,
-                )
-                .w(px(24.0))
-                .h(px(24.0))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(shell) = this.terminal_state.shell.clone() {
-                        shell.update(cx, super::pty::Terminal::kill);
-                    }
-                    cx.notify();
-                })),
-            );
-    } else if show_new_shell {
-        let root_for_new = root.to_path_buf();
-        actions = actions.child(
-            icon_label_button(
-                "shell-new",
-                IconName::Play,
-                "New shell",
-                ButtonVariant::Secondary,
-                ButtonSize::Sm,
-                theme,
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.terminal_state
-                    .restart(root_for_new.clone(), window, cx);
-            })),
-        );
-    }
-
-    actions
+) -> gpui::Stateful<Div> {
+    let root_for_new = root.to_path_buf();
+    icon_label_button(
+        ("shell-new", pane_id),
+        IconName::Play,
+        "New shell",
+        ButtonVariant::Secondary,
+        ButtonSize::Sm,
+        theme,
+    )
+    .on_click(cx.listener(move |this, _, window, cx| {
+        if let Some(state) = this.terminal_state_mut(pane_id) {
+            state.restart(pane_id, root_for_new.clone(), window, cx);
+        }
+    }))
 }
 
 fn render_bg_jobs_section(
@@ -482,7 +304,7 @@ fn render_bg_jobs_section(
     theme: &MedalTheme,
     cx: &Context<InspectorView>,
 ) -> Div {
-    let expanded = view.terminal_state().bg_jobs_expanded;
+    let expanded = view.is_bg_jobs_expanded();
     let running_count = bg_jobs.iter().filter(|j| j.running).count();
     let header = render_bg_jobs_header(expanded, running_count, bg_jobs.len(), theme, cx);
 
@@ -743,6 +565,8 @@ fn render_bg_job_output_body(
         .w_full()
         .max_h(px(140.0))
         .overflow_y_scroll()
+        .occlude()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .flex()
         .flex_col()
         .gap(px(6.0))

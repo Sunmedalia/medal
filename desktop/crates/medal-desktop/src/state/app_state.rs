@@ -155,6 +155,8 @@ pub struct TabEntry {
     pub session_id: Option<SessionId>,
     /// Display title rendered on the tab strip (session title or workspace folder name).
     pub title: String,
+    /// Explicit or derived session title (`None` until the session has a title).
+    pub session_title: Option<String>,
     /// Active Git branch label, if detected.
     pub git_branch: Option<String>,
     /// Current high-level execution / attention indicator.
@@ -180,6 +182,7 @@ impl TabEntry {
             workspace_root,
             session_id: None,
             title,
+            session_title: None,
             git_branch: None,
             status: TabStatus::Idle,
             unread_count: 0,
@@ -595,6 +598,7 @@ impl AppState {
         tab.session_id = snapshot.session_id;
         tab.workspace_root.clone_from(&snapshot.workspace_root);
         tab.title.clone_from(&snapshot.display_title);
+        tab.session_title.clone_from(&snapshot.session_title);
         tab.git_branch.clone_from(&snapshot.git_branch);
         tab.status = snapshot.tab_status;
         tab.attention_count = snapshot.pending_attention_count;
@@ -877,6 +881,81 @@ impl AppState {
             self.prefs_rev = self.prefs_rev.wrapping_add(1);
             cx.notify();
         }
+    }
+
+    /// Return whether `qualified_id` (`provider_id/model_id`) is enabled in Settings for the
+    /// composer model menu.
+    pub fn is_model_enabled(&self, qualified_id: &str) -> bool {
+        let trimmed = qualified_id.trim();
+        !trimmed.is_empty()
+            && self
+                .preferences
+                .enabled_models
+                .iter()
+                .any(|existing| existing == trimmed)
+    }
+
+    /// Toggle whether `qualified_id` is enabled in Settings and notify observers.
+    ///
+    /// Returns `true` if the model is now enabled, or `false` if disabled.
+    pub fn toggle_model_enabled(&mut self, qualified_id: &str, cx: &mut Context<Self>) -> bool {
+        let enabled = self.toggle_model_enabled_pure(qualified_id);
+        cx.notify();
+        enabled
+    }
+
+    /// Pure version of [`Self::toggle_model_enabled`].
+    ///
+    /// Returns `true` if the model is now enabled, or `false` if disabled.
+    pub fn toggle_model_enabled_pure(&mut self, qualified_id: &str) -> bool {
+        let trimmed = qualified_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let before = self.preferences.enabled_models.len();
+        self.preferences
+            .enabled_models
+            .retain(|existing| existing != trimmed);
+        if self.preferences.enabled_models.len() < before {
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
+            false
+        } else {
+            self.preferences.enabled_models.push(trimmed.to_owned());
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
+            true
+        }
+    }
+
+    /// Explicitly enable or disable `qualified_id` in Settings and notify observers if changed.
+    pub fn set_model_enabled(&mut self, qualified_id: &str, enabled: bool, cx: &mut Context<Self>) {
+        if self.set_model_enabled_pure(qualified_id, enabled) {
+            cx.notify();
+        }
+    }
+
+    /// Pure version of [`Self::set_model_enabled`]. Returns `true` if the list changed.
+    pub fn set_model_enabled_pure(&mut self, qualified_id: &str, enabled: bool) -> bool {
+        let trimmed = qualified_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let already = self
+            .preferences
+            .enabled_models
+            .iter()
+            .any(|existing| existing == trimmed);
+        if enabled == already {
+            return false;
+        }
+        if enabled {
+            self.preferences.enabled_models.push(trimmed.to_owned());
+        } else {
+            self.preferences
+                .enabled_models
+                .retain(|existing| existing != trimmed);
+        }
+        self.prefs_rev = self.prefs_rev.wrapping_add(1);
+        true
     }
 
     /// Update whether the main window currently has OS focus.

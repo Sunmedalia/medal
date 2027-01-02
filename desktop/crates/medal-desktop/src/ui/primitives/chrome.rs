@@ -407,13 +407,10 @@ pub fn copy_button_with_handler(
                 .spawn(cx, async move |cx| {
                     cx.background_executor().timer(COPY_FEEDBACK_DURATION).await;
                     let _ = cx.update(|window, cx| {
-                        let cleared = if cx.try_global::<CopyFeedbackState>().is_some() {
-                            cx.update_global::<CopyFeedbackState, _>(|state, _cx| {
+                        let cleared = cx.try_global::<CopyFeedbackState>().is_some()
+                            && cx.update_global::<CopyFeedbackState, _>(|state, _cx| {
                                 state.clear_if_matching(&clear_id, stamped_at)
-                            })
-                        } else {
-                            false
-                        };
+                            });
                         if cleared {
                             window.refresh();
                         }

@@ -5,12 +5,13 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, ClickEvent, Context, Corner, Deferred, Div, Entity, EventEmitter,
-    ExternalPaths, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Render, SharedString, Stateful,
+    App, AppContext as _, Context, Corner, Deferred, Div, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, anchored, deferred, div,
     point, px,
 };
@@ -19,17 +20,21 @@ use medal_tools::multimodal::{
     MAX_IMAGE_BYTES, MAX_IPYNB_BYTES, MAX_PDF_INLINE_BYTES, detect_image_mime,
 };
 
-use crate::runtime::protocol::{AttachmentDraft, ClipboardImageData, UiCommand};
+use crate::runtime::protocol::{
+    AttachmentDraft, CatalogModelChoice, ClipboardImageData, UiCommand,
+};
 use crate::runtime::workspace_index::WorkspaceIndexHandle;
-use crate::state::SessionViewModel;
+use crate::state::types::ActiveModal;
+use crate::state::{AppState, SessionViewModel};
 use crate::theme::MedalTheme;
 use crate::ui::at_popup::{AtMentionSelection, AtPopupEvent, AtPopupView, detect_at_mention};
+use crate::ui::modals::model_picker::{ThinkingEffortChoice, format_context_window};
 use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, TextEditorMode, chrome,
 };
 use crate::ui::titlebar::{
-    format_model_effort_label, policy_mode_description, policy_mode_label, policy_mode_tone,
+    format_effort_label, policy_mode_description, policy_mode_label, policy_mode_tone,
     truncate_label,
 };
 
@@ -54,8 +59,6 @@ pub enum ComposerEvent {
     SendCommand(UiCommand),
     /// Open the native file picker to attach one or more files to the active session.
     OpenAttachPicker,
-    /// Open the fuzzy model & reasoning effort picker modal.
-    OpenModelPicker,
     /// Pick a new workspace folder.
     OpenProject,
     /// Open Settings directly on the Models & Providers section (when provider is unconfigured).
@@ -329,6 +332,8 @@ struct ComposerSessionSnapshot {
     workspace_root: PathBuf,
     branch_pending: bool,
     has_branch_error: bool,
+    has_config_error: bool,
+    config_error_seq: u64,
     /// Git-domain revision, tracked only while the branch popover is open so background
     /// overview refreshes do not repaint a closed composer.
     git_rev: u64,
@@ -350,14 +355,39 @@ impl ComposerSessionSnapshot {
             workspace_root: vm.model.workspace_root.clone(),
             branch_pending: vm.model.branch_pending,
             has_branch_error: vm.model.branch_error.is_some(),
+            has_config_error: vm.model.config_error.is_some(),
+            config_error_seq: vm.model.config_error_seq,
             git_rev: if branch_menu_open { revs.git } else { 0 },
         }
     }
 }
 
+const fn effort_choice_description(choice: ThinkingEffortChoice) -> &'static str {
+    match choice {
+        ThinkingEffortChoice::Off => "Disable extended thinking",
+        ThinkingEffortChoice::Low => "Light, fast reasoning",
+        ThinkingEffortChoice::Medium => "Balanced reasoning depth",
+        ThinkingEffortChoice::High => "Deep multi-step reasoning",
+        ThinkingEffortChoice::XHigh => "Extra-high architectural depth",
+        ThinkingEffortChoice::Max => "Maximum reasoning depth",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnabledModelOption {
+    qualified_id: String,
+    provider_id: String,
+    model_id: String,
+    short_name: String,
+    context_window: Option<u64>,
+    auth_ready: bool,
+    is_active: bool,
+}
+
 /// Multiline composer card with embedded [`TextEditor`], `@path` popup, staged attachments strip,
-/// interactive Model · Effort & Policy controls, drag-and-drop, and Send / Steer / Stop actions.
+/// interactive Model, Effort & Policy controls, drag-and-drop, and Send / Steer / Stop actions.
 pub struct ComposerView {
+    app_state: Entity<AppState>,
     session: Entity<SessionViewModel>,
     workspace_index: Option<WorkspaceIndexHandle>,
     editor: Entity<TextEditor>,
@@ -370,8 +400,16 @@ pub struct ComposerView {
     branch_input: Entity<TextEditor>,
     _branch_subscription: Subscription,
     policy_cursor: Option<PolicyMode>,
+    model_menu_cursor: Option<usize>,
+    model_menu_scroll: ScrollHandle,
+    effort_menu_cursor: Option<ThinkingEffortChoice>,
+    inline_error: Option<String>,
+    last_seen_config_error_seq: u64,
     dismissed_mention: Option<(usize, String)>,
     observed_snapshot: ComposerSessionSnapshot,
+    observed_enabled_models: Vec<String>,
+    observed_catalog: Arc<Vec<CatalogModelChoice>>,
+    _app_subscription: Subscription,
     session_subscription: Subscription,
     _editor_subscription: Subscription,
     _at_popup_subscription: Subscription,
@@ -382,6 +420,8 @@ impl fmt::Debug for ComposerView {
         f.debug_struct("ComposerView")
             .field("has_workspace_index", &self.workspace_index.is_some())
             .field("policy_menu_open", &self.policy_cursor.is_some())
+            .field("model_menu_open", &self.model_menu_cursor.is_some())
+            .field("effort_menu_open", &self.effort_menu_cursor.is_some())
             .field("branch_menu", &self.branch_menu)
             .field("dismissed_mention", &self.dismissed_mention)
             .finish_non_exhaustive()
@@ -397,8 +437,11 @@ impl Focusable for ComposerView {
 }
 
 impl ComposerView {
-    /// Construct a [`ComposerView`] bound to `session` and an optional [`WorkspaceIndexHandle`].
+    /// Construct a [`ComposerView`] bound to `app_state`, `session`, and an optional
+    /// [`WorkspaceIndexHandle`].
+    #[allow(clippy::too_many_lines)]
     pub fn new(
+        app_state: Entity<AppState>,
         session: Entity<SessionViewModel>,
         workspace_index: Option<WorkspaceIndexHandle>,
         cx: &mut Context<Self>,
@@ -429,8 +472,33 @@ impl ComposerView {
             },
         );
 
+        let (observed_enabled_models, observed_catalog) = {
+            let state = app_state.read(cx);
+            (
+                state.preferences.enabled_models.clone(),
+                Arc::clone(&state.catalog_models),
+            )
+        };
+        let app_subscription = cx.observe(&app_state, |this, state, cx| {
+            let st = state.read(cx);
+            let enabled_changed = st.preferences.enabled_models != this.observed_enabled_models;
+            let catalog_changed = this.is_model_menu_open()
+                && !Arc::ptr_eq(&st.catalog_models, &this.observed_catalog);
+            if enabled_changed {
+                this.observed_enabled_models
+                    .clone_from(&st.preferences.enabled_models);
+            }
+            if catalog_changed {
+                this.observed_catalog = Arc::clone(&st.catalog_models);
+            }
+            if enabled_changed || catalog_changed {
+                cx.notify();
+            }
+        });
+
         let session_subscription = Self::observe_session(&session, cx);
         let observed_snapshot = ComposerSessionSnapshot::capture(session.read(cx), false);
+        let last_seen_config_error_seq = observed_snapshot.config_error_seq;
 
         let compact_input =
             cx.new(|cx| TextEditor::single_line("Optional focus instructions…", cx));
@@ -468,6 +536,7 @@ impl ComposerView {
             _ => {}
         });
         let mut view = Self {
+            app_state,
             context_open: false,
             compact_input,
             _compact_subscription: compact_sub,
@@ -480,8 +549,16 @@ impl ComposerView {
             editor,
             at_popup,
             policy_cursor: None,
+            model_menu_cursor: None,
+            model_menu_scroll: ScrollHandle::new(),
+            effort_menu_cursor: None,
+            inline_error: None,
+            last_seen_config_error_seq,
             dismissed_mention: None,
             observed_snapshot,
+            observed_enabled_models,
+            observed_catalog,
+            _app_subscription: app_subscription,
             session_subscription,
             _editor_subscription: editor_subscription,
             _at_popup_subscription: at_popup_subscription,
@@ -505,8 +582,12 @@ impl ComposerView {
         self.session = session;
         self.workspace_index = workspace_index;
         self.policy_cursor = None;
+        self.model_menu_cursor = None;
+        self.effort_menu_cursor = None;
+        self.inline_error = None;
         self.dismissed_mention = None;
         self.observed_snapshot = ComposerSessionSnapshot::capture(self.session.read(cx), false);
+        self.last_seen_config_error_seq = self.observed_snapshot.config_error_seq;
         self.session_subscription = Self::observe_session(&self.session, cx);
         self.consume_session_prefill(cx);
         self.sync_placeholder(cx);
@@ -586,6 +667,44 @@ impl ComposerView {
             self.policy_cursor = None;
             cx.notify();
         }
+    }
+
+    /// Whether the anchored upward model selector menu is currently open.
+    pub const fn is_model_menu_open(&self) -> bool {
+        self.model_menu_cursor.is_some()
+    }
+
+    /// Dismiss the anchored upward model selector menu if open.
+    pub fn close_model_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.model_menu_cursor.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether the anchored upward thinking-effort selector menu is currently open.
+    pub const fn is_effort_menu_open(&self) -> bool {
+        self.effort_menu_cursor.is_some()
+    }
+
+    /// Dismiss the anchored upward thinking-effort selector menu if open.
+    pub fn close_effort_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.effort_menu_cursor.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close_all_popovers(&mut self, cx: &mut Context<Self>) {
+        self.policy_cursor = None;
+        self.model_menu_cursor = None;
+        self.effort_menu_cursor = None;
+        let _ = self.close_context(cx);
+        let _ = self.close_branch(cx);
     }
 
     /// Validate, classify, deduplicate, and stage one or more filesystem paths into `session`
@@ -677,12 +796,17 @@ impl ComposerView {
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
         cx.observe(session, |this, session, cx| {
-            let (next, branch_pending, has_branch_error) = {
+            let (next, branch_pending, has_branch_error, fresh_config_error) = {
                 let vm = session.read(cx);
+                let next = ComposerSessionSnapshot::capture(vm, this.is_branch_menu_open());
+                let fresh_err = (next.config_error_seq != this.last_seen_config_error_seq)
+                    .then(|| vm.model.config_error.clone())
+                    .flatten();
                 (
-                    ComposerSessionSnapshot::capture(vm, this.is_branch_menu_open()),
+                    next,
                     vm.model.branch_pending,
                     vm.model.branch_error.is_some(),
+                    fresh_err,
                 )
             };
             if this.branch_switch_requested && !branch_pending {
@@ -691,7 +815,22 @@ impl ComposerView {
                     this.close_branch(cx);
                 }
             }
-            if next != this.observed_snapshot {
+            let mut error_changed = false;
+            if next.config_error_seq != this.last_seen_config_error_seq {
+                this.last_seen_config_error_seq = next.config_error_seq;
+                let config_modal_open = matches!(
+                    this.app_state.read(cx).active_modal,
+                    Some(ActiveModal::Settings | ActiveModal::Auth { .. })
+                );
+                if !config_modal_open {
+                    this.inline_error = fresh_config_error;
+                    error_changed = true;
+                }
+            } else if !next.has_config_error && this.inline_error.is_some() {
+                this.inline_error = None;
+                error_changed = true;
+            }
+            if next != this.observed_snapshot || error_changed {
                 this.observed_snapshot = next;
                 this.consume_session_prefill(cx);
                 this.sync_placeholder(cx);
@@ -708,8 +847,7 @@ impl ComposerView {
             .session
             .update(cx, SessionViewModel::take_composer_prefill);
         if let Some(text) = prefill {
-            self.close_context(cx);
-            self.close_branch(cx);
+            self.close_all_popovers(cx);
             self.dismissed_mention = None;
             self.editor
                 .update(cx, |editor, cx| editor.set_text(text, cx));
@@ -775,9 +913,8 @@ impl ComposerView {
         let is_busy = self.session.read(cx).model.is_busy;
         let attachments = self.session.update(cx, SessionViewModel::take_attachments);
 
-        self.policy_cursor = None;
-        self.close_context(cx);
-        self.close_branch(cx);
+        self.close_all_popovers(cx);
+        self.inline_error = None;
         self.dismissed_mention = None;
         self.at_popup.update(cx, |popup, cx| {
             if popup.dismiss_changed() {
@@ -802,6 +939,14 @@ impl ComposerView {
 
         if self.policy_cursor.is_some() {
             self.policy_cursor = None;
+            cx.notify();
+            return;
+        }
+        if self.model_menu_cursor.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.effort_menu_cursor.take().is_some() {
             cx.notify();
             return;
         }
@@ -890,6 +1035,8 @@ impl ComposerView {
         });
         if self.at_popup.read(cx).is_open() {
             self.policy_cursor = None;
+            self.model_menu_cursor = None;
+            self.effort_menu_cursor = None;
         }
     }
 
@@ -921,6 +1068,7 @@ impl ComposerView {
     ///
     /// Strictly yields immediately when `editor.is_composing()` so macOS CJK IME candidate
     /// navigation is never intercepted.
+    #[allow(clippy::too_many_lines)]
     fn on_capture_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -950,6 +1098,79 @@ impl ComposerView {
                 "escape" => self.policy_cursor = None,
                 _ => {
                     self.close_policy_menu(cx);
+                    return;
+                }
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if let Some(cursor) = self.model_menu_cursor {
+            let options = self.resolve_enabled_model_options(cx);
+            let len = options.len();
+            match event.keystroke.key.as_str() {
+                "up" if len > 0 => {
+                    let idx = cursor.min(len - 1);
+                    let next_idx = (idx + len - 1) % len;
+                    self.model_menu_cursor = Some(next_idx);
+                    self.model_menu_scroll.scroll_to_item(next_idx);
+                }
+                "down" if len > 0 => {
+                    let idx = cursor.min(len - 1);
+                    let next_idx = (idx + 1) % len;
+                    self.model_menu_cursor = Some(next_idx);
+                    self.model_menu_scroll.scroll_to_item(next_idx);
+                }
+                "enter" => {
+                    self.model_menu_cursor = None;
+                    self.inline_error = None;
+                    if let Some(opt) = options.get(cursor.min(len.saturating_sub(1))) {
+                        if !opt.is_active {
+                            cx.emit(ComposerEvent::SendCommand(UiCommand::SwitchModel {
+                                model: opt.qualified_id.clone(),
+                            }));
+                        }
+                    } else {
+                        cx.emit(ComposerEvent::OpenModelsSettings);
+                    }
+                }
+                "escape" => self.model_menu_cursor = None,
+                _ => {
+                    let _ = self.close_model_menu(cx);
+                    return;
+                }
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if let Some(cursor) = self.effort_menu_cursor {
+            let choices = ThinkingEffortChoice::ALL;
+            let index = choices
+                .iter()
+                .position(|c| *c == cursor)
+                .unwrap_or_default();
+            match event.keystroke.key.as_str() {
+                "up" => {
+                    self.effort_menu_cursor =
+                        Some(choices[(index + choices.len() - 1) % choices.len()]);
+                }
+                "down" => {
+                    self.effort_menu_cursor = Some(choices[(index + 1) % choices.len()]);
+                }
+                "enter" => {
+                    self.effort_menu_cursor = None;
+                    self.inline_error = None;
+                    let target = cursor.to_config();
+                    if self.session.read(cx).model.thinking != target {
+                        cx.emit(ComposerEvent::SendCommand(UiCommand::SetThinking {
+                            thinking: target,
+                        }));
+                    }
+                }
+                "escape" => self.effort_menu_cursor = None,
+                _ => {
+                    let _ = self.close_effort_menu(cx);
                     return;
                 }
             }
@@ -1077,33 +1298,102 @@ impl ComposerView {
         strip
     }
 
-    fn render_model_pill(
+    fn resolve_enabled_model_options(&self, cx: &App) -> Vec<EnabledModelOption> {
+        let app_state = self.app_state.read(cx);
+        let enabled = &app_state.preferences.enabled_models;
+        if enabled.is_empty() {
+            return Vec::new();
+        }
+        let catalog: &[CatalogModelChoice] = if app_state.catalog_models.is_empty() {
+            &self.session.read(cx).model.catalog_models
+        } else {
+            &app_state.catalog_models
+        };
+        let session_model = &self.session.read(cx).model;
+        let active_provider = session_model.provider_id.as_str();
+        let active_model = session_model.model_id.as_str();
+
+        let mut options = Vec::with_capacity(enabled.len());
+        for qualified_id in enabled {
+            if let Some(choice) = catalog
+                .iter()
+                .find(|c| c.qualified_id() == qualified_id.as_str())
+            {
+                let short_name = choice
+                    .model_id
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&choice.model_id)
+                    .to_owned();
+                let is_active = active_model == choice.model_id
+                    && (active_provider.is_empty() || active_provider == choice.provider_id);
+                options.push(EnabledModelOption {
+                    qualified_id: qualified_id.clone(),
+                    provider_id: choice.provider_id.clone(),
+                    model_id: choice.model_id.clone(),
+                    short_name,
+                    context_window: (choice.context_window > 0).then_some(choice.context_window),
+                    auth_ready: choice.auth_ready,
+                    is_active,
+                });
+            } else {
+                let (provider_id, model_id) = qualified_id
+                    .split_once('/')
+                    .unwrap_or(("custom", qualified_id.as_str()));
+                let short_name = model_id.rsplit('/').next().unwrap_or(model_id).to_owned();
+                let is_active = (active_model == model_id
+                    && (active_provider.is_empty() || active_provider == provider_id))
+                    || active_model == qualified_id.as_str();
+                options.push(EnabledModelOption {
+                    qualified_id: qualified_id.clone(),
+                    provider_id: provider_id.to_owned(),
+                    model_id: model_id.to_owned(),
+                    short_name,
+                    context_window: None,
+                    auth_ready: true,
+                    is_active,
+                });
+            }
+        }
+        options
+    }
+
+    fn render_model_control(
+        &self,
         model_id: &str,
-        thinking: &ThinkingConfig,
         provider_ready: bool,
+        window: &Window,
         theme: &MedalTheme,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
+        let open = self.is_model_menu_open();
         let label = if provider_ready {
-            let name = model_id.rsplit('/').next().unwrap_or(model_id);
-            format_model_effort_label(&truncate_label(name, 28), thinking)
+            let trimmed = model_id.trim();
+            if trimmed.is_empty() {
+                "Select model".to_owned()
+            } else {
+                let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+                truncate_label(name, 24)
+            }
         } else {
             "Configure model".to_owned()
         };
         let hover_bg = theme.bg_surface_hover;
         let active_bg = theme.bg_surface_active;
         let text_primary = theme.text_primary;
-        div()
+
+        let trigger = div()
             .id("composer-model-pill")
             .debug_selector(|| "composer-model".into())
             .flex()
             .min_w_0()
             .overflow_hidden()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(3.0))
             .h(px(28.))
-            .px(px(8.0))
+            .px(px(5.0))
             .rounded(px(8.))
+            .when(open, |el| el.bg(theme.bg_surface_hover))
             .text_size(MedalTheme::text_sm())
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.text_primary)
@@ -1111,20 +1401,447 @@ impl ComposerView {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg).text_color(text_primary))
             .active(move |s| s.bg(active_bg))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
-                this.policy_cursor = None;
-                this.close_context(cx);
-                this.close_branch(cx);
-                if provider_ready {
-                    cx.emit(ComposerEvent::OpenModelPicker);
-                } else {
-                    cx.emit(ComposerEvent::OpenModelsSettings);
-                }
-                cx.notify();
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    // Use render-time `open` because `on_mouse_down_out` runs in Capture phase
+                    // before this Bubble listener and already closed the popover.
+                    this.close_all_popovers(cx);
+                    let options = this.resolve_enabled_model_options(cx);
+                    if !provider_ready && !options.iter().any(|opt| opt.auth_ready) {
+                        cx.emit(ComposerEvent::OpenModelsSettings);
+                        cx.notify();
+                        return;
+                    }
+                    this.focus_editor(window, cx);
+                    if !open {
+                        let initial_idx = options.iter().position(|opt| opt.is_active).unwrap_or(0);
+                        this.model_menu_cursor = Some(initial_idx);
+                        this.model_menu_scroll.scroll_to_item(initial_idx);
+                        if this.app_state.read(cx).catalog_models.is_empty() {
+                            cx.emit(ComposerEvent::SendCommand(UiCommand::RefreshCatalog));
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+            .child(chrome::toolbar_icon(
+                chrome::ToolbarIcon::Chevron(open),
+                theme.text_secondary,
+            ));
+
+        div()
+            .relative()
+            .flex()
+            .min_w_0()
+            .child(trigger)
+            .children(self.model_menu_cursor.map(|cursor| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .child(self.render_model_popover(cursor, window, theme, cx))
             }))
-            .child(div().min_w_0().truncate().child(label))
-            .child(icons::icon_xs(IconName::ChevronDown, theme.text_secondary))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_model_popover(
+        &self,
+        cursor: usize,
+        window: &Window,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Deferred {
+        let size = window.viewport_size();
+        let options = self.resolve_enabled_model_options(cx);
+        let max_list_h = px(260.).min((size.height - px(180.)).max(px(100.)));
+        let hover = theme.bg_surface_hover;
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(9.))
+            .h(px(26.))
+            .text_size(MedalTheme::text_xs())
+            .text_color(theme.text_muted)
+            .child(div().font_weight(FontWeight::MEDIUM).child("Models"))
+            .child(
+                div()
+                    .id("composer-model-manage")
+                    .debug_selector(|| "model-menu-manage".into())
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .text_size(MedalTheme::text_xs())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.accent)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.close_model_menu(cx);
+                        cx.emit(ComposerEvent::OpenModelsSettings);
+                    }))
+                    .child("Settings…"),
+            );
+
+        let mut menu = chrome::card_shell(theme)
+            .id("composer-model-popover")
+            .occlude()
+            .debug_selector(|| "model-menu".into())
+            .w(px(300.).min(size.width - px(32.)))
+            .p(px(5.))
+            .rounded(px(13.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                let _ = this.close_model_menu(cx);
+            }))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(header);
+
+        if options.is_empty() {
+            menu = menu.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .px(px(9.))
+                    .py(px(10.))
+                    .child(
+                        div()
+                            .text_size(MedalTheme::text_sm())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child("No models enabled"),
+                    )
+                    .child(
+                        div()
+                            .text_size(MedalTheme::text_xs())
+                            .text_color(theme.text_muted)
+                            .child("Enable models in Settings → Models to show them here."),
+                    )
+                    .child(
+                        chrome::button(
+                            "composer-model-open-settings",
+                            "Open Model Settings",
+                            ButtonVariant::Secondary,
+                            ButtonSize::Sm,
+                            theme,
+                        )
+                        .debug_selector(|| "model-menu-open-settings".into())
+                        .w_full()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.close_model_menu(cx);
+                            cx.emit(ComposerEvent::OpenModelsSettings);
+                        })),
+                    ),
+            );
+        } else {
+            let clamped_cursor = cursor.min(options.len() - 1);
+            let mut list = div()
+                .id("composer-model-list")
+                .track_scroll(&self.model_menu_scroll)
+                .w_full()
+                .max_h(max_list_h)
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(1.));
+
+            for (idx, opt) in options.into_iter().enumerate() {
+                let selected = opt.is_active;
+                let auth_ready = opt.auth_ready;
+                let highlighted = idx == clamped_cursor;
+                let spec = opt.qualified_id.clone();
+                let selector_spec = opt.qualified_id;
+                let sub = match opt.context_window {
+                    Some(ctx) => format!("{} · {}", opt.provider_id, format_context_window(ctx)),
+                    None => opt.provider_id,
+                };
+                list = list.child(
+                    div()
+                        .id(("composer-model-opt", idx))
+                        .debug_selector(move || format!("model-opt-{selector_spec}"))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .px(px(9.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .when(highlighted && !selected, |row| row.bg(hover))
+                        .when(selected, |row| row.bg(theme.bg_surface_active))
+                        .hover(move |s| s.bg(hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let _ = this.close_model_menu(cx);
+                            this.inline_error = None;
+                            this.focus_editor(window, cx);
+                            if !selected {
+                                cx.emit(ComposerEvent::SendCommand(UiCommand::SwitchModel {
+                                    model: spec.clone(),
+                                }));
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(MedalTheme::text_sm())
+                                        .line_height(px(15.))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(theme.text_primary)
+                                        .child(opt.short_name),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(MedalTheme::text_xs())
+                                        .line_height(px(14.))
+                                        .text_color(theme.text_muted)
+                                        .child(sub),
+                                ),
+                        )
+                        .when(!auth_ready && !selected, |row| {
+                            row.child(chrome::badge("No key", BadgeTone::Neutral, theme))
+                        })
+                        .when(selected, |row| {
+                            row.child(chrome::toolbar_icon(
+                                chrome::ToolbarIcon::Check,
+                                theme.text_primary,
+                            ))
+                        }),
+                );
+            }
+            menu = menu.child(list);
+        }
+
+        deferred(
+            anchored()
+                .anchor(Corner::BottomRight)
+                .snap_to_window_with_margin(px(8.))
+                .offset(point(px(0.), px(-6.)))
+                .child(menu),
+        )
+        .with_priority(2)
+    }
+
+    fn render_effort_control(
+        &self,
+        thinking: &ThinkingConfig,
+        window: &Window,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let open = self.is_effort_menu_open();
+        let active = ThinkingEffortChoice::from_config(thinking);
+        let label = format_effort_label(thinking);
+        let hover_bg = theme.bg_surface_hover;
+        let active_bg = theme.bg_surface_active;
+        let text_color = if thinking.is_enabled() {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        };
+
+        let trigger = div()
+            .id("composer-effort-pill")
+            .debug_selector(|| "composer-effort".into())
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.0))
+            .h(px(28.))
+            .px(px(5.0))
+            .rounded(px(8.))
+            .when(open, |el| el.bg(theme.bg_surface_hover))
+            .text_size(MedalTheme::text_sm())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(text_color)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg).text_color(theme.text_primary))
+            .active(move |s| s.bg(active_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    // Use render-time `open` because `on_mouse_down_out` runs in Capture phase
+                    // before this Bubble listener and already closed the popover.
+                    this.close_all_popovers(cx);
+                    this.focus_editor(window, cx);
+                    if !open {
+                        this.effort_menu_cursor = Some(active);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(label)
+            .child(chrome::toolbar_icon(
+                chrome::ToolbarIcon::Chevron(open),
+                theme.text_secondary,
+            ));
+
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(trigger)
+            .children(self.effort_menu_cursor.map(|cursor| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .child(Self::render_effort_popover(
+                        active, cursor, window, theme, cx,
+                    ))
+            }))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_effort_popover(
+        active: ThinkingEffortChoice,
+        cursor: ThinkingEffortChoice,
+        window: &Window,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Deferred {
+        let size = window.viewport_size();
+        let mut menu = chrome::card_shell(theme)
+            .id("composer-effort-popover")
+            .occlude()
+            .debug_selector(|| "effort-menu".into())
+            .w(px(236.).min(size.width - px(32.)))
+            .p(px(5.))
+            .rounded(px(13.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                let _ = this.close_effort_menu(cx);
+            }))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(9.))
+                    .h(px(26.))
+                    .text_size(MedalTheme::text_xs())
+                    .text_color(theme.text_muted)
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Thinking effort"),
+                    ),
+            );
+
+        for choice in ThinkingEffortChoice::ALL {
+            let row_id = SharedString::from(format!("composer-effort-opt-{}", choice.label()));
+            let hover = theme.bg_surface_hover;
+            let selected = choice == active;
+            menu = menu.child(
+                div()
+                    .id(row_id)
+                    .debug_selector(move || format!("effort-{}", choice.label()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(9.))
+                    .py(px(5.))
+                    .gap(px(4.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(choice == cursor && !selected, |row| row.bg(hover))
+                    .when(selected, |row| row.bg(theme.bg_surface_active))
+                    .hover(move |s| s.bg(hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let _ = this.close_effort_menu(cx);
+                        this.inline_error = None;
+                        this.focus_editor(window, cx);
+                        let target = choice.to_config();
+                        if this.session.read(cx).model.thinking != target {
+                            cx.emit(ComposerEvent::SendCommand(UiCommand::SetThinking {
+                                thinking: target,
+                            }));
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(MedalTheme::text_sm())
+                                    .line_height(px(15.))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(theme.text_primary)
+                                    .child(choice.label()),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(MedalTheme::text_xs())
+                                    .line_height(px(14.))
+                                    .text_color(theme.text_muted)
+                                    .child(effort_choice_description(choice)),
+                            ),
+                    )
+                    .when(selected, |row| {
+                        row.child(chrome::toolbar_icon(
+                            chrome::ToolbarIcon::Check,
+                            theme.text_primary,
+                        ))
+                    }),
+            );
+        }
+
+        deferred(
+            anchored()
+                .anchor(Corner::BottomRight)
+                .snap_to_window_with_margin(px(8.))
+                .offset(point(px(0.), px(-6.)))
+                .child(menu),
+        )
+        .with_priority(2)
     }
 
     fn render_policy_control(
@@ -1150,9 +1867,9 @@ impl ComposerView {
             .debug_selector(|| "composer-mode".into())
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(4.))
             .h(px(28.))
-            .px(px(8.))
+            .px(px(5.))
             .rounded(px(8.))
             .when(open, |el| el.bg(theme.bg_surface_hover))
             .text_size(MedalTheme::text_sm())
@@ -1165,8 +1882,7 @@ impl ComposerView {
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.close_context(cx);
-                    this.close_branch(cx);
+                    this.close_all_popovers(cx);
                     this.focus_editor(window, cx);
                     this.policy_cursor = (!open && !ev.modifiers.shift).then_some(mode);
                     if ev.modifiers.shift {
@@ -1311,7 +2027,8 @@ impl ComposerView {
         use crate::ui::inspector::context_tab::render_context_tab;
         self.context_open.then(|| {
             let size = window.viewport_size();
-            let content = render_context_tab(self, theme, cx);
+            let max_h = px(680.).min((size.height - px(100.)).max(px(220.)));
+            let content = render_context_tab(self, max_h, theme, cx);
             deferred(
                 anchored()
                     .anchor(Corner::BottomRight)
@@ -1325,8 +2042,7 @@ impl ComposerView {
                             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                 this.close_context(cx);
                             }))
-                            .w(px(408.).min(size.width - px(32.)))
-                            .h(px(520.).min(size.height - px(110.)))
+                            .w(px(420.).min(size.width - px(32.)))
                             .overflow_hidden()
                             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                             .child(content),
@@ -1341,8 +2057,7 @@ impl ComposerView {
             self.close_context(cx);
             self.focus_editor(window, cx);
         } else {
-            self.policy_cursor = None;
-            self.close_branch(cx);
+            self.close_all_popovers(cx);
             self.context_open = true;
             cx.emit(ComposerEvent::SendCommand(UiCommand::RefreshStatus));
             cx.notify();
@@ -1354,8 +2069,7 @@ impl ComposerView {
             self.close_branch(cx);
             self.focus_editor(window, cx);
         } else {
-            self.policy_cursor = None;
-            self.close_context(cx);
+            self.close_all_popovers(cx);
             self.branch_menu = BranchMenuMode::List;
             self.branch_input.update(cx, |ed, cx| {
                 ed.clear(cx);
@@ -1965,9 +2679,9 @@ impl ComposerView {
             .debug_selector(|| "composer-context".into())
             .flex()
             .items_center()
-            .gap(px(5.))
+            .gap(px(3.))
             .h(px(28.))
-            .px(px(7.))
+            .px(px(5.))
             .rounded(px(8.))
             .when(was_open, |s| s.bg(hover))
             .cursor_pointer()
@@ -1995,16 +2709,9 @@ impl ComposerView {
     }
 
     fn render_status(&self, window: &Window, theme: &MedalTheme, cx: &Context<Self>) -> Div {
-        use crate::ui::inspector::context_tab::format_compact_tokens;
         let model = &self.session.read(cx).model;
         let project = crate::ui::titlebar::format_workspace_badge_name(&model.workspace_root);
         let hover = theme.bg_surface_hover;
-        let was_open = self.context_open;
-        let usage = model
-            .status
-            .as_ref()
-            .map(|s| &s.context)
-            .filter(|b| b.context_window > 0);
         let item = |id: &'static str| {
             div()
                 .id(id)
@@ -2042,28 +2749,6 @@ impl ComposerView {
                     .child(self.render_branch_control(branch, window, theme, cx))
             })
             .child(div().flex_1().min_w_0())
-            .children(usage.map(|b| {
-                item("composer-tokens")
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.toggle_context(was_open, window, cx);
-                        }),
-                    )
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(format_compact_tokens(b.total_estimated_tokens)),
-                    )
-                    .child(div().text_color(theme.text_muted).child(format!(
-                        "/ {} tokens",
-                        format_compact_tokens(b.context_window)
-                    )))
-            }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2087,16 +2772,15 @@ impl ComposerView {
             theme,
         )
         .debug_selector(|| "composer-attach".into())
-        .size(px(28.))
+        .size(px(26.))
         .rounded(px(8.))
         .on_click(cx.listener(|this, _ev, _window, cx| {
-            this.policy_cursor = None;
-            this.close_context(cx);
-            this.close_branch(cx);
+            this.close_all_popovers(cx);
             cx.emit(ComposerEvent::OpenAttachPicker);
         }));
 
-        let model_pill = Self::render_model_pill(model_id, thinking, provider_ready, theme, cx);
+        let model_control = self.render_model_control(model_id, provider_ready, window, theme, cx);
+        let effort_control = self.render_effort_control(thinking, window, theme, cx);
         let policy_control = self.render_policy_control(policy_mode, theme, cx);
 
         let context = self.render_context(window, theme, cx);
@@ -2105,13 +2789,14 @@ impl ComposerView {
             .w_full()
             .flex()
             .items_center()
-            .gap(px(3.))
-            .px(px(9.))
+            .gap(px(2.))
+            .px(px(6.))
             .pb(px(8.))
             .child(attach_btn)
             .child(policy_control)
             .child(div().flex_1().min_w_0())
-            .child(model_pill)
+            .child(model_control)
+            .child(effort_control)
             .child(context)
             .child(right)
     }
@@ -2185,7 +2870,7 @@ impl ComposerView {
             ButtonVariant::Primary,
             theme,
         )
-        .size(px(30.))
+        .size(px(28.))
         .rounded_full()
         .on_click(cx.listener(|this, _ev, _window, cx| {
             this.submit_prompt_or_steer(cx);
@@ -2200,6 +2885,8 @@ impl ComposerView {
         !self.context_open
             && !self.is_branch_menu_open()
             && !self.is_policy_menu_open()
+            && !self.is_model_menu_open()
+            && !self.is_effort_menu_open()
             && self.at_popup.read(cx).is_open()
     }
 
@@ -2221,6 +2908,64 @@ impl ComposerView {
             )
             .with_priority(2),
         )
+    }
+    fn render_inline_error_banner(
+        err: String,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id("composer-inline-error")
+            .debug_selector(|| "composer-inline-error".into())
+            .w_full()
+            .mb(px(6.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(10.0))
+            .bg(theme.danger_subtle)
+            .border_1()
+            .border_color(theme.danger.opacity(0.35))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(icons::icon_xs(IconName::AlertTriangle, theme.danger)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(MedalTheme::text_xs())
+                            .text_color(theme.danger)
+                            .child(SharedString::from(err)),
+                    ),
+            )
+            .child(
+                chrome::svg_icon_button_sized(
+                    "composer-inline-error-dismiss",
+                    IconName::X,
+                    px(12.0),
+                    ButtonVariant::Ghost,
+                    theme,
+                )
+                .debug_selector(|| "composer-inline-error-dismiss".into())
+                .size(px(20.0))
+                .flex_shrink_0()
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.inline_error = None;
+                    cx.notify();
+                })),
+            )
     }
 }
 
@@ -2274,17 +3019,10 @@ impl Render for ComposerView {
             .child(
                 div()
                     .w_full()
-                    .px(MedalTheme::space_3())
+                    .px(px(14.0))
                     .py(px(10.0))
                     .flex()
                     .items_start()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .mt(px(3.0))
-                            .flex_shrink_0()
-                            .child(icons::icon_sm(IconName::ChevronRight, theme.accent)),
-                    )
                     .child(div().flex_1().min_w_0().child(self.editor.clone())),
             )
             .child(self.render_bottom_bar(
@@ -2311,13 +3049,17 @@ impl Render for ComposerView {
             anchor = anchor.child(self.render_at_popup_overlay(window));
         }
 
+        if let Some(err) = self.inline_error.clone() {
+            anchor = anchor.child(Self::render_inline_error_banner(err, &theme, cx));
+        }
+
         div()
             .w_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .items_center()
-            .px(MedalTheme::space_4())
+            .px(MedalTheme::space_3())
             .pt(MedalTheme::space_2())
             .pb(MedalTheme::space_3())
             .child(
@@ -2553,6 +3295,7 @@ mod tests {
     }
 
     struct ComposerTestFixture<'a> {
+        app_state: Entity<AppState>,
         session: Entity<SessionViewModel>,
         composer: Entity<ComposerView>,
         events: Rc<RefCell<Vec<ComposerEvent>>>,
@@ -2565,8 +3308,12 @@ mod tests {
         index: Option<&WorkspaceIndexHandle>,
         cx: &'a mut TestAppContext,
     ) -> ComposerTestFixture<'a> {
+        use crate::state::types::DesktopPreferences;
+
         let events: Rc<RefCell<Vec<ComposerEvent>>> = Rc::new(RefCell::new(Vec::new()));
         let events_clone = events.clone();
+        let app_slot: Rc<RefCell<Option<Entity<AppState>>>> = Rc::new(RefCell::new(None));
+        let app_slot_clone = app_slot.clone();
         let session_slot: Rc<RefCell<Option<Entity<SessionViewModel>>>> =
             Rc::new(RefCell::new(None));
         let session_slot_clone = session_slot.clone();
@@ -2575,13 +3322,15 @@ mod tests {
         let index_owned = index.cloned();
 
         let (composer, vcx) = cx.add_window_view(|window, cx| {
+            let app_state = AppState::create(DesktopPreferences::default(), cx);
+            *app_slot_clone.borrow_mut() = Some(app_state.clone());
             let session = cx.new(|_cx| {
                 let mut vm = SessionViewModel::new(TabId::new(), ws_buf.clone());
                 vm.composer_prefill.clone_from(&prefill_owned);
                 vm
             });
             *session_slot_clone.borrow_mut() = Some(session.clone());
-            let view = ComposerView::new(session, index_owned.clone(), cx);
+            let view = ComposerView::new(app_state, session, index_owned.clone(), cx);
             let entity = cx.entity();
             cx.subscribe(&entity, move |_this, _emitter, ev: &ComposerEvent, _cx| {
                 events_clone.borrow_mut().push(ev.clone());
@@ -2592,8 +3341,10 @@ mod tests {
             view
         });
         vcx.run_until_parked();
+        let app_state = app_slot.borrow().clone().expect("app_state entity");
         let session = session_slot.borrow().clone().expect("session entity");
         ComposerTestFixture {
+            app_state,
             session,
             composer,
             events,
@@ -2617,6 +3368,7 @@ mod tests {
             composer,
             events,
             vcx,
+            ..
         } = setup_composer_fixture(dir.path(), Some("rewound prompt"), Some(&index_handle), cx);
 
         composer.read_with(vcx, |view, cx| {
@@ -2677,6 +3429,7 @@ mod tests {
             composer,
             events,
             vcx,
+            ..
         } = setup_composer_fixture(dir.path(), None, None, cx);
 
         vcx.write_to_clipboard(gpui::ClipboardItem::from(gpui::Image::from_bytes(
@@ -2762,12 +3515,15 @@ mod tests {
 
     #[gpui::test]
     fn context_panel_compaction_respects_busy_session(cx: &mut TestAppContext) {
+        use crate::state::types::DesktopPreferences;
+
+        let app_state = cx.update(|cx| AppState::create(DesktopPreferences::default(), cx));
         let session_a =
             cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/a"), cx));
         let session_b =
             cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/b"), cx));
 
-        let composer = cx.new(|cx| ComposerView::new(session_a.clone(), None, cx));
+        let composer = cx.new(|cx| ComposerView::new(app_state, session_a.clone(), None, cx));
         let emitted: Rc<RefCell<Vec<ComposerEvent>>> = Rc::new(RefCell::new(Vec::new()));
         let emitted_clone = Rc::clone(&emitted);
 
@@ -2821,6 +3577,7 @@ mod tests {
             composer,
             events,
             vcx,
+            ..
         } = setup_composer_fixture(Path::new("/tmp/project"), None, None, cx);
 
         session.update(vcx, |vm, cx| {
@@ -2940,6 +3697,7 @@ mod tests {
             composer,
             events,
             vcx,
+            ..
         } = setup_composer_fixture(dir.path(), Some("inspect @not"), None, cx);
 
         // Simulate `@` popup open in indexing state (no matches yet).
@@ -2984,5 +3742,334 @@ mod tests {
         session.read_with(vcx, |vm, _| {
             assert_eq!(vm.attachments.len(), 1);
         });
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn model_and_effort_upward_menus_are_separate_and_show_only_enabled_models(
+        cx: &mut TestAppContext,
+    ) {
+        use medal_protocol::{ReasoningEffort, WireProtocol};
+
+        let ComposerTestFixture {
+            app_state,
+            session,
+            composer,
+            events,
+            vcx,
+        } = setup_composer_fixture(Path::new("/tmp/project"), None, None, cx);
+
+        let catalog = vec![
+            CatalogModelChoice {
+                provider_id: "anthropic".to_owned(),
+                model_id: "claude-sonnet-5-6".to_owned(),
+                display_name: "Claude Sonnet 5.6".to_owned(),
+                protocol: WireProtocol::AnthropicMessages,
+                context_window: 200_000,
+                max_output_tokens: 16_384,
+                supports_thinking: true,
+                pricing: None,
+                auth_ready: true,
+                auth_tag: Some("auth.json".to_owned()),
+            },
+            CatalogModelChoice {
+                provider_id: "openai".to_owned(),
+                model_id: "gpt-6.3".to_owned(),
+                display_name: "GPT 6.3".to_owned(),
+                protocol: WireProtocol::OpenAiResponses,
+                context_window: 400_000,
+                max_output_tokens: 32_768,
+                supports_thinking: true,
+                pricing: None,
+                auth_ready: true,
+                auth_tag: Some("auth.json".to_owned()),
+            },
+            CatalogModelChoice {
+                provider_id: "deepseek".to_owned(),
+                model_id: "deepseek-r2".to_owned(),
+                display_name: "DeepSeek R2".to_owned(),
+                protocol: WireProtocol::OpenAiChat,
+                context_window: 128_000,
+                max_output_tokens: 8_192,
+                supports_thinking: true,
+                pricing: None,
+                auth_ready: false,
+                auth_tag: None,
+            },
+        ];
+
+        app_state.update(vcx, |state, cx| {
+            state.set_catalog(catalog, Vec::new(), Vec::new(), cx);
+        });
+        session.update(vcx, |vm, cx| {
+            vm.model.provider_ready = true;
+            vm.model.provider_id = "anthropic".to_owned();
+            vm.model.model_id = "claude-sonnet-5-6".to_owned();
+            vm.model.thinking = ThinkingConfig::adaptive(ReasoningEffort::Medium);
+            vm.model.revisions.bump_header();
+            vm.model.revisions.bump_composer();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        // Model and effort triggers are separate controls on the same row.
+        let model_btn = vcx.debug_bounds("composer-model").unwrap();
+        let effort_btn = vcx.debug_bounds("composer-effort").unwrap();
+        assert_eq!(model_btn.center().y, effort_btn.center().y);
+        assert!(model_btn.right() <= effort_btn.left());
+
+        // With zero models enabled in Settings, model upward menu shows empty state + Settings CTA.
+        vcx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(composer.read_with(vcx, |v, _| v.is_model_menu_open()));
+        let model_menu = vcx.debug_bounds("model-menu").unwrap();
+        assert!(
+            model_menu.top() < model_btn.top(),
+            "{model_menu:?} {model_btn:?}"
+        );
+        assert!(
+            vcx.debug_bounds("model-opt-anthropic/claude-sonnet-5-6")
+                .is_none()
+        );
+        let open_settings_btn = vcx.debug_bounds("model-menu-open-settings").unwrap();
+        events.borrow_mut().clear();
+        vcx.simulate_click(open_settings_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!composer.read_with(vcx, |v, _| v.is_model_menu_open()));
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [ComposerEvent::OpenModelsSettings]
+        ));
+
+        // Enable two models in Settings -> only those two appear in the upward model menu.
+        app_state.update(vcx, |state, cx| {
+            state.set_model_enabled("anthropic/claude-sonnet-5-6", true, cx);
+            state.set_model_enabled("openai/gpt-6.3", true, cx);
+        });
+        vcx.run_until_parked();
+
+        let model_btn = vcx.debug_bounds("composer-model").unwrap();
+        vcx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("model-opt-anthropic/claude-sonnet-5-6")
+                .is_some()
+        );
+        let gpt_opt = vcx.debug_bounds("model-opt-openai/gpt-6.3").unwrap();
+        assert!(
+            vcx.debug_bounds("model-opt-deepseek/deepseek-r2").is_none(),
+            "disabled catalog models must not appear in the composer model menu"
+        );
+
+        events.borrow_mut().clear();
+        vcx.simulate_click(gpt_opt.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!composer.read_with(vcx, |v, _| v.is_model_menu_open()));
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [ComposerEvent::SendCommand(UiCommand::SwitchModel { model })]
+                if model == "openai/gpt-6.3"
+        ));
+
+        // Clicking the model trigger a second time toggles the popover closed.
+        let model_btn = vcx.debug_bounds("composer-model").unwrap();
+        vcx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(composer.read_with(vcx, |v, _| v.is_model_menu_open()));
+        vcx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!composer.read_with(vcx, |v, _| v.is_model_menu_open()));
+
+        // Clicking effort opens its own upward menu, toggles closed on second click, and switches
+        // thinking effort independently.
+        let effort_btn = vcx.debug_bounds("composer-effort").unwrap();
+        vcx.simulate_click(effort_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(composer.read_with(vcx, |v, _| v.is_effort_menu_open()));
+        vcx.simulate_click(effort_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!composer.read_with(vcx, |v, _| v.is_effort_menu_open()));
+
+        vcx.simulate_click(effort_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(composer.read_with(vcx, |v, _| v.is_effort_menu_open()));
+        let effort_menu = vcx.debug_bounds("effort-menu").unwrap();
+        assert!(
+            effort_menu.top() < effort_btn.top(),
+            "{effort_menu:?} {effort_btn:?}"
+        );
+
+        let high_opt = vcx.debug_bounds("effort-High").unwrap();
+        events.borrow_mut().clear();
+        vcx.simulate_click(high_opt.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!composer.read_with(vcx, |v, _| v.is_effort_menu_open()));
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [ComposerEvent::SendCommand(UiCommand::SetThinking { thinking })]
+                if *thinking == ThinkingConfig::adaptive(ReasoningEffort::High)
+        ));
+
+        // Even when the current session's provider is unready, clicking the model pill opens
+        // the popover if at least one enabled model has ready credentials.
+        session.update(vcx, |vm, cx| {
+            vm.model.provider_ready = false;
+            vm.model.revisions.bump_composer();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let model_btn = vcx.debug_bounds("composer-model").unwrap();
+        events.borrow_mut().clear();
+        vcx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(composer.read_with(vcx, |v, _| v.is_model_menu_open()));
+        assert_eq!(events.borrow().len(), 0);
+    }
+
+    #[gpui::test]
+    fn config_error_surfaces_inline_above_composer_only_when_settings_closed(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::runtime::protocol::BridgeEvent;
+
+        let ComposerTestFixture {
+            app_state,
+            session,
+            composer,
+            vcx,
+            ..
+        } = setup_composer_fixture(Path::new("/tmp/project"), None, None, cx);
+
+        let model_top_before = vcx.debug_bounds("composer-model").unwrap().top();
+
+        // When Settings modal is open, ConfigError stays inside Settings rather than duplicating
+        // above the composer.
+        app_state.update(vcx, |state, cx| {
+            state.open_modal(ActiveModal::Settings, cx);
+        });
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(
+                BridgeEvent::ConfigError("invalid setting in modal".to_owned()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("composer-inline-error").is_none());
+        assert_eq!(composer.read_with(vcx, |v, _| v.inline_error.clone()), None);
+
+        // When no Settings modal is open (e.g. switching to an unconfigured model from Composer),
+        // ConfigError renders as a dismissible banner above the composer without transcript noise.
+        app_state.update(vcx, |state, cx| {
+            state.close_modal(cx);
+        });
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(
+                BridgeEvent::ConfigError("Failed to switch model: missing API key".to_owned()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("composer-inline-error").is_some());
+        assert!(vcx.debug_bounds("composer-model").unwrap().top() > model_top_before);
+        assert_eq!(session.read_with(vcx, |vm, _| vm.model.items.len()), 0);
+
+        let dismiss = vcx.debug_bounds("composer-inline-error-dismiss").unwrap();
+        vcx.simulate_click(dismiss.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(composer.read_with(vcx, |v, _| v.inline_error.clone()), None);
+        assert_eq!(
+            vcx.debug_bounds("composer-model").unwrap().top(),
+            model_top_before
+        );
+    }
+
+    #[gpui::test]
+    fn context_popover_renders_metric_tiles_and_compaction_without_ellipsis_collapse(
+        cx: &mut TestAppContext,
+    ) {
+        use medal_core::{ContextBreakdown, ContextBudget, SessionStatus, TokenEstimateSource};
+        use medal_protocol::{SessionId, TokenUsage};
+
+        let ComposerTestFixture {
+            session,
+            composer,
+            vcx,
+            ..
+        } = setup_composer_fixture(Path::new("/tmp/project"), None, None, cx);
+        vcx.simulate_resize(gpui::size(px(1200.), px(820.)));
+
+        let usage = TokenUsage {
+            input_tokens: 14_800,
+            output_tokens: 3_400,
+            cache_read_tokens: 52_400,
+            cache_write_tokens: 0,
+        };
+        session.update(vcx, |vm, cx| {
+            vm.model.cumulative_usage = usage;
+            vm.model.status = Some(SessionStatus {
+                session_id: SessionId::new(),
+                title: Some("你好".to_owned()),
+                workspace_root: Some("/tmp/project".to_owned()),
+                model: "deepseek-v4.1-flash".to_owned(),
+                provider: Some("my-gateway".to_owned()),
+                head_entry_id: None,
+                policy_mode: PolicyMode::Standard,
+                thinking: ThinkingConfig::disabled(),
+                budget: ContextBudget::default(),
+                cumulative_usage: usage,
+                context: ContextBreakdown {
+                    system_prompt_tokens: 2_300,
+                    tools_tokens: 7_400,
+                    compaction_summary_tokens: 0,
+                    messages_tokens: 15_200,
+                    total_estimated_tokens: 24_900,
+                    estimate_source: TokenEstimateSource::AnchoredUsage,
+                    context_window: 200_000,
+                    effective_input_limit: 191_800,
+                    compaction_trigger_tokens: 153_400,
+                    utilization_percent: 12,
+                    needs_compaction: false,
+                    checkpoint_id: None,
+                    active_message_count: 8,
+                    active_entry_count: 16,
+                    total_dag_entries: 18,
+                },
+                todos: Vec::new(),
+            });
+            vm.model.revisions.bump_context();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        // Bottom-right context token button was removed.
+        assert!(vcx.debug_bounds("composer-tokens").is_none());
+
+        let ctx_btn = vcx.debug_bounds("composer-context").unwrap();
+        vcx.simulate_click(ctx_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(composer.read_with(vcx, |v, _| v.context_open));
+
+        let popover = vcx.debug_bounds("context-popover").unwrap();
+        for (selector, val_selector) in [
+            ("context-metric-io", "context-metric-io-value"),
+            ("context-metric-cache", "context-metric-cache-value"),
+            ("context-metric-cost", "context-metric-cost-value"),
+            ("context-metric-source", "context-metric-source-value"),
+        ] {
+            let tile = vcx.debug_bounds(selector).unwrap();
+            let val = vcx.debug_bounds(val_selector).unwrap();
+            assert!(tile.size.width >= px(140.), "{selector}: {tile:?}");
+            assert!(val.size.width >= px(120.), "{val_selector}: {val:?}");
+            assert!(
+                tile.bottom() <= popover.bottom(),
+                "{selector} clipped: {tile:?} vs {popover:?}"
+            );
+        }
+
+        let compact_btn = vcx.debug_bounds("context-compact-btn").unwrap();
+        assert!(
+            compact_btn.bottom() <= popover.bottom(),
+            "Compact Now button must be fully visible inside context popover: {compact_btn:?} vs {popover:?}"
+        );
     }
 }

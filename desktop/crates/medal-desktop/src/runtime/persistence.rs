@@ -159,6 +159,7 @@ pub fn sanitize_preferences(prefs: &mut DesktopPreferences) {
         .recent_workspaces
         .truncate(DEFAULT_MAX_RECENT_WORKSPACES);
     dedup_non_empty_paths(&mut prefs.collapsed_workspaces);
+    dedup_non_empty_strings(&mut prefs.enabled_models);
     prefs
         .last_session_by_workspace
         .retain(|ws, _| !ws.as_os_str().is_empty());
@@ -208,6 +209,21 @@ fn dedup_non_empty_paths(paths: &mut Vec<PathBuf>) {
         }
     }
     *paths = deduped;
+}
+
+fn dedup_non_empty_strings(items: &mut Vec<String>) {
+    let mut deduped = Vec::with_capacity(items.len());
+    for raw in items.drain(..) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let owned = trimmed.to_owned();
+        if !deduped.contains(&owned) {
+            deduped.push(owned);
+        }
+    }
+    *items = deduped;
 }
 
 /// Move `workspace` to the front of [`DesktopPreferences::recent_workspaces`] and cap length.
@@ -391,6 +407,25 @@ mod tests {
         assert_eq!(
             prefs.collapsed_workspaces,
             vec![PathBuf::from("/tmp/ws-b"), PathBuf::from("/tmp/ws-c")]
+        );
+
+        let mut model_prefs = DesktopPreferences {
+            enabled_models: vec![
+                "  anthropic/claude-sonnet-5-6  ".to_owned(),
+                String::new(),
+                "   ".to_owned(),
+                "anthropic/claude-sonnet-5-6".to_owned(),
+                "openai/gpt-6.3".to_owned(),
+            ],
+            ..DesktopPreferences::default()
+        };
+        sanitize_preferences(&mut model_prefs);
+        assert_eq!(
+            model_prefs.enabled_models,
+            vec![
+                "anthropic/claude-sonnet-5-6".to_owned(),
+                "openai/gpt-6.3".to_owned(),
+            ]
         );
     }
 
