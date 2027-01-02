@@ -325,7 +325,7 @@ fn render_todos_section(todos: &[TodoItem], theme: &MedalTheme) -> Div {
                 .border_color(theme.border_subtle)
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_muted)
-                .child("No active tasks yet. Structured checklist items created by the agent appear here."),
+                .child("No active tasks."),
         );
     }
 
@@ -522,7 +522,7 @@ fn render_context_budget_section(
                 .border_color(theme.border_subtle)
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_muted)
-                .child("Context breakdown will appear after the session status refreshes."),
+                .child("Awaiting session status."),
         );
     }
 
@@ -564,9 +564,7 @@ fn render_breakdown_card(breakdown: &ContextBreakdown, theme: &MedalTheme) -> Di
                 .border_color(theme.warning.opacity(0.4))
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.warning)
-                .child(
-                    "Compaction trigger reached — run manual compaction below to reclaim context.",
-                ),
+                .child("Compaction threshold reached."),
         );
     }
 
@@ -788,9 +786,9 @@ fn render_metrics_grid(
 
     let cost_value = format_cost_usd(estimated_cost_usd);
     let cost_sub = if estimated_cost_usd.is_some() {
-        "Cumulative estimate".to_owned()
+        "Session total".to_owned()
     } else {
-        "Pricing unavailable".to_owned()
+        "No pricing".to_owned()
     };
 
     let (source_value, source_sub) = match breakdown {
@@ -832,14 +830,9 @@ fn render_metrics_grid(
                 .w_full()
                 .flex()
                 .gap(px(6.0))
+                .child(render_metric_tile("Est. Cost", cost_value, cost_sub, theme))
                 .child(render_metric_tile(
-                    "Est. Session Cost",
-                    cost_value,
-                    cost_sub,
-                    theme,
-                ))
-                .child(render_metric_tile(
-                    "Estimate Source",
+                    "Source",
                     source_value,
                     source_sub,
                     theme,
@@ -932,15 +925,7 @@ fn render_compaction_section(
                 .text_size(MedalTheme::text_xs())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text_muted)
-                .child("MANUAL COMPACTION"),
-        )
-        .child(
-            div()
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.text_secondary)
-                .child(
-                    "Summarize older turns into a checkpoint while keeping recent context intact.",
-                ),
+                .child("COMPACTION"),
         )
         .child(view.compact_editor().clone())
         .child(compact_btn);
@@ -950,7 +935,7 @@ fn render_compaction_section(
             div()
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_muted)
-                .child("Compaction is disabled while a turn is running."),
+                .child("Unavailable while running."),
         );
     }
 

@@ -51,12 +51,11 @@ pub(super) fn render_timeline_tab(
     theme: &MedalTheme,
     cx: &mut Context<InspectorView>,
 ) -> AnyElement {
-    let (points, head_entry_id, git_branch, is_read_only, is_busy) = {
+    let (points, head_entry_id, is_read_only, is_busy) = {
         let vm = view.session().read(cx);
         (
             vm.model.rewind_points.clone(),
             vm.model.head_entry_id,
-            vm.model.git_branch.clone(),
             vm.model.policy_mode == PolicyMode::Plan,
             vm.model.is_busy,
         )
@@ -70,7 +69,6 @@ pub(super) fn render_timeline_tab(
             .overflow_hidden()
             .child(render_timeline_header(
                 head_entry_id,
-                git_branch.as_deref(),
                 points.len(),
                 theme,
                 cx,
@@ -94,7 +92,7 @@ pub(super) fn render_timeline_tab(
                         .border_color(theme.warning.opacity(0.4))
                         .text_size(MedalTheme::text_xs())
                         .text_color(theme.warning)
-                        .child("Plan mode (read-only): chat rewind is available, but file restoration is disabled."),
+                        .child("Plan mode: chat rewind only (file restore disabled)."),
                 ),
         );
     }
@@ -109,8 +107,8 @@ pub(super) fn render_timeline_tab(
                     .items_center()
                     .justify_center()
                     .child(chrome::empty_state(
-                        "No rewind points yet",
-                        "Each user turn creates a non-destructive checkpoint on the active branch.",
+                        "No checkpoints",
+                        "User turns create rewind checkpoints here.",
                         theme,
                     )),
             )
@@ -146,7 +144,6 @@ pub(super) fn render_timeline_tab(
 
 fn render_timeline_header(
     head_entry_id: Option<EntryId>,
-    git_branch: Option<&str>,
     point_count: usize,
     theme: &MedalTheme,
     cx: &mut Context<InspectorView>,
@@ -165,21 +162,6 @@ fn render_timeline_header(
     .on_click(cx.listener(|_this, _ev, _window, cx| {
         cx.emit(InspectorEvent::SendCommand(UiCommand::RefreshRewindPoints));
     }));
-
-    let mut badges = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0))
-        .child(chrome::pill(head_label, BadgeTone::Accent, theme));
-
-    if let Some(branch) = git_branch.filter(|b| !b.trim().is_empty()) {
-        badges = badges.child(chrome::badge(
-            format!("⎇ {branch}"),
-            BadgeTone::Neutral,
-            theme,
-        ));
-    }
 
     let count_text = if point_count == 1 {
         "1 turn".to_owned()
@@ -213,7 +195,7 @@ fn render_timeline_header(
                                 .text_size(MedalTheme::text_xs())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text_muted)
-                                .child("BRANCH TIMELINE"),
+                                .child("TIMELINE"),
                         )
                         .child(
                             div()
@@ -224,7 +206,11 @@ fn render_timeline_header(
                 )
                 .child(refresh_btn),
         )
-        .child(badges)
+        .child(div().flex().items_center().child(chrome::pill(
+            head_label,
+            BadgeTone::Accent,
+            theme,
+        )))
 }
 
 fn render_turn_card(
@@ -272,19 +258,12 @@ fn render_turn_card(
             cx,
         ));
 
-    if is_read_only {
+    if point.parent_entry_id.is_none() {
         card = card.child(
             div()
                 .text_size(px(10.5))
                 .text_color(theme.text_muted)
-                .child("File restore disabled in Plan mode."),
-        );
-    } else if point.parent_entry_id.is_none() {
-        card = card.child(
-            div()
-                .text_size(px(10.5))
-                .text_color(theme.text_muted)
-                .child("Session root checkpoint cannot be rewound further."),
+                .child("Root checkpoint."),
         );
     }
 
@@ -344,7 +323,7 @@ fn render_turn_card_actions(
         let point_for_chat = point.clone();
         chrome::button(
             ("inspector-rewind-chat", point.turn_index),
-            "Fork / Rewind Chat",
+            "Rewind Chat",
             ButtonVariant::Secondary,
             ButtonSize::Sm,
             theme,
@@ -357,14 +336,14 @@ fn render_turn_card_actions(
         }))
         .into_any_element()
     } else {
-        disabled_button("Fork / Rewind Chat", ButtonSize::Sm, theme).into_any_element()
+        disabled_button("Rewind Chat", ButtonSize::Sm, theme).into_any_element()
     };
 
     let files_btn: AnyElement = if can_restore_files {
         let point_for_files = point.clone();
         chrome::button(
             ("inspector-rewind-files", point.turn_index),
-            "Restore Files + Chat",
+            "Rewind + Files",
             ButtonVariant::Ghost,
             ButtonSize::Sm,
             theme,
@@ -378,7 +357,7 @@ fn render_turn_card_actions(
         }))
         .into_any_element()
     } else {
-        disabled_button("Restore Files + Chat", ButtonSize::Sm, theme).into_any_element()
+        disabled_button("Rewind + Files", ButtonSize::Sm, theme).into_any_element()
     };
 
     div()

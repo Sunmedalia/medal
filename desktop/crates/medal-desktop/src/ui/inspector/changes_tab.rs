@@ -140,8 +140,8 @@ pub(super) fn render_changes_tab(
                     .items_center()
                     .justify_center()
                     .child(chrome::empty_state(
-                        "No tracked changes",
-                        "Files edited by Medal in this session appear here with instant diff preview and one-click restore.",
+                        "No changes",
+                        "Session file edits appear here.",
                         theme,
                     )),
             )
@@ -247,9 +247,9 @@ fn render_pending_restore_banner(
     }
 
     let detail = if confirming {
-        "Confirm abandoning the interrupted restore checkpoint? Completed writes stay on disk."
+        "Abandon recovery checkpoint? Completed writes stay on disk."
     } else {
-        "A previous file restore was interrupted midway. Forget the checkpoint to clear recovery state without reverting completed writes."
+        "Previous restore was interrupted. Forget checkpoint to clear recovery state."
     };
 
     div()
@@ -279,7 +279,7 @@ fn render_pending_restore_banner(
                                 .text_size(MedalTheme::text_xs())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.warning)
-                                .child("Interrupted Restore Pending"),
+                                .child("Interrupted Restore"),
                         ),
                 )
                 .child(
@@ -621,7 +621,7 @@ fn render_diff_pane(
             .justify_center()
             .child(chrome::empty_state(
                 "No diff content",
-                "This file snapshot has no textual diff lines to preview.",
+                "No textual diff available.",
                 theme,
             ))
             .into_any_element(),
@@ -631,11 +631,9 @@ fn render_diff_pane(
             .flex()
             .items_center()
             .justify_center()
-            .child(chrome::empty_state(
-                "Loading diff…",
-                "Fetching unified diff preview from workspace snapshots.",
-                theme,
-            ))
+            .text_size(MedalTheme::text_xs())
+            .text_color(theme.text_muted)
+            .child("Loading diff…")
             .into_any_element(),
         None => div()
             .flex_1()
@@ -644,8 +642,8 @@ fn render_diff_pane(
             .items_center()
             .justify_center()
             .child(chrome::empty_state(
-                "Select a file to inspect",
-                "Click any modified file above to view its unified diff.",
+                "Select a file",
+                "Click a file above to preview its diff.",
                 theme,
             ))
             .into_any_element(),
