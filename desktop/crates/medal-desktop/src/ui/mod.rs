@@ -12,3 +12,5 @@ pub mod shell;
 pub mod sidebar;
 pub mod tabbar;
 pub mod titlebar;
+
+pub use shell::{MainShell, register_app_menus_and_keybindings};
