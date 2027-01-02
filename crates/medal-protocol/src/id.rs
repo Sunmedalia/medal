@@ -105,9 +105,18 @@ define_uuid_id!(
 );
 
 /// 由 LLM 厂商分配的不透明工具调用关联 ID（如 `toolu_...` 或 `call_...`）。
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(try_from = "String")]
 pub struct ToolCallId(String);
+
+impl Serialize for ToolCallId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.0)
+    }
+}
 
 impl ToolCallId {
     /// 构造一个 [`ToolCallId`]，拒绝全空白字符串，守住边界不变量。

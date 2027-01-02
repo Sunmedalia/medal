@@ -6,10 +6,137 @@
 //! - 显式在 [`ContentBlock::Thinking`] 中保留 `signature` 与 `redacted` 字段，确保多轮工具调用时
 //!   能够无损回传 Anthropic 等厂商要求的推理加密签名。
 
+use std::fmt;
+
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::id::ToolCallId;
+
+pub(crate) mod tagged {
+    use std::borrow::Cow;
+    use std::fmt;
+
+    use serde::Deserialize;
+    use serde::de::{self, DeserializeSeed, Deserializer, IntoDeserializer, MapAccess, Visitor};
+    use serde_json::Value;
+
+    struct KeyStr<'de>(Cow<'de, str>);
+
+    impl<'de> Deserialize<'de> for KeyStr<'de> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct KeyVisitor;
+
+            impl<'de> Visitor<'de> for KeyVisitor {
+                type Value = KeyStr<'de>;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a field name")
+                }
+
+                fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                    Ok(KeyStr(Cow::Borrowed(v)))
+                }
+
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(KeyStr(Cow::Owned(v.to_owned())))
+                }
+
+                fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(KeyStr(Cow::Owned(v)))
+                }
+            }
+
+            deserializer.deserialize_identifier(KeyVisitor)
+        }
+    }
+
+    struct ChainedMapAccess<A> {
+        buffered: std::vec::IntoIter<(String, Value)>,
+        pending_value: Option<Value>,
+        rest: A,
+    }
+
+    impl<A> ChainedMapAccess<A> {
+        fn new(buffered: Vec<(String, Value)>, rest: A) -> Self {
+            Self {
+                buffered: buffered.into_iter(),
+                pending_value: None,
+                rest,
+            }
+        }
+    }
+
+    impl<'de, A> MapAccess<'de> for ChainedMapAccess<A>
+    where
+        A: MapAccess<'de>,
+    {
+        type Error = A::Error;
+
+        fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+        where
+            K: DeserializeSeed<'de>,
+        {
+            if let Some((key, value)) = self.buffered.next() {
+                self.pending_value = Some(value);
+                seed.deserialize(IntoDeserializer::<A::Error>::into_deserializer(key))
+                    .map(Some)
+            } else {
+                self.rest.next_key_seed(seed)
+            }
+        }
+
+        fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+        where
+            V: DeserializeSeed<'de>,
+        {
+            if let Some(value) = self.pending_value.take() {
+                seed.deserialize(value).map_err(de::Error::custom)
+            } else {
+                self.rest.next_value_seed(seed)
+            }
+        }
+    }
+
+    pub(crate) trait TaggedVariant<'de>: Sized {
+        type Tag: Deserialize<'de>;
+
+        fn deserialize_variant<A: MapAccess<'de>>(
+            tag: Self::Tag,
+            map: &mut A,
+        ) -> Result<Self, A::Error>;
+    }
+
+    pub(crate) fn deserialize_tagged_map<'de, A, T>(
+        mut map: A,
+        tag_key: &'static str,
+    ) -> Result<T, A::Error>
+    where
+        A: MapAccess<'de>,
+        T: TaggedVariant<'de>,
+    {
+        let Some(first_key) = map.next_key::<KeyStr<'de>>()? else {
+            return Err(de::Error::missing_field(tag_key));
+        };
+        if first_key.0.as_ref() == tag_key {
+            let tag = map.next_value::<T::Tag>()?;
+            return T::deserialize_variant(tag, &mut map);
+        }
+        let first_val = map.next_value::<Value>()?;
+        let mut buffered = vec![(first_key.0.into_owned(), first_val)];
+        while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+            if key.0.as_ref() == tag_key {
+                let tag = map.next_value::<T::Tag>()?;
+                let mut chained = ChainedMapAccess::new(buffered, map);
+                return T::deserialize_variant(tag, &mut chained);
+            }
+            let val = map.next_value::<Value>()?;
+            buffered.push((key.0.into_owned(), val));
+        }
+        Err(de::Error::missing_field(tag_key))
+    }
+}
 
 /// 投影到模型请求中的对话角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -27,7 +154,7 @@ pub enum Role {
 
 /// 多模态媒体数据来源：支持内联 Base64、外置内容寻址 Blob 引用（防 JSONL 膨胀）与远端 URL。
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "source_type", rename_all = "snake_case")]
 pub enum MediaSource {
     /// 内联标准 Base64 编码字节数据（适合小图或即时传输）。
@@ -65,7 +192,7 @@ impl MediaSource {
 
 /// 工具结果中的结构化输出片段。
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolOutputBlock {
     /// 普通 UTF-8 文本输出。
@@ -152,7 +279,7 @@ impl ToolOutputBlock {
 ///
 /// 采用 `#[non_exhaustive]` 预留未来扩展，避免破坏下游外部库匹配。
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
     /// 纯文本内容。
@@ -256,6 +383,716 @@ impl ContentBlock {
             content: vec![ToolOutputBlock::text(text)],
             is_error,
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MediaSourceTag {
+    Base64,
+    BlobRef,
+    Url,
+}
+
+impl MediaSource {
+    fn de_base64<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            SourceType,
+            Data,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut data: Option<String> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::SourceType => return Err(de::Error::duplicate_field("source_type")),
+                Field::Data => {
+                    if data.is_some() {
+                        return Err(de::Error::duplicate_field("data"));
+                    }
+                    data = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::Base64 {
+            data: data.ok_or_else(|| de::Error::missing_field("data"))?,
+        })
+    }
+
+    fn de_blob_ref<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            SourceType,
+            BlobId,
+            ByteLen,
+            Path,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut blob_id: Option<String> = None;
+        let mut byte_len: Option<usize> = None;
+        let mut path: Option<Option<String>> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::SourceType => return Err(de::Error::duplicate_field("source_type")),
+                Field::BlobId => {
+                    if blob_id.is_some() {
+                        return Err(de::Error::duplicate_field("blob_id"));
+                    }
+                    blob_id = Some(map.next_value()?);
+                }
+                Field::ByteLen => {
+                    if byte_len.is_some() {
+                        return Err(de::Error::duplicate_field("byte_len"));
+                    }
+                    byte_len = Some(map.next_value()?);
+                }
+                Field::Path => {
+                    if path.is_some() {
+                        return Err(de::Error::duplicate_field("path"));
+                    }
+                    path = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::BlobRef {
+            blob_id: blob_id.ok_or_else(|| de::Error::missing_field("blob_id"))?,
+            byte_len: byte_len.ok_or_else(|| de::Error::missing_field("byte_len"))?,
+            path: path.flatten(),
+        })
+    }
+
+    fn de_url<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            SourceType,
+            Url,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut url: Option<String> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::SourceType => return Err(de::Error::duplicate_field("source_type")),
+                Field::Url => {
+                    if url.is_some() {
+                        return Err(de::Error::duplicate_field("url"));
+                    }
+                    url = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::Url {
+            url: url.ok_or_else(|| de::Error::missing_field("url"))?,
+        })
+    }
+}
+
+impl<'de> tagged::TaggedVariant<'de> for MediaSource {
+    type Tag = MediaSourceTag;
+
+    fn deserialize_variant<A: MapAccess<'de>>(
+        tag: Self::Tag,
+        map: &mut A,
+    ) -> Result<Self, A::Error> {
+        match tag {
+            MediaSourceTag::Base64 => Self::de_base64(map),
+            MediaSourceTag::BlobRef => Self::de_blob_ref(map),
+            MediaSourceTag::Url => Self::de_url(map),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MediaSource {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MediaSourceVisitor;
+
+        impl<'de> Visitor<'de> for MediaSourceVisitor {
+            type Value = MediaSource;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a tagged MediaSource object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                tagged::deserialize_tagged_map(map, "source_type")
+            }
+        }
+
+        deserializer.deserialize_map(MediaSourceVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolOutputBlockTag {
+    Text,
+    Image,
+    Resource,
+    TruncatedNotice,
+}
+
+impl ToolOutputBlock {
+    fn de_text<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Type,
+            Text,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut text: Option<String> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Type => return Err(de::Error::duplicate_field("type")),
+                Field::Text => {
+                    if text.is_some() {
+                        return Err(de::Error::duplicate_field("text"));
+                    }
+                    text = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::Text {
+            text: text.ok_or_else(|| de::Error::missing_field("text"))?,
+        })
+    }
+
+    fn de_image<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Type,
+            MediaType,
+            Source,
+            AltText,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut media_type: Option<String> = None;
+        let mut source: Option<MediaSource> = None;
+        let mut alt_text: Option<Option<String>> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Type => return Err(de::Error::duplicate_field("type")),
+                Field::MediaType => {
+                    if media_type.is_some() {
+                        return Err(de::Error::duplicate_field("media_type"));
+                    }
+                    media_type = Some(map.next_value()?);
+                }
+                Field::Source => {
+                    if source.is_some() {
+                        return Err(de::Error::duplicate_field("source"));
+                    }
+                    source = Some(map.next_value()?);
+                }
+                Field::AltText => {
+                    if alt_text.is_some() {
+                        return Err(de::Error::duplicate_field("alt_text"));
+                    }
+                    alt_text = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::Image {
+            media_type: media_type.ok_or_else(|| de::Error::missing_field("media_type"))?,
+            source: source.ok_or_else(|| de::Error::missing_field("source"))?,
+            alt_text: alt_text.flatten(),
+        })
+    }
+
+    fn de_resource<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Type,
+            Uri,
+            MediaType,
+            Title,
+            Text,
+            Source,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut uri: Option<String> = None;
+        let mut media_type: Option<String> = None;
+        let mut title: Option<Option<String>> = None;
+        let mut text: Option<Option<String>> = None;
+        let mut source: Option<Option<MediaSource>> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Type => return Err(de::Error::duplicate_field("type")),
+                Field::Uri => {
+                    if uri.is_some() {
+                        return Err(de::Error::duplicate_field("uri"));
+                    }
+                    uri = Some(map.next_value()?);
+                }
+                Field::MediaType => {
+                    if media_type.is_some() {
+                        return Err(de::Error::duplicate_field("media_type"));
+                    }
+                    media_type = Some(map.next_value()?);
+                }
+                Field::Title => {
+                    if title.is_some() {
+                        return Err(de::Error::duplicate_field("title"));
+                    }
+                    title = Some(map.next_value()?);
+                }
+                Field::Text => {
+                    if text.is_some() {
+                        return Err(de::Error::duplicate_field("text"));
+                    }
+                    text = Some(map.next_value()?);
+                }
+                Field::Source => {
+                    if source.is_some() {
+                        return Err(de::Error::duplicate_field("source"));
+                    }
+                    source = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::Resource {
+            uri: uri.ok_or_else(|| de::Error::missing_field("uri"))?,
+            media_type: media_type.ok_or_else(|| de::Error::missing_field("media_type"))?,
+            title: title.flatten(),
+            text: text.flatten(),
+            source: source.flatten(),
+        })
+    }
+
+    fn de_truncated_notice<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Type,
+            OriginalBytes,
+            KeptBytes,
+            SpillPath,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut original_bytes: Option<usize> = None;
+        let mut kept_bytes: Option<usize> = None;
+        let mut spill_path: Option<Option<String>> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Type => return Err(de::Error::duplicate_field("type")),
+                Field::OriginalBytes => {
+                    if original_bytes.is_some() {
+                        return Err(de::Error::duplicate_field("original_bytes"));
+                    }
+                    original_bytes = Some(map.next_value()?);
+                }
+                Field::KeptBytes => {
+                    if kept_bytes.is_some() {
+                        return Err(de::Error::duplicate_field("kept_bytes"));
+                    }
+                    kept_bytes = Some(map.next_value()?);
+                }
+                Field::SpillPath => {
+                    if spill_path.is_some() {
+                        return Err(de::Error::duplicate_field("spill_path"));
+                    }
+                    spill_path = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::TruncatedNotice {
+            original_bytes: original_bytes
+                .ok_or_else(|| de::Error::missing_field("original_bytes"))?,
+            kept_bytes: kept_bytes.ok_or_else(|| de::Error::missing_field("kept_bytes"))?,
+            spill_path: spill_path.flatten(),
+        })
+    }
+}
+
+impl<'de> tagged::TaggedVariant<'de> for ToolOutputBlock {
+    type Tag = ToolOutputBlockTag;
+
+    fn deserialize_variant<A: MapAccess<'de>>(
+        tag: Self::Tag,
+        map: &mut A,
+    ) -> Result<Self, A::Error> {
+        match tag {
+            ToolOutputBlockTag::Text => Self::de_text(map),
+            ToolOutputBlockTag::Image => Self::de_image(map),
+            ToolOutputBlockTag::Resource => Self::de_resource(map),
+            ToolOutputBlockTag::TruncatedNotice => Self::de_truncated_notice(map),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolOutputBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ToolOutputBlockVisitor;
+
+        impl<'de> Visitor<'de> for ToolOutputBlockVisitor {
+            type Value = ToolOutputBlock;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a tagged ToolOutputBlock object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                tagged::deserialize_tagged_map(map, "type")
+            }
+        }
+
+        deserializer.deserialize_map(ToolOutputBlockVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ContentBlockTag {
+    Text,
+    Image,
+    Document,
+    Thinking,
+    ToolUse,
+    ToolResult,
+}
+
+impl ContentBlock {
+    fn de_text<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Type,
+            Text,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut text: Option<String> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Type => return Err(de::Error::duplicate_field("type")),
+                Field::Text => {
+                    if text.is_some() {
+                        return Err(de::Error::duplicate_field("text"));
+                    }
+                    text = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::Text {
+            text: text.ok_or_else(|| de::Error::missing_field("text"))?,
+        })
+    }
+
+    fn de_image<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Type,
+            MediaType,
+            Source,
+            Detail,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut media_type: Option<String> = None;
+        let mut source: Option<MediaSource> = None;
+        let mut detail: Option<Option<String>> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Type => return Err(de::Error::duplicate_field("type")),
+                Field::MediaType => {
+                    if media_type.is_some() {
+                        return Err(de::Error::duplicate_field("media_type"));
+                    }
+                    media_type = Some(map.next_value()?);
+                }
+                Field::Source => {
+                    if source.is_some() {
+                        return Err(de::Error::duplicate_field("source"));
+                    }
+                    source = Some(map.next_value()?);
+                }
+                Field::Detail => {
+                    if detail.is_some() {
+                        return Err(de::Error::duplicate_field("detail"));
+                    }
+                    detail = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::Image {
+            media_type: media_type.ok_or_else(|| de::Error::missing_field("media_type"))?,
+            source: source.ok_or_else(|| de::Error::missing_field("source"))?,
+            detail: detail.flatten(),
+        })
+    }
+
+    fn de_document<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Type,
+            MediaType,
+            Source,
+            Title,
+            ExtractedText,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut media_type: Option<String> = None;
+        let mut source: Option<MediaSource> = None;
+        let mut title: Option<Option<String>> = None;
+        let mut extracted_text: Option<Option<String>> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Type => return Err(de::Error::duplicate_field("type")),
+                Field::MediaType => {
+                    if media_type.is_some() {
+                        return Err(de::Error::duplicate_field("media_type"));
+                    }
+                    media_type = Some(map.next_value()?);
+                }
+                Field::Source => {
+                    if source.is_some() {
+                        return Err(de::Error::duplicate_field("source"));
+                    }
+                    source = Some(map.next_value()?);
+                }
+                Field::Title => {
+                    if title.is_some() {
+                        return Err(de::Error::duplicate_field("title"));
+                    }
+                    title = Some(map.next_value()?);
+                }
+                Field::ExtractedText => {
+                    if extracted_text.is_some() {
+                        return Err(de::Error::duplicate_field("extracted_text"));
+                    }
+                    extracted_text = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::Document {
+            media_type: media_type.ok_or_else(|| de::Error::missing_field("media_type"))?,
+            source: source.ok_or_else(|| de::Error::missing_field("source"))?,
+            title: title.flatten(),
+            extracted_text: extracted_text.flatten(),
+        })
+    }
+
+    fn de_thinking<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Type,
+            Text,
+            Signature,
+            Redacted,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut text: Option<String> = None;
+        let mut signature: Option<Option<String>> = None;
+        let mut redacted: Option<bool> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Type => return Err(de::Error::duplicate_field("type")),
+                Field::Text => {
+                    if text.is_some() {
+                        return Err(de::Error::duplicate_field("text"));
+                    }
+                    text = Some(map.next_value()?);
+                }
+                Field::Signature => {
+                    if signature.is_some() {
+                        return Err(de::Error::duplicate_field("signature"));
+                    }
+                    signature = Some(map.next_value()?);
+                }
+                Field::Redacted => {
+                    if redacted.is_some() {
+                        return Err(de::Error::duplicate_field("redacted"));
+                    }
+                    redacted = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::Thinking {
+            text: text.ok_or_else(|| de::Error::missing_field("text"))?,
+            signature: signature.flatten(),
+            redacted: redacted.unwrap_or(false),
+        })
+    }
+
+    fn de_tool_use<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Type,
+            Id,
+            Name,
+            Input,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut id: Option<ToolCallId> = None;
+        let mut name: Option<String> = None;
+        let mut input: Option<Value> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Type => return Err(de::Error::duplicate_field("type")),
+                Field::Id => {
+                    if id.is_some() {
+                        return Err(de::Error::duplicate_field("id"));
+                    }
+                    id = Some(map.next_value()?);
+                }
+                Field::Name => {
+                    if name.is_some() {
+                        return Err(de::Error::duplicate_field("name"));
+                    }
+                    name = Some(map.next_value()?);
+                }
+                Field::Input => {
+                    if input.is_some() {
+                        return Err(de::Error::duplicate_field("input"));
+                    }
+                    input = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::ToolUse {
+            id: id.ok_or_else(|| de::Error::missing_field("id"))?,
+            name: name.ok_or_else(|| de::Error::missing_field("name"))?,
+            input: input.ok_or_else(|| de::Error::missing_field("input"))?,
+        })
+    }
+
+    fn de_tool_result<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Type,
+            ToolUseId,
+            Content,
+            IsError,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut tool_use_id: Option<ToolCallId> = None;
+        let mut content: Option<Vec<ToolOutputBlock>> = None;
+        let mut is_error: Option<bool> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Type => return Err(de::Error::duplicate_field("type")),
+                Field::ToolUseId => {
+                    if tool_use_id.is_some() {
+                        return Err(de::Error::duplicate_field("tool_use_id"));
+                    }
+                    tool_use_id = Some(map.next_value()?);
+                }
+                Field::Content => {
+                    if content.is_some() {
+                        return Err(de::Error::duplicate_field("content"));
+                    }
+                    content = Some(map.next_value()?);
+                }
+                Field::IsError => {
+                    if is_error.is_some() {
+                        return Err(de::Error::duplicate_field("is_error"));
+                    }
+                    is_error = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::ToolResult {
+            tool_use_id: tool_use_id.ok_or_else(|| de::Error::missing_field("tool_use_id"))?,
+            content: content.ok_or_else(|| de::Error::missing_field("content"))?,
+            is_error: is_error.unwrap_or(false),
+        })
+    }
+}
+
+impl<'de> tagged::TaggedVariant<'de> for ContentBlock {
+    type Tag = ContentBlockTag;
+
+    fn deserialize_variant<A: MapAccess<'de>>(
+        tag: Self::Tag,
+        map: &mut A,
+    ) -> Result<Self, A::Error> {
+        match tag {
+            ContentBlockTag::Text => Self::de_text(map),
+            ContentBlockTag::Image => Self::de_image(map),
+            ContentBlockTag::Document => Self::de_document(map),
+            ContentBlockTag::Thinking => Self::de_thinking(map),
+            ContentBlockTag::ToolUse => Self::de_tool_use(map),
+            ContentBlockTag::ToolResult => Self::de_tool_result(map),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ContentBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentBlockVisitor;
+
+        impl<'de> Visitor<'de> for ContentBlockVisitor {
+            type Value = ContentBlock;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a tagged ContentBlock object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                tagged::deserialize_tagged_map(map, "type")
+            }
+        }
+
+        deserializer.deserialize_map(ContentBlockVisitor)
     }
 }
 
@@ -441,5 +1278,165 @@ mod tests {
             serde_json::from_str::<StopReason>(&max_steps).unwrap(),
             StopReason::MaxSteps
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tagged_message_enums_handle_out_of_order_keys_nulls_unknown_and_malformed_inputs() {
+        let call_id = ToolCallId::new("call_99").unwrap();
+        let samples = vec![
+            ContentBlock::Text {
+                text: "hello\n\"world\"\t\\".to_owned(),
+            },
+            ContentBlock::Image {
+                media_type: "image/png".to_owned(),
+                source: MediaSource::BlobRef {
+                    blob_id: "a".repeat(64),
+                    byte_len: 4096,
+                    path: Some("/tmp/a.png".to_owned()),
+                },
+                detail: Some("high".to_owned()),
+            },
+            ContentBlock::Document {
+                media_type: "application/pdf".to_owned(),
+                source: MediaSource::Url {
+                    url: "https://example.com/doc.pdf".to_owned(),
+                },
+                title: Some("spec.pdf".to_owned()),
+                extracted_text: Some("body".to_owned()),
+            },
+            ContentBlock::Thinking {
+                text: "step 1".to_owned(),
+                signature: Some("sig".to_owned()),
+                redacted: true,
+            },
+            ContentBlock::ToolUse {
+                id: call_id.clone(),
+                name: "edit_file".to_owned(),
+                input: json!({"nested": [1, true, null, {"k": "v"}]}),
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: call_id,
+                content: vec![
+                    ToolOutputBlock::Text {
+                        text: "ok".to_owned(),
+                    },
+                    ToolOutputBlock::Image {
+                        media_type: "image/webp".to_owned(),
+                        source: MediaSource::Base64 {
+                            data: "AQID".to_owned(),
+                        },
+                        alt_text: Some("img".to_owned()),
+                    },
+                    ToolOutputBlock::Resource {
+                        uri: "file:///a.pdf".to_owned(),
+                        media_type: "application/pdf".to_owned(),
+                        title: Some("a".to_owned()),
+                        text: Some("txt".to_owned()),
+                        source: Some(MediaSource::BlobRef {
+                            blob_id: "b".repeat(64),
+                            byte_len: 12,
+                            path: None,
+                        }),
+                    },
+                    ToolOutputBlock::TruncatedNotice {
+                        original_bytes: 1000,
+                        kept_bytes: 200,
+                        spill_path: Some("/tmp/spill".to_owned()),
+                    },
+                ],
+                is_error: true,
+            },
+        ];
+
+        for block in samples {
+            let encoded = serde_json::to_string(&block).unwrap();
+            let decoded: ContentBlock = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, block);
+        }
+
+        // Out-of-order tag (tag last) + nested out-of-order MediaSource + unknown fields + nulls
+        let reordered = r#"{
+            "extra_ignored": {"a": [1, 2, 3]},
+            "detail": null,
+            "source": {"path": null, "byte_len": 10, "blob_id": "abc", "source_type": "blob_ref", "unused": true},
+            "media_type": "image/png",
+            "type": "image"
+        }"#;
+        let decoded: ContentBlock = serde_json::from_str(reordered).unwrap();
+        assert_eq!(
+            decoded,
+            ContentBlock::Image {
+                media_type: "image/png".to_owned(),
+                source: MediaSource::BlobRef {
+                    blob_id: "abc".to_owned(),
+                    byte_len: 10,
+                    path: None,
+                },
+                detail: None,
+            }
+        );
+
+        // Out-of-order ToolResult containing out-of-order ToolOutputBlock
+        let reordered_tr = r#"{
+            "content": [{"text": "done", "unknown_inner": 1, "type": "text"}],
+            "tool_use_id": "c7",
+            "type": "tool_result"
+        }"#;
+        let decoded_tr: ContentBlock = serde_json::from_str(reordered_tr).unwrap();
+        assert_eq!(
+            decoded_tr,
+            ContentBlock::tool_result_text(ToolCallId::new("c7").unwrap(), "done", false)
+        );
+
+        // Malformed inputs must fail cleanly
+        for bad in [
+            "{}",
+            r#"{"text":"no tag"}"#,
+            r#"{"type":"unknown_variant","text":"x"}"#,
+            r#"{"type":"text"}"#,
+            r#"{"type":"text","text":"a","text":"b"}"#,
+            r#"{"type":"text","text":"a","type":"image"}"#,
+            r#"{"text":"a","type":"text","type":"image"}"#,
+            r#"{"type":"thinking","text":"a","redacted":null}"#,
+            r#"{"type":"tool_result","tool_use_id":"c1","content":[],"is_error":null}"#,
+            "123",
+            "[]",
+            "null",
+        ] {
+            assert!(
+                serde_json::from_str::<ContentBlock>(bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        // Duplicate tag keys must also fail on MediaSource and ToolOutputBlock
+        for bad_media in [
+            r#"{"source_type":"url","url":"https://a","source_type":"base64"}"#,
+            r#"{"url":"https://a","source_type":"url","source_type":"url"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<MediaSource>(bad_media).is_err(),
+                "expected error for {bad_media}"
+            );
+        }
+        for bad_out in [
+            r#"{"type":"text","text":"a","type":"image"}"#,
+            r#"{"text":"a","type":"text","type":"text"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ToolOutputBlock>(bad_out).is_err(),
+                "expected error for {bad_out}"
+            );
+        }
+
+        // Truncated JSON preserves is_eof() in both tag-first and out-of-order inputs
+        let eof_fast =
+            serde_json::from_str::<ContentBlock>(r#"{"type":"text","text":"unterminated"#)
+                .unwrap_err();
+        assert!(eof_fast.is_eof());
+        let eof_slow =
+            serde_json::from_str::<ContentBlock>(r#"{"text":"first","type":"te"#).unwrap_err();
+        assert!(eof_slow.is_eof());
     }
 }

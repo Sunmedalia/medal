@@ -1,7 +1,7 @@
 //! Session-private snapshot blobs and atomically published per-call references.
 use crate::{
     FileBlobStore,
-    blob::{is_valid_sha256_hex, read_verified_blob_file},
+    blob::{is_valid_sha256_hex, read_verified_blob_file, verify_blob_file_matches},
     sha256_hex,
 };
 use medal_core::{
@@ -14,7 +14,7 @@ use medal_protocol::{MediaSource, SessionId, ToolCallId, TurnId};
 use std::{
     collections::HashMap,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -76,8 +76,9 @@ impl WorkspaceSnapshots {
         edit: &impl serde::Serialize,
         replace: bool,
     ) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec(edit).map_err(error)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(error)?;
-        serde_json::to_writer(&mut tmp, edit).map_err(error)?;
+        tmp.write_all(&bytes).map_err(error)?;
         tmp.as_file().sync_data().map_err(error)?;
         if replace {
             tmp.persist(dir.join(id)).map_err(error)?;
@@ -106,10 +107,10 @@ impl WorkspaceSnapshots {
             let target = Self::blob_path(dir, &hash)?;
             if target.try_exists().map_err(error)? {
                 // Never overwrite a file on the assumption that a corrupt preimage is usable.
-                read_verified_blob_file(&target, &hash)?;
+                verify_blob_file_matches(&target, &hash, bytes)?;
                 return Ok(hash);
             }
-            FileBlobStore::new(dir).put_bytes(bytes, "application/octet-stream")?
+            FileBlobStore::new(dir).put_bytes_with_hash(bytes, hash, "application/octet-stream")?
         } else {
             let hash = sha256_hex(bytes);
             let mut store = self.blobs.lock().map_err(error)?;
@@ -127,6 +128,28 @@ impl WorkspaceSnapshots {
             MediaSource::BlobRef { blob_id, .. } => Ok(blob_id),
             _ => Err(error("expected local blob")),
         }
+    }
+    fn lookup_by_id(&self, sid: SessionId, id: &str) -> Result<Option<FileEdit>, StoreError> {
+        let Some(dir) = self.dir(sid)? else {
+            return Ok(self
+                .volatile
+                .lock()
+                .map_err(error)?
+                .get(&(sid, id.to_owned()))
+                .cloned());
+        };
+        let path = dir.join(id);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(error(e)),
+            Ok(m) if !m.is_file() || m.len() > 65536 => {
+                return Err(error("invalid snapshot record"));
+            }
+            Ok(_) => {}
+        }
+        serde_json::from_slice(&fs::read(path).map_err(error)?)
+            .map(Some)
+            .map_err(error)
     }
 }
 
@@ -232,26 +255,7 @@ impl SnapshotStore for WorkspaceSnapshots {
         call: &ToolCallId,
     ) -> Result<Option<FileEdit>, StoreError> {
         let id = key(turn, call);
-        let Some(dir) = self.dir(sid)? else {
-            return Ok(self
-                .volatile
-                .lock()
-                .map_err(error)?
-                .get(&(sid, id))
-                .cloned());
-        };
-        let path = dir.join(id);
-        match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(error(e)),
-            Ok(m) if !m.is_file() || m.len() > 65536 => {
-                return Err(error("invalid snapshot record"));
-            }
-            Ok(_) => {}
-        }
-        serde_json::from_slice(&fs::read(path).map_err(error)?)
-            .map(Some)
-            .map_err(error)
+        self.lookup_by_id(sid, &id)
     }
 
     fn record_restore(
@@ -263,7 +267,7 @@ impl SnapshotStore for WorkspaceSnapshots {
     ) -> Result<(), StoreError> {
         let id = key(turn, call);
         let mut edit = self
-            .lookup(sid, turn, call)?
+            .lookup_by_id(sid, &id)?
             .ok_or_else(|| error("missing snapshot record"))?;
         edit.restored_to = target;
         if let Some(dir) = self.dir(sid)? {
@@ -357,5 +361,92 @@ mod tests {
         let overflow = vec![9_u8; 16 * 1024 * 1024];
         let err = store.put(None, &overflow).unwrap_err();
         assert!(err.to_string().contains("128 MiB"), "{err}");
+    }
+
+    #[test]
+    fn disk_put_rejects_corrupted_preimage_without_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        let sid = SessionId::new();
+        let dir = directory(root.path(), sid);
+        fs::create_dir_all(&dir).unwrap();
+        let store = WorkspaceSnapshots::new(Some(root.path().to_owned()));
+
+        let original = vec![b'x'; 128 * 1024];
+        let hash = store.put(Some(&dir), &original).unwrap();
+        assert_eq!(store.put(Some(&dir), &original).unwrap(), hash);
+
+        // Corrupt 1 byte at the same length -> must fail integrity check without overwriting
+        let blob_path = WorkspaceSnapshots::blob_path(&dir, &hash).unwrap();
+        let mut corrupted = original.clone();
+        corrupted[70_000] = b'y';
+        fs::write(&blob_path, &corrupted).unwrap();
+        assert!(store.put(Some(&dir), &original).is_err());
+        assert_eq!(fs::read(&blob_path).unwrap(), corrupted);
+
+        // Corrupt with shorter length -> must also fail without overwriting
+        fs::write(&blob_path, b"short").unwrap();
+        assert!(store.put(Some(&dir), &original).is_err());
+        assert_eq!(fs::read(&blob_path).unwrap(), b"short");
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_workspace_snapshots_capture() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let root = tempfile::tempdir().unwrap();
+        let sid = SessionId::new();
+        let dir = directory(root.path(), sid);
+        fs::create_dir_all(&dir).unwrap();
+        let store = WorkspaceSnapshots::new(Some(root.path().to_owned()));
+
+        let mut payload_new = vec![0x41_u8; 4 * 1024 * 1024];
+        let mut new_times = Vec::new();
+        let mut dedup_times = Vec::new();
+        let mut publish_times = Vec::new();
+
+        for i in 0_u8..12 {
+            payload_new[0] = i;
+            let start = Instant::now();
+            let h1 = store.put(Some(&dir), &payload_new).unwrap();
+            let t_new = start.elapsed();
+
+            let start = Instant::now();
+            let h2 = store.put(Some(&dir), &payload_new).unwrap();
+            let t_dedup = start.elapsed();
+            assert_eq!(h1, h2);
+
+            let edit = FileEdit {
+                workspace: root.path().to_owned(),
+                path: PathBuf::from("src/large.rs"),
+                before: Some(h1.clone()),
+                after: h2,
+                restored_to: None,
+            };
+            let id = key(
+                TurnId::new(),
+                &ToolCallId::new(format!("call_{i}")).unwrap(),
+            );
+            let start = Instant::now();
+            WorkspaceSnapshots::publish(&dir, &id, &edit, false).unwrap();
+            let t_pub = start.elapsed();
+
+            black_box(&edit);
+            if i > 0 {
+                new_times.push(t_new);
+                dedup_times.push(t_dedup);
+                publish_times.push(t_pub);
+            }
+        }
+        new_times.sort_unstable();
+        dedup_times.sort_unstable();
+        publish_times.sort_unstable();
+        println!(
+            "snapshots_4mib: put_new_p50_us={} put_dedup_p50_us={} publish_p50_us={}",
+            new_times[new_times.len() / 2].as_micros(),
+            dedup_times[dedup_times.len() / 2].as_micros(),
+            publish_times[publish_times.len() / 2].as_micros(),
+        );
     }
 }

@@ -1,8 +1,7 @@
 //! 内容寻址多模态 Blob 外置存储（基于 SHA-256），防止大图与 PDF 膨胀 JSONL 会话日志。
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -43,13 +42,22 @@ impl FileBlobStore {
     /// 将原始字节按 SHA-256 内容寻址落盘，返回可直接持久化进 JSONL 的 [`MediaSource::BlobRef`]。
     pub fn put_bytes(&self, bytes: &[u8], media_type: &str) -> Result<MediaSource, StoreError> {
         let blob_id = sha256_hex(bytes);
+        self.put_bytes_with_hash(bytes, blob_id, media_type)
+    }
+
+    pub(crate) fn put_bytes_with_hash(
+        &self,
+        bytes: &[u8],
+        blob_id: String,
+        media_type: &str,
+    ) -> Result<MediaSource, StoreError> {
         let ext = extension_for_media_type(media_type);
         let bucket = self.root.join(&blob_id[..2]);
-        std::fs::create_dir_all(&bucket).map_err(|err| StoreError::Io {
-            message: format!("failed to create blob dir '{}': {err}", bucket.display()),
-        })?;
         let target = bucket.join(format!("{blob_id}.{ext}"));
         if !target.exists() {
+            std::fs::create_dir_all(&bucket).map_err(|err| StoreError::Io {
+                message: format!("failed to create blob dir '{}': {err}", bucket.display()),
+            })?;
             // 同一进程中并发写相同内容时，每个写入方必须拥有独立临时文件。
             let mut tmp = tempfile::NamedTempFile::new_in(&bucket).map_err(|err| blob_io(&err))?;
             tmp.write_all(bytes).map_err(|err| blob_io(&err))?;
@@ -279,12 +287,86 @@ pub(crate) fn read_verified_blob_file(
     Ok(bytes)
 }
 
+/// 流式校验已落盘 Blob 与内存期望字节完全一致，避免去重命中时分配完整缓冲并重复计算 SHA-256。
+pub(crate) fn verify_blob_file_matches(
+    path: &Path,
+    expected_blob_id: &str,
+    expected_bytes: &[u8],
+) -> Result<(), StoreError> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if !file_name.starts_with(expected_blob_id) {
+        return Err(StoreError::Serialization {
+            message: format!(
+                "blob path '{}' does not match content-addressed id '{expected_blob_id}'",
+                path.display()
+            ),
+        });
+    }
+    let mut file = std::fs::File::open(path).map_err(|err| StoreError::Io {
+        message: format!("failed to open blob '{}': {err}", path.display()),
+    })?;
+    let meta = file.metadata().map_err(|err| StoreError::Io {
+        message: format!("failed to stat blob '{}': {err}", path.display()),
+    })?;
+    if !meta.is_file() || meta.len() > MAX_BLOB_READ_BYTES {
+        return Err(StoreError::Io {
+            message: format!(
+                "blob '{}' is not a regular file within the {MAX_BLOB_READ_BYTES}-byte limit",
+                path.display()
+            ),
+        });
+    }
+    let expected_len = u64::try_from(expected_bytes.len()).unwrap_or(u64::MAX);
+    if meta.len() != expected_len {
+        return Err(StoreError::Serialization {
+            message: format!(
+                "blob '{}' failed SHA-256 integrity verification",
+                path.display()
+            ),
+        });
+    }
+    let mut buf = [0u8; 16 * 1024];
+    let mut offset = 0usize;
+    loop {
+        let n = file.read(&mut buf).map_err(|err| StoreError::Io {
+            message: format!("failed to read blob '{}': {err}", path.display()),
+        })?;
+        if n == 0 {
+            break;
+        }
+        let end = offset.saturating_add(n);
+        if end > expected_bytes.len() || buf[..n] != expected_bytes[offset..end] {
+            return Err(StoreError::Serialization {
+                message: format!(
+                    "blob '{}' failed SHA-256 integrity verification",
+                    path.display()
+                ),
+            });
+        }
+        offset = end;
+    }
+    if offset != expected_bytes.len() {
+        return Err(StoreError::Serialization {
+            message: format!(
+                "blob '{}' failed SHA-256 integrity verification",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// 计算字节切片的 lowercase 十六进制 SHA-256 摘要。
 pub fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let d = digest(&SHA256, bytes);
     let mut out = String::with_capacity(d.as_ref().len() * 2);
-    for b in d.as_ref() {
-        let _ = write!(out, "{b:02x}");
+    for &b in d.as_ref() {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
     }
     out
 }
