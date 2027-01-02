@@ -1,0 +1,127 @@
+name: Desktop CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "desktop/**"
+      - "crates/medal-protocol/**"
+      - "crates/medal-core/**"
+      - "crates/medal-app/**"
+      - "crates/medal-bootstrap/**"
+      - "crates/medal-store/**"
+      - "crates/medal-provider/**"
+      - "crates/medal-tools/**"
+      - ".github/workflows/desktop.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "desktop/**"
+      - "crates/medal-protocol/**"
+      - "crates/medal-core/**"
+      - "crates/medal-app/**"
+      - "crates/medal-bootstrap/**"
+      - "crates/medal-store/**"
+      - "crates/medal-provider/**"
+      - "crates/medal-tools/**"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: Desktop Build, Lint & Test (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          shared-key: desktop-macos
+      - name: Check desktop workspace dependency boundaries
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          metadata = json.loads(subprocess.check_output(
+              [
+                  "cargo",
+                  "metadata",
+                  "--manifest-path",
+                  "desktop/Cargo.toml",
+                  "--locked",
+                  "--offline",
+                  "--no-deps",
+                  "--format-version",
+                  "1",
+              ],
+          ))
+          forbidden = {"medal-tui", "medal-cli"}
+          packages = {pkg["name"]: pkg for pkg in metadata["packages"]}
+          if "medal-desktop" not in packages:
+              sys.exit("Expected package 'medal-desktop' in desktop workspace metadata.")
+          violations = []
+          for pkg in metadata["packages"]:
+              for dep in pkg["dependencies"]:
+                  dep_name = dep["name"]
+                  dep_path_name = Path(dep["path"]).name if dep.get("path") else None
+                  if dep_name in forbidden or dep_path_name in forbidden:
+                      target = dep_name if dep_name in forbidden else dep_path_name
+                      violations.append(f"{pkg['name']} -> {target} ({dep['kind'] or 'normal'})")
+          if violations:
+              sys.exit("Forbidden desktop dependencies:\n" + "\n".join(sorted(violations)))
+          print("Desktop workspace dependency boundaries verified.")
+          PY
+      - name: Format check
+        run: cargo fmt --manifest-path desktop/Cargo.toml --all -- --check
+      - name: Clippy
+        run: cargo clippy --manifest-path desktop/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --manifest-path desktop/Cargo.toml --workspace --no-deps --locked
+      - name: Test
+        run: cargo test --manifest-path desktop/Cargo.toml --workspace --locked
+      - name: Lint macOS bundle script
+        run: |
+          sh -n desktop/scripts/bundle-macos.sh
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install shellcheck
+          fi
+          shellcheck --shell=sh desktop/scripts/bundle-macos.sh
+
+  linux-check:
+    name: Cross-Platform Check (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          shared-key: desktop-linux
+      - name: Install Linux GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libvulkan-dev \
+            libfontconfig1-dev
+      - name: Cargo check
+        run: cargo check --manifest-path desktop/Cargo.toml --workspace --all-targets --locked
