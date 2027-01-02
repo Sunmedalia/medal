@@ -1,16 +1,19 @@
-//! Sleek multiline chat composer with macOS CJK IME preservation, `@path` autocomplete,
-//! clipboard image paste, and Finder drag-and-drop attachment staging.
+//! Sleek multiline chat composer — single home for Model, Effort, Policy, attachments,
+//! `@path` autocomplete, clipboard image paste, and Finder drag-and-drop.
 
 use std::fmt;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    App, AppContext as _, ClickEvent, Context, Corner, Deferred, Div, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Render, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, anchored, deferred, div,
+    point, px,
 };
-use medal_protocol::PolicyMode;
+use medal_protocol::{PolicyMode, ThinkingConfig};
 use medal_tools::multimodal::{
     MAX_IMAGE_BYTES, MAX_IPYNB_BYTES, MAX_PDF_INLINE_BYTES, detect_image_mime,
 };
@@ -23,11 +26,24 @@ use crate::ui::at_popup::{AtMentionSelection, AtPopupEvent, AtPopupView, detect_
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, TextEditorMode, chrome,
 };
+use crate::ui::titlebar::{
+    format_model_effort_label, policy_mode_description, policy_mode_label, policy_mode_tone,
+    truncate_label,
+};
 
 const COMPOSER_MIN_ROWS: usize = 2;
 const COMPOSER_MAX_ROWS: usize = 10;
 const MAX_WORKSPACE_FILE_DROP_BYTES: usize = 10 * 1024 * 1024;
 const SNIFF_BYTES_LEN: usize = 512;
+
+/// Policy modes displayed in the anchored composer policy popover in ascending permissiveness.
+const POLICY_MENU_ORDER: [PolicyMode; 5] = [
+    PolicyMode::Plan,
+    PolicyMode::Standard,
+    PolicyMode::AutoEdit,
+    PolicyMode::BypassApprovals,
+    PolicyMode::Yolo,
+];
 
 /// Events emitted by [`ComposerView`] for the workbench shell to handle.
 #[derive(Debug, Clone)]
@@ -36,6 +52,14 @@ pub enum ComposerEvent {
     SendCommand(UiCommand),
     /// Open the native file picker to attach one or more files to the active session.
     OpenAttachPicker,
+    /// Open the fuzzy model & reasoning effort picker modal.
+    OpenModelPicker,
+    /// Open Settings directly on the Models & Providers section (when provider is unconfigured).
+    OpenModelsSettings,
+    /// Explicitly select a target [`PolicyMode`] from the anchored policy popover.
+    SelectPolicyMode(PolicyMode),
+    /// Cycle the active session's [`PolicyMode`].
+    CyclePolicyMode,
     /// Surface a local attachment validation warning or status notice.
     Notice {
         /// Human-readable message text.
@@ -258,14 +282,7 @@ fn classify_untyped_file(
 
 /// Map a [`PolicyMode`] to its composer pill label and semantic [`BadgeTone`].
 pub const fn policy_mode_badge(mode: PolicyMode) -> (&'static str, BadgeTone) {
-    match mode {
-        PolicyMode::Standard => ("Standard", BadgeTone::Neutral),
-        PolicyMode::Plan => ("Plan · Read-Only", BadgeTone::Info),
-        PolicyMode::AutoEdit => ("Auto-Edit", BadgeTone::Accent),
-        PolicyMode::BypassApprovals => ("Auto", BadgeTone::Warning),
-        PolicyMode::Yolo => ("YOLO", BadgeTone::Danger),
-        _ => ("Custom", BadgeTone::Neutral),
-    }
+    (policy_mode_label(mode), policy_mode_tone(mode))
 }
 
 /// Format a byte length into a concise human-readable label (e.g. `"512 B"`, `"14 KB"`, `"1.5 MB"`).
@@ -285,12 +302,13 @@ pub fn format_byte_size(bytes: u64) -> String {
 }
 
 /// Multiline composer card with embedded [`TextEditor`], `@path` popup, staged attachments strip,
-/// drag-and-drop, and Send / Steer / Stop controls.
+/// interactive Model · Effort & Policy controls, drag-and-drop, and Send / Steer / Stop actions.
 pub struct ComposerView {
     session: Entity<SessionViewModel>,
     workspace_index: Option<WorkspaceIndexHandle>,
     editor: Entity<TextEditor>,
     at_popup: Entity<AtPopupView>,
+    policy_menu_open: bool,
     dismissed_mention: Option<(usize, String)>,
     session_subscription: Subscription,
     _editor_subscription: Subscription,
@@ -301,6 +319,7 @@ impl fmt::Debug for ComposerView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ComposerView")
             .field("has_workspace_index", &self.workspace_index.is_some())
+            .field("policy_menu_open", &self.policy_menu_open)
             .field("dismissed_mention", &self.dismissed_mention)
             .finish_non_exhaustive()
     }
@@ -327,7 +346,7 @@ impl ComposerView {
                     min_rows: COMPOSER_MIN_ROWS,
                     max_rows: COMPOSER_MAX_ROWS,
                 },
-                "Ask Medal anything, drop files, or type @ to mention...",
+                "Ask Medal...",
                 cx,
             )
             .with_borderless(true)
@@ -354,6 +373,7 @@ impl ComposerView {
             workspace_index,
             editor,
             at_popup,
+            policy_menu_open: false,
             dismissed_mention: None,
             session_subscription,
             _editor_subscription: editor_subscription,
@@ -364,7 +384,7 @@ impl ComposerView {
         view
     }
 
-    /// Rebind the composer to a newly selected tab's [`SessionViewModel`] and workspace index.
+    /// Rebind the composer to a newly selected [`SessionViewModel`] and workspace index.
     pub fn set_session(
         &mut self,
         session: Entity<SessionViewModel>,
@@ -373,6 +393,7 @@ impl ComposerView {
     ) {
         self.session = session;
         self.workspace_index = workspace_index;
+        self.policy_menu_open = false;
         self.dismissed_mention = None;
         self.session_subscription = Self::observe_session(&self.session, cx);
         self.consume_session_prefill(cx);
@@ -395,6 +416,19 @@ impl ComposerView {
     /// Access the embedded [`AtPopupView`] entity.
     pub const fn at_popup(&self) -> &Entity<AtPopupView> {
         &self.at_popup
+    }
+
+    /// Whether the anchored policy selector popover is currently open.
+    pub const fn is_policy_menu_open(&self) -> bool {
+        self.policy_menu_open
+    }
+
+    /// Dismiss the anchored policy selector popover if open.
+    pub fn close_policy_menu(&mut self, cx: &mut Context<Self>) {
+        if self.policy_menu_open {
+            self.policy_menu_open = false;
+            cx.notify();
+        }
     }
 
     /// Validate, classify, deduplicate, and stage one or more filesystem paths into `session`.
@@ -464,9 +498,9 @@ impl ComposerView {
     fn sync_placeholder(&self, cx: &mut Context<Self>) {
         let is_busy = self.session.read(cx).model.is_busy;
         let placeholder = if is_busy {
-            "Type a steering message while Medal is running..."
+            "Steer current turn..."
         } else {
-            "Ask Medal anything, drop files, or type @ to mention..."
+            "Ask Medal..."
         };
         self.editor
             .update(cx, |ed, cx| ed.set_placeholder(placeholder, cx));
@@ -486,7 +520,6 @@ impl ComposerView {
     }
 
     fn handle_submit(&mut self, cx: &mut Context<Self>) {
-        // Never submit while an IME composition session is active.
         if self.editor.read(cx).is_composing() {
             return;
         }
@@ -516,6 +549,7 @@ impl ComposerView {
         let is_busy = self.session.read(cx).model.is_busy;
         let attachments = self.session.update(cx, SessionViewModel::take_attachments);
 
+        self.policy_menu_open = false;
         self.dismissed_mention = None;
         self.at_popup.update(cx, |popup, cx| {
             popup.dismiss();
@@ -534,6 +568,12 @@ impl ComposerView {
 
     fn handle_cancel(&mut self, cx: &mut Context<Self>) {
         if self.editor.read(cx).is_composing() {
+            return;
+        }
+
+        if self.policy_menu_open {
+            self.policy_menu_open = false;
+            cx.notify();
             return;
         }
 
@@ -572,7 +612,6 @@ impl ComposerView {
     }
 
     fn refresh_at_popup(&mut self, cx: &mut Context<Self>) {
-        // Never refresh or hijack the UI while an IME preedit session is active.
         if self.editor.read(cx).is_composing() {
             return;
         }
@@ -603,6 +642,9 @@ impl ComposerView {
             popup.update_from_span(detected, index.as_ref());
             cx.notify();
         });
+        if self.at_popup.read(cx).is_open() {
+            self.policy_menu_open = false;
+        }
     }
 
     fn apply_at_selection(&mut self, selection: &AtMentionSelection, cx: &mut Context<Self>) {
@@ -762,46 +804,281 @@ impl ComposerView {
         strip
     }
 
+    fn render_model_pill(
+        model_id: &str,
+        thinking: &ThinkingConfig,
+        provider_ready: bool,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let label = if provider_ready {
+            truncate_label(&format_model_effort_label(model_id, thinking), 28)
+        } else {
+            "Configure model".to_owned()
+        };
+        let hover_bg = theme.bg_surface_hover;
+        let active_bg = theme.bg_surface_active;
+        let text_primary = theme.text_primary;
+        let dot_tone = if provider_ready {
+            BadgeTone::Accent
+        } else {
+            BadgeTone::Warning
+        };
+
+        div()
+            .id("composer-model-pill")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(5.0))
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(MedalTheme::radius_md())
+            .text_size(MedalTheme::text_xs())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if provider_ready {
+                theme.text_secondary
+            } else {
+                theme.warning
+            })
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg).text_color(text_primary))
+            .active(move |s| s.bg(active_bg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                this.policy_menu_open = false;
+                if provider_ready {
+                    cx.emit(ComposerEvent::OpenModelPicker);
+                } else {
+                    cx.emit(ComposerEvent::OpenModelsSettings);
+                }
+                cx.notify();
+            }))
+            .child(chrome::status_dot(dot_tone, theme))
+            .child(label)
+            .child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(theme.text_muted)
+                    .child("▾"),
+            )
+    }
+
+    fn render_policy_control(
+        &self,
+        policy_mode: PolicyMode,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let tone = policy_mode_tone(policy_mode);
+        let (bg, border, text_color) = policy_pill_colors(tone, theme);
+        let hover_bg = match tone {
+            BadgeTone::Warning => theme.warning_subtle.opacity(1.0),
+            BadgeTone::Danger => theme.danger_subtle.opacity(1.0),
+            _ => theme.bg_surface_hover,
+        };
+        let label = policy_mode_label(policy_mode);
+
+        let popover = self
+            .policy_menu_open
+            .then(|| Self::render_policy_popover(policy_mode, theme, cx));
+
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .id("composer-policy-pill")
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(MedalTheme::radius_md())
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .text_size(MedalTheme::text_xs())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text_color)
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, ev: &ClickEvent, _window, cx| {
+                        if ev.modifiers().shift {
+                            this.policy_menu_open = false;
+                            cx.emit(ComposerEvent::CyclePolicyMode);
+                        } else {
+                            this.policy_menu_open = !this.policy_menu_open;
+                        }
+                        cx.notify();
+                    }))
+                    .child(chrome::status_dot(tone, theme))
+                    .child(label)
+                    .child(div().text_size(px(9.0)).opacity(0.75).child("▾")),
+            )
+            .children(popover)
+    }
+
+    fn render_policy_popover(
+        active_mode: PolicyMode,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Deferred {
+        let mut menu = chrome::card_shell(theme)
+            .id("composer-policy-popover")
+            .w(px(268.0))
+            .p(px(4.0))
+            .gap(px(2.0))
+            .on_mouse_down_out(cx.listener(|this, _ev: &MouseDownEvent, _window, cx| {
+                if this.policy_menu_open {
+                    this.policy_menu_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(MedalTheme::text_xs())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_muted)
+                    .child("Permission Mode"),
+            );
+
+        for mode in POLICY_MENU_ORDER {
+            menu = menu.child(Self::render_policy_option_row(
+                mode,
+                mode == active_mode,
+                theme,
+                cx,
+            ));
+        }
+
+        deferred(
+            anchored()
+                .anchor(Corner::BottomLeft)
+                .offset(point(px(0.0), px(-6.0)))
+                .child(menu),
+        )
+        .with_priority(2)
+    }
+
+    fn render_policy_option_row(
+        mode: PolicyMode,
+        is_active: bool,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let tone = policy_mode_tone(mode);
+        let row_bg = if is_active {
+            theme.bg_surface_active
+        } else {
+            theme.bg_elevated.opacity(0.0)
+        };
+        let hover_bg = theme.bg_surface_hover;
+        let row_id = SharedString::from(format!("composer-policy-opt-{}", policy_mode_label(mode)));
+
+        div()
+            .id(row_id)
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(MedalTheme::space_2())
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(MedalTheme::radius_md())
+            .bg(row_bg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                this.policy_menu_open = false;
+                cx.emit(ComposerEvent::SelectPolicyMode(mode));
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(div().mt(px(4.0)).child(chrome::status_dot(tone, theme)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(MedalTheme::text_sm())
+                                    .font_weight(if is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if matches!(mode, PolicyMode::Yolo) {
+                                        theme.danger
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .child(policy_mode_label(mode)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(MedalTheme::text_xs())
+                                    .text_color(theme.text_muted)
+                                    .child(policy_mode_description(mode)),
+                            ),
+                    ),
+            )
+            .when(is_active, |el| {
+                el.child(
+                    div()
+                        .text_size(MedalTheme::text_xs())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.accent)
+                        .child("✓"),
+                )
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_bottom_bar(
+        &self,
+        model_id: &str,
+        thinking: &ThinkingConfig,
+        provider_ready: bool,
         policy_mode: PolicyMode,
         is_busy: bool,
         can_send: bool,
         theme: &MedalTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (mode_label, mode_tone) = policy_mode_badge(policy_mode);
+        let attach_btn =
+            chrome::icon_button("composer-attach-btn", "+", ButtonVariant::Ghost, theme).on_click(
+                cx.listener(|this, _ev, _window, cx| {
+                    this.policy_menu_open = false;
+                    cx.emit(ComposerEvent::OpenAttachPicker);
+                }),
+            );
+
+        let model_pill = Self::render_model_pill(model_id, thinking, provider_ready, theme, cx);
+        let policy_control = self.render_policy_control(policy_mode, theme, cx);
 
         let left = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(MedalTheme::space_2())
-            .child(chrome::pill(mode_label, mode_tone, theme))
-            .child(
-                chrome::button(
-                    "composer-attach-btn",
-                    "+ Attach",
-                    ButtonVariant::Ghost,
-                    ButtonSize::Sm,
-                    theme,
-                )
-                .on_click(cx.listener(|_this, _ev, _window, cx| {
-                    cx.emit(ComposerEvent::OpenAttachPicker);
-                })),
-            )
-            .child(
-                div()
-                    .text_size(MedalTheme::text_xs())
-                    .text_color(theme.text_muted)
-                    .child("Drop files or @mention"),
-            );
+            .gap(px(6.0))
+            .child(attach_btn)
+            .child(model_pill)
+            .child(policy_control);
 
-        let right = div()
-            .flex()
-            .items_center()
-            .gap(MedalTheme::space_2())
-            .child(render_composer_hints(is_busy, theme))
-            .child(Self::render_action_buttons(is_busy, can_send, theme, cx));
+        let right = Self::render_action_buttons(is_busy, can_send, theme, cx);
 
         div()
             .w_full()
@@ -810,8 +1087,8 @@ impl ComposerView {
             .items_center()
             .justify_between()
             .gap(MedalTheme::space_2())
-            .px(MedalTheme::space_3())
-            .py(px(8.0))
+            .px(px(10.0))
+            .py(px(6.0))
             .border_t_1()
             .border_color(theme.border_subtle)
             .child(left)
@@ -846,7 +1123,7 @@ impl ComposerView {
             return div()
                 .flex()
                 .items_center()
-                .gap(MedalTheme::space_2())
+                .gap(px(6.0))
                 .child(
                     chrome::button(
                         "composer-stop-btn",
@@ -880,36 +1157,31 @@ impl ComposerView {
     }
 }
 
-fn render_composer_hints(is_busy: bool, theme: &MedalTheme) -> gpui::Div {
-    let (k1, l1, k2, l2) = if is_busy {
-        ("↩", "steer", "Esc", "cancel")
-    } else {
-        ("⇧↩", "newline", "↩", "send")
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .child(chrome::kbd_hint(k1, theme))
-        .child(
-            div()
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.text_muted)
-                .child(l1),
-        )
-        .child(
-            div()
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.text_muted)
-                .child("·"),
-        )
-        .child(chrome::kbd_hint(k2, theme))
-        .child(
-            div()
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.text_muted)
-                .child(l2),
-        )
+fn policy_pill_colors(tone: BadgeTone, theme: &MedalTheme) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
+    match tone {
+        BadgeTone::Neutral => (
+            theme.bg_canvas.opacity(0.0),
+            theme.border_subtle,
+            theme.text_secondary,
+        ),
+        BadgeTone::Accent => (theme.accent_subtle, theme.accent_border, theme.accent),
+        BadgeTone::Success => (
+            theme.success_subtle,
+            theme.success.opacity(0.35),
+            theme.success,
+        ),
+        BadgeTone::Warning => (
+            theme.warning_subtle,
+            theme.warning.opacity(0.45),
+            theme.warning,
+        ),
+        BadgeTone::Danger => (
+            theme.danger_subtle,
+            theme.danger.opacity(0.50),
+            theme.danger,
+        ),
+        BadgeTone::Info => (theme.info_subtle, theme.info.opacity(0.40), theme.info),
+    }
 }
 
 impl Render for ComposerView {
@@ -919,9 +1191,12 @@ impl Render for ComposerView {
             .copied()
             .unwrap_or_else(MedalTheme::dark);
 
-        let (policy_mode, is_busy, attachments) = {
+        let (model_id, thinking, provider_ready, policy_mode, is_busy, attachments) = {
             let state = self.session.read(cx);
             (
+                state.model.model_id.clone(),
+                state.model.thinking.clone(),
+                state.model.provider_ready,
                 state.model.policy_mode,
                 state.model.is_busy,
                 state.attachments.clone(),
@@ -939,7 +1214,6 @@ impl Render for ComposerView {
         let mut card = chrome::card_shell(&theme)
             .id("composer-drop-zone")
             .w_full()
-            .overflow_hidden()
             .border_color(if editor_focused {
                 theme.border_focus
             } else {
@@ -964,7 +1238,10 @@ impl Render for ComposerView {
                     .py(px(10.0))
                     .child(self.editor.clone()),
             )
-            .child(Self::render_bottom_bar(
+            .child(self.render_bottom_bar(
+                &model_id,
+                &thinking,
+                provider_ready,
                 policy_mode,
                 is_busy,
                 can_send,
@@ -994,6 +1271,7 @@ impl Render for ComposerView {
 
         div()
             .w_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .items_center()
@@ -1275,7 +1553,6 @@ mod tests {
             assert_eq!(popup.selected_index(), 0);
         });
 
-        // IME guard: while composing, Down/Tab/Enter MUST NOT hijack popup or submit
         composer.update_in(vcx, |view, window, cx| {
             view.editor().update(cx, |ed, cx| {
                 ed.replace_and_mark_text_in_range(None, "zhong", Some(5..5), window, cx);
@@ -1294,7 +1571,6 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        // Down moves highlight to index 1 (`src/bravo.rs`), Tab accepts it
         vcx.simulate_keystrokes("down");
         vcx.run_until_parked();
         composer.read_with(vcx, |view, cx| {
@@ -1318,7 +1594,6 @@ mod tests {
             vcx,
         } = setup_composer_fixture(dir.path(), None, None, cx);
 
-        // Clipboard image paste stages into session attachments
         vcx.write_to_clipboard(gpui::ClipboardItem::from(gpui::Image::from_bytes(
             gpui::ImageFormat::Png,
             valid_png_bytes(),
@@ -1330,7 +1605,6 @@ mod tests {
             assert!(s.attachments[0].is_image());
         });
 
-        // Idle Enter emits UiCommand::Prompt with staged attachment, then clears both
         composer.update(vcx, |view, cx| {
             view.editor()
                 .update(cx, |ed, cx| ed.set_text("describe this", cx));
@@ -1348,7 +1622,6 @@ mod tests {
         });
         session.read_with(vcx, |s, _| assert!(s.attachments.is_empty()));
 
-        // Busy Enter emits Steer, Busy Escape emits Cancel
         session.update(vcx, |s, cx| {
             s.model.is_busy = true;
             cx.notify();

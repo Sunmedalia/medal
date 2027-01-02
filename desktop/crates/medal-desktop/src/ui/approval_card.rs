@@ -536,13 +536,16 @@ impl Render for ApprovalCardView {
             theme.accent_border
         };
 
-        let mut card = chrome::card_shell(&theme)
+        let mut scroll_inner = div()
+            .id("approval-card-scroll")
             .w_full()
-            .overflow_hidden()
-            .border_color(card_border);
+            .max_h(px(340.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
 
         if approval.outside_sandbox {
-            card = card.child(render_alert_banner(
+            scroll_inner = scroll_inner.child(render_alert_banner(
                 "OUTSIDE SANDBOX",
                 "This operation requests bypassing or overriding OS sandbox boundaries.",
                 true,
@@ -551,7 +554,7 @@ impl Render for ApprovalCardView {
         }
 
         if approval.sandbox_retry {
-            card = card.child(render_alert_banner(
+            scroll_inner = scroll_inner.child(render_alert_banner(
                 "SANDBOX RETRY",
                 "Retrying a command that was blocked by the OS sandbox.",
                 false,
@@ -590,14 +593,21 @@ impl Render for ApprovalCardView {
             body = body.child(self.render_deny_reason_row(&theme, cx));
         }
 
+        let card = chrome::card_shell(&theme)
+            .w_full()
+            .overflow_hidden()
+            .border_color(card_border)
+            .child(scroll_inner.child(body));
+
         div()
             .w_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .items_center()
             .px(MedalTheme::space_4())
             .pt(MedalTheme::space_2())
-            .child(div().w_full().max_w(px(860.0)).child(card.child(body)))
+            .child(div().w_full().max_w(px(860.0)).child(card))
     }
 }
 

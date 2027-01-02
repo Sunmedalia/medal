@@ -511,14 +511,24 @@ impl Render for QuestionCardView {
         }
 
         let footer = self.render_footer(request, &freeform_text, can_submit, &theme, cx);
+        let scroll_inner = div()
+            .id("question-card-scroll")
+            .w_full()
+            .max_h(px(340.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .child(body.child(footer));
+
         let card = chrome::card_shell(&theme)
             .w_full()
             .overflow_hidden()
             .border_color(theme.info.opacity(0.55))
-            .child(body.child(footer));
+            .child(scroll_inner);
 
         div()
             .w_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .items_center()

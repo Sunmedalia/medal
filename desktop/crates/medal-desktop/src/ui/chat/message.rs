@@ -194,39 +194,15 @@ pub fn render_user_message(
     timestamp_ms: i64,
     theme: &MedalTheme,
 ) -> AnyElement {
-    let mut meta_row = div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0))
-        .mb(px(4.0))
-        .child(
-            div()
-                .text_size(MedalTheme::text_xs())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_muted)
-                .child("You"),
-        );
-
-    if let Some(hm) = format_timestamp_hm(timestamp_ms) {
-        meta_row = meta_row.child(
-            div()
-                .font_family(MedalTheme::mono_font())
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.text_muted)
-                .child(SharedString::from(hm)),
-        );
-    }
+    let group_name = SharedString::from(format!("user-msg-{id}"));
 
     let mut bubble = div()
         .max_w(px(USER_BUBBLE_MAX_WIDTH))
         .flex()
         .flex_col()
         .gap(MedalTheme::space_2())
-        .px(px(16.0))
-        .py(px(12.0))
+        .px(px(15.0))
+        .py(px(11.0))
         .rounded(px(14.0))
         .rounded_br(px(4.0))
         .bg(theme.bg_user_bubble)
@@ -257,18 +233,30 @@ pub fn render_user_message(
         ));
     }
 
-    reading_column(
-        div()
-            .w_full()
-            .pt(px(10.0))
-            .pb(px(8.0))
-            .flex()
-            .flex_col()
-            .items_end()
-            .child(meta_row)
-            .child(bubble)
-            .into_any_element(),
-    )
+    let mut stack = div()
+        .w_full()
+        .group(group_name.clone())
+        .pt(px(10.0))
+        .pb(px(8.0))
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(3.0))
+        .child(bubble);
+
+    if let Some(hm) = format_timestamp_hm(timestamp_ms) {
+        stack = stack.child(
+            div()
+                .font_family(MedalTheme::mono_font())
+                .text_size(px(10.5))
+                .text_color(theme.text_muted)
+                .opacity(0.0)
+                .group_hover(group_name, |s| s.opacity(0.85))
+                .child(SharedString::from(hm)),
+        );
+    }
+
+    reading_column(stack.into_any_element())
 }
 
 fn render_attachment_item(
@@ -654,9 +642,7 @@ fn render_thinking_body(numeric_id: u64, text: &str, theme: &MedalTheme) -> AnyE
                 .font_family(MedalTheme::ui_font())
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_muted)
-                .child(SharedString::from(format!(
-                    "… {hidden_lines} additional {noun} omitted"
-                ))),
+                .child(SharedString::from(format!("… +{hidden_lines} {noun}"))),
         );
     }
 
@@ -687,7 +673,7 @@ fn render_thinking_body(numeric_id: u64, text: &str, theme: &MedalTheme) -> AnyE
         )
         .child(div().w_full().flex().justify_end().child(copy_text_button(
             ("copy-thinking", numeric_id),
-            "Copy Thinking",
+            "Copy",
             text.to_owned(),
             theme,
         )))
@@ -736,8 +722,8 @@ fn render_assistant_text_inner(
         header_left = header_left.child(chrome::badge("Streaming", BadgeTone::Accent, theme));
     }
 
-    let copy_btn = copy_text_button(("copy-md", id), "Copy Markdown", markdown.to_owned(), theme)
-        .opacity(0.55)
+    let copy_btn = copy_text_button(("copy-md", id), "⧉", markdown.to_owned(), theme)
+        .opacity(0.0)
         .group_hover(group_name.clone(), |s| s.opacity(1.0));
 
     let header = div()
@@ -797,8 +783,8 @@ fn render_assistant_text_inner(
 pub fn render_streaming_idle_pulse(elapsed_ms: Option<u64>, theme: &MedalTheme) -> AnyElement {
     let color = theme.accent;
     let label = match elapsed_ms.filter(|&ms| ms >= 1_000) {
-        Some(ms) => format!("Medal is thinking · {}", format_duration_ms(ms)),
-        None => "Medal is thinking…".to_owned(),
+        Some(ms) => format!("Thinking · {}", format_duration_ms(ms)),
+        None => "Thinking…".to_owned(),
     };
 
     reading_column(
@@ -874,7 +860,7 @@ pub fn render_compaction_divider(
     theme: &MedalTheme,
 ) -> AnyElement {
     let token_label = format_token_count(estimated_tokens);
-    let pill_label = format!("Compacted context · ~{token_label} tokens");
+    let pill_label = format!("Compacted · ~{token_label} tokens");
 
     let mut stack = div()
         .w_full()
