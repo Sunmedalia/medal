@@ -112,9 +112,32 @@ pub async fn apply_policy_mode_with_write(
     previous_non_plan: &mut Option<PolicyMode>,
     write: Option<medal_core::RuntimeWrite>,
 ) -> Result<AgentEvent, CoreError> {
+    apply_policy_mode_checked(
+        handle,
+        target,
+        configured,
+        active,
+        previous_non_plan,
+        write,
+        None,
+    )
+    .await
+}
+
+/// Bind the policy decision and any durable write to the same runtime snapshot.
+pub async fn apply_policy_mode_checked(
+    handle: &SessionHandle,
+    target: PolicyMode,
+    configured: &mut PolicyMode,
+    active: &mut PolicyMode,
+    previous_non_plan: &mut Option<PolicyMode>,
+    write: Option<medal_core::RuntimeWrite>,
+    expected: Option<medal_core::RuntimeRevision>,
+) -> Result<AgentEvent, CoreError> {
     let event = handle
-        .apply_setting_with_write(LiveSetting::PolicyMode(target), write)
-        .await?;
+        .apply_setting_checked(LiveSetting::PolicyMode(target), write, expected)
+        .await?
+        .value;
     if target == PolicyMode::Plan && *active != PolicyMode::Plan {
         *previous_non_plan = Some(*active);
     } else if target != PolicyMode::Plan {
@@ -141,9 +164,21 @@ pub async fn apply_thinking_with_write(
     configured: &mut ThinkingConfig,
     write: Option<medal_core::RuntimeWrite>,
 ) -> Result<AgentEvent, CoreError> {
+    apply_thinking_checked(handle, target, configured, write, None).await
+}
+
+/// Reject a stale thinking change before mutating either the host or the actor.
+pub async fn apply_thinking_checked(
+    handle: &SessionHandle,
+    target: ThinkingConfig,
+    configured: &mut ThinkingConfig,
+    write: Option<medal_core::RuntimeWrite>,
+    expected: Option<medal_core::RuntimeRevision>,
+) -> Result<AgentEvent, CoreError> {
     let event = handle
-        .apply_setting_with_write(LiveSetting::Thinking(target.clone()), write)
-        .await?;
+        .apply_setting_checked(LiveSetting::Thinking(target.clone()), write, expected)
+        .await?
+        .value;
     *configured = target;
     Ok(event)
 }

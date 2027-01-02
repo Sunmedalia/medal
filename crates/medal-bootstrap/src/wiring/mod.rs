@@ -3,6 +3,7 @@
 mod providers;
 mod tools;
 mod update;
+pub(crate) use update::commit_runtime_at;
 pub use update::{AppliedChange, ProviderUpdate, RuntimeChange, commit_runtime};
 
 #[cfg(test)]
@@ -63,6 +64,7 @@ pub struct SessionWiringOptions {
 pub struct WiredSession {
     /// 用于发送 `Prompt` / `Steer` / `Cancel` / `ApproveTool` 等协议指令的句柄。
     pub handle: SessionHandle,
+    published_adapters: medal_core::RuntimeRevision,
     /// 下行无损事件流接收端。
     pub events: mpsc::Receiver<AgentEvent>,
     /// 当前会话唯一 ID。
@@ -510,6 +512,7 @@ async fn spawn_wired_session_inner(
     let applied_external_skill_roots = cfg.external_skill_roots();
     let load_skill_registered = cfg.load_skills && skill_store.has_model_skills();
     Ok(WiredSession {
+        published_adapters: handle.runtime_state().adapters,
         handle,
         events,
         session_id,

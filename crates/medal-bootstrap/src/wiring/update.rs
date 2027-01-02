@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{config::ResolvedConfig, error::CliError, prompt::rebuild_default_system_prompt};
 use medal_app::{ChangeKind, RuntimeServices, auth::AuthStore};
-use medal_core::ModelProvider;
+use medal_core::{CoreError, ModelProvider, RuntimeGuard, RuntimeRevision, RuntimeState};
 use medal_protocol::AgentEvent;
 use medal_provider::build_shared_http_client;
 use medal_tools::SkillStore;
@@ -27,6 +27,8 @@ pub struct RuntimeChange {
     kind: ChangeKind,
     provider: ProviderUpdate,
     refresh_prompt: bool,
+    expected: Option<RuntimeRevision>,
+    reload_from_disk: bool,
     write: Option<medal_core::RuntimeWrite>,
 }
 
@@ -37,13 +39,62 @@ pub struct AppliedChange {
     pub provider_ready: Option<bool>,
 }
 
+impl WiredSession {
+    /// Reject use of cached adapters after a lost full-update acknowledgement.
+    pub fn checked_runtime(&self) -> Result<RuntimeState, CoreError> {
+        self.check_adapters(self.handle.runtime_state())
+    }
+
+    fn check_adapters(&self, state: RuntimeState) -> Result<RuntimeState, CoreError> {
+        if self.published_adapters != state.adapters {
+            return Err(CoreError::Config {
+                message: "runtime adapters changed without acknowledgement. Reload configuration before retrying".into(),
+            });
+        }
+        Ok(state)
+    }
+
+    /// Recover live-only changes without replaying the log or reading credentials.
+    pub async fn sync_live_settings(
+        &self,
+        cfg: &mut ResolvedConfig,
+    ) -> Result<RuntimeRevision, CoreError> {
+        let live = self.check_adapters(self.handle.ordered_runtime_state().await?)?;
+        cfg.policy_mode = live.policy_mode;
+        cfg.thinking = live.thinking;
+        Ok(live.revision)
+    }
+
+    pub(crate) fn provider_was_replaced(&self, live: &RuntimeState) -> bool {
+        live.provider_generation > self.published_adapters.generation
+    }
+
+    pub(crate) fn acknowledge_adapters(&mut self, revision: RuntimeRevision) {
+        self.published_adapters = revision;
+    }
+}
+
 impl RuntimeChange {
+    /// Bind a candidate before asynchronous model or config resolution.
+    #[must_use]
+    pub const fn at_revision(mut self, revision: RuntimeRevision) -> Self {
+        self.expected = Some(revision);
+        self
+    }
+
+    pub(crate) const fn recover_from_disk(mut self, revision: RuntimeRevision) -> Self {
+        self.reload_from_disk = true;
+        self.at_revision(revision)
+    }
+
     pub fn new(next: ResolvedConfig, kind: ChangeKind, provider: ProviderUpdate) -> Self {
         Self {
             next,
             kind,
             provider,
             refresh_prompt: false,
+            expected: None,
+            reload_from_disk: false,
             write: None,
         }
     }
@@ -79,6 +130,24 @@ impl RuntimeChange {
         opts: &SessionWiringOptions,
         reviewer_auth: Option<&AuthStore>,
     ) -> Result<AppliedChange, CliError> {
+        let live = if self.reload_from_disk {
+            wired.handle.runtime_state()
+        } else {
+            wired.checked_runtime()?
+        };
+        if let Some(expected) = self.expected {
+            expected.check(live.revision)?;
+        }
+        // Preserve independent live changes when a caller edits an unrelated field.
+        // Disk reload and branch restoration explicitly resolve their own targets.
+        if !self.reload_from_disk && self.kind != ChangeKind::RestoreBranch {
+            if self.next.policy_mode == current.policy_mode {
+                self.next.policy_mode = live.policy_mode;
+            }
+            if self.next.thinking == current.thinking {
+                self.next.thinking = live.thinking;
+            }
+        }
         if current
             .security
             .sandbox
@@ -115,6 +184,7 @@ impl RuntimeChange {
             refresh,
             self.write,
             reviewer_auth,
+            live.revision,
         )
         .await?;
         *current = self.next;
@@ -151,9 +221,23 @@ pub async fn commit_runtime(
     provider: Arc<dyn ModelProvider>,
     opts: &SessionWiringOptions,
 ) -> Result<Vec<AgentEvent>, CliError> {
+    let revision = wired.checked_runtime()?.revision;
+    commit_runtime_at(wired, prev_cfg, next_cfg, kind, provider, opts, revision).await
+}
+
+pub(crate) async fn commit_runtime_at(
+    wired: &mut WiredSession,
+    prev_cfg: &ResolvedConfig,
+    next_cfg: &ResolvedConfig,
+    kind: ChangeKind,
+    provider: Arc<dyn ModelProvider>,
+    opts: &SessionWiringOptions,
+    revision: RuntimeRevision,
+) -> Result<Vec<AgentEvent>, CliError> {
+    revision.check(wired.checked_runtime()?.revision)?;
     let pool = pool_for(wired, prev_cfg, next_cfg);
     commit(
-        wired, prev_cfg, next_cfg, kind, provider, opts, pool, false, None, None,
+        wired, prev_cfg, next_cfg, kind, provider, opts, pool, false, None, None, revision,
     )
     .await
 }
@@ -170,9 +254,11 @@ async fn commit(
     refresh: bool,
     write: Option<medal_core::RuntimeWrite>,
     reviewer_auth: Option<&AuthStore>,
+    revision: RuntimeRevision,
 ) -> Result<Vec<AgentEvent>, CliError> {
     let spill = wired.spill_dir_path();
-    let update_reviewer = next.approval != prev.approval
+    let update_reviewer = wired.checked_runtime().is_err()
+        || next.approval != prev.approval
         || (next.approval.provider != "human"
             && (kind == ChangeKind::Reload
                 || next.sandbox_prefs != prev.sandbox_prefs
@@ -225,16 +311,18 @@ async fn commit(
     };
     let prompt =
         (refresh || prev.system_prompt != next.system_prompt).then(|| next.system_prompt.clone());
-    let events = services
-        .apply_with_write(&wired.handle, &runtime, kind, prompt, write)
+    let tracker = wired.file_tracker();
+    let strict = next.strict_read_before_edit;
+    let guard =
+        RuntimeGuard::new(revision).on_commit(move || tracker.set_require_read_before_edit(strict));
+    let receipt = services
+        .apply_checked(&wired.handle, &runtime, kind, prompt, write, Some(guard))
         .await?;
+    wired.acknowledge_adapters(receipt.revision);
     wired.provider = provider;
     wired.shared_http_client = pool;
     wired.load_skill_registered = next.load_skills && skills.has_model_skills();
     wired.skill_store = skills;
     wired.applied_external_skill_roots = next.external_skill_roots();
-    wired
-        .file_tracker
-        .set_require_read_before_edit(next.strict_read_before_edit);
-    Ok(events)
+    Ok(receipt.value)
 }

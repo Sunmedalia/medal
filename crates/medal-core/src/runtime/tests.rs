@@ -2541,6 +2541,34 @@ impl SessionStore for FailAppendStore {
     }
 }
 
+async fn assert_failed_update_not_activated(
+    handle: &SessionHandle,
+    candidate: RuntimeReconfigSpec,
+    delivery: ReconfigureEvents,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let revision = handle.runtime_state().revision;
+    let activated = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&activated);
+    let guard = RuntimeGuard::new(revision).on_commit(move || flag.store(true, Ordering::SeqCst));
+    let err = handle
+        .apply_runtime_update_checked(
+            candidate,
+            delivery,
+            Some("rejected prompt".into()),
+            None,
+            Some(guard),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Store(_)),
+        "unexpected error: {err}"
+    );
+    assert!(!activated.load(Ordering::SeqCst));
+    assert_eq!(handle.runtime_state().revision, revision);
+}
+
 #[tokio::test]
 async fn runtime_update_preserves_state_and_prompt_when_journal_append_fails() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2591,14 +2619,7 @@ async fn runtime_update_preserves_state_and_prompt_when_journal_append_fails() {
 
     for delivery in [ReconfigureEvents::Stream, ReconfigureEvents::Inline] {
         store.fail_next.store(true, Ordering::SeqCst);
-        let err = handle
-            .apply_runtime_update(candidate(), delivery, Some("rejected prompt".into()))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, CoreError::Store(_)),
-            "unexpected error: {err}"
-        );
+        assert_failed_update_not_activated(&handle, candidate(), delivery).await;
         assert_eq!(handle.branch_state().await.unwrap(), before);
         assert_eq!(store.load_entries(&id).await.unwrap().len(), entry_count);
         assert!(rx.try_recv().is_err());
@@ -3080,6 +3101,7 @@ async fn cancellation_skips_queued_writes_but_finishes_admitted_commit_in_order(
         events.recv().await,
         Some(AgentEvent::SessionReady { .. })
     ));
+    let initial = handle.runtime_state();
     let (entered, started) = tokio::sync::oneshot::channel();
     let (release, resume) = std::sync::mpsc::channel();
     let write = RuntimeWrite::new(move || {
@@ -3117,6 +3139,9 @@ async fn cancellation_skips_queued_writes_but_finishes_admitted_commit_in_order(
     assert!(events.is_empty());
     release.send(()).unwrap();
     let snapshot = handle.snapshot().await.unwrap();
+    let live = handle.runtime_state();
+    assert_eq!(live.revision.generation, initial.revision.generation + 1);
+    assert_eq!(live.adapters, live.revision);
     assert_eq!(snapshot.model, "model-b");
     assert_eq!(snapshot.policy_mode, PolicyMode::Plan);
     assert_eq!(
@@ -3135,5 +3160,58 @@ async fn cancellation_skips_queued_writes_but_finishes_admitted_commit_in_order(
         })
     ));
     assert!(events.is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prompt_only_commit_invalidates_queued_candidate_before_any_side_effects() {
+    let (handle, mut events) = control_session(Arc::new(DeterministicCompactor)).await;
+    assert!(matches!(
+        events.recv().await,
+        Some(AgentEvent::SessionReady { .. })
+    ));
+    let original = handle.runtime_state().revision;
+    let branch = handle.branch_state().await.unwrap();
+    let mut first =
+        Box::pin(handle.update_system_prompt_checked("new prompt".into(), Some(original)));
+    assert!(futures::poll!(&mut first).is_pending());
+
+    let (wrote, mut written) = tokio::sync::oneshot::channel();
+    let (activated, mut active) = tokio::sync::oneshot::channel();
+    let persistence = RuntimeWrite::new(move || {
+        wrote.send(()).unwrap();
+        Ok(|| Ok(()))
+    });
+    let guard = RuntimeGuard::new(original).on_commit(move || activated.send(()).unwrap());
+    let err = handle
+        .apply_runtime_update_checked(
+            model_b_spec(),
+            ReconfigureEvents::Stream,
+            None,
+            Some(persistence),
+            Some(guard),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("stale runtime revision"));
+    assert_eq!(handle.branch_state().await.unwrap(), branch);
+    assert!(events.is_empty());
+    for signal in [&mut written, &mut active] {
+        assert_eq!(
+            signal.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+    let prompt = handle.runtime_state();
+    assert_eq!(prompt.revision.generation, original.generation + 1);
+    assert_eq!(prompt.adapters, prompt.revision);
+    handle
+        .apply_setting(LiveSetting::PolicyMode(PolicyMode::Plan))
+        .await
+        .unwrap();
+    let live = handle.runtime_state();
+    assert_eq!(live.revision.generation, prompt.revision.generation + 1);
+    assert_eq!(live.adapters, prompt.revision);
+    assert_eq!(first.await.unwrap().revision, prompt.revision);
     handle.shutdown().await.unwrap();
 }

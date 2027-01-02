@@ -81,6 +81,7 @@ pub async fn save_provider_auth(
     update: ProviderAuthUpdate,
     prepare_catalog: impl FnOnce(&str, bool, &mut ModelCatalog),
 ) -> Result<AuthChange, CliError> {
+    let live = ctx.wired.checked_runtime()?;
     let pid = normalize_provider_id(&update.provider_id);
     if pid.is_empty() {
         return Err(CliError::Parse("provider id must not be empty".to_owned()));
@@ -145,18 +146,19 @@ pub async fn save_provider_auth(
         &catalog,
         Some(provider),
         spec,
-        ctx.cfg.thinking.effort,
+        live.thinking.effort,
         &auth,
         |k| std::env::var(k).ok(),
     )?;
-    next_cfg.policy_mode = ctx.policy_mode;
-    if ctx.cfg.thinking.mode == ThinkingMode::Disabled && target_model.is_none() {
+    next_cfg.policy_mode = live.policy_mode;
+    if live.thinking.mode == ThinkingMode::Disabled && target_model.is_none() {
         next_cfg.thinking = ThinkingConfig::disabled();
     }
 
     let provider_update = select_save_provider_update(ctx.provider_policy, &pid, &next_cfg);
-    let change =
-        RuntimeChange::new(next_cfg, ChangeKind::Reload, provider_update).with_write(write);
+    let change = RuntimeChange::new(next_cfg, ChangeKind::Reload, provider_update)
+        .at_revision(live.revision)
+        .with_write(write);
     let applied = Box::pin(commit_auth(ctx, opts, auth, catalog, change)).await?;
     let now_ready = applied.provider_ready.unwrap_or(ctx.provider_ready);
     if now_ready
@@ -184,6 +186,7 @@ pub async fn remove_provider_auth(
     provider_id: &str,
     prepare_catalog: impl FnOnce(&str, &mut ModelCatalog),
 ) -> Result<Option<AuthChange>, CliError> {
+    let live = ctx.wired.checked_runtime()?;
     let pid = normalize_provider_id(provider_id);
     let (mut auth, edit) = AuthEdit::load(ctx.auth_path)?;
     // Another client may already have deleted the file. Still revoke the
@@ -206,17 +209,18 @@ pub async fn remove_provider_auth(
         &catalog,
         Some(&ctx.cfg.catalog_entry.provider_id),
         &ctx.cfg.catalog_entry.model_id,
-        ctx.cfg.thinking.effort,
+        live.thinking.effort,
         &auth,
         |k| std::env::var(k).ok(),
     )?;
-    next_cfg.policy_mode = ctx.policy_mode;
-    if ctx.cfg.thinking.mode == ThinkingMode::Disabled {
+    next_cfg.policy_mode = live.policy_mode;
+    if live.thinking.mode == ThinkingMode::Disabled {
         next_cfg.thinking = ThinkingConfig::disabled();
     }
 
     let provider_update = select_remove_provider_update(ctx.provider_policy, &pid, &next_cfg);
-    let mut change = RuntimeChange::new(next_cfg, ChangeKind::Reload, provider_update);
+    let mut change = RuntimeChange::new(next_cfg, ChangeKind::Reload, provider_update)
+        .at_revision(live.revision);
     if removed {
         change = change.with_write(edit.prepare(&auth)?);
     }

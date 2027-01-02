@@ -33,7 +33,9 @@ impl SessionController {
         explicit_provider: Option<&str>,
         model_spec: &str,
     ) -> Result<ResolvedConfig, CliError> {
-        medal_bootstrap::client::resolve_model(
+        let revision = self.wired.sync_live_settings(&mut self.cfg).await?;
+        self.policy_mode = self.cfg.policy_mode;
+        let next = medal_bootstrap::client::resolve_model(
             &self.cfg,
             self.global_cfg.as_ref(),
             self.project_cfg.as_ref(),
@@ -42,7 +44,9 @@ impl SessionController {
             explicit_provider,
             model_spec,
         )
-        .await
+        .await?;
+        revision.check(self.wired.handle.runtime_state().revision)?;
+        Ok(next)
     }
     pub(super) fn wiring_options(&self) -> SessionWiringOptions {
         SessionWiringOptions {
@@ -118,13 +122,15 @@ impl SessionController {
         renderer: &mut S,
         allow_placeholder: bool,
     ) -> Result<bool, CliError> {
-        next_cfg.policy_mode = self.policy_mode;
+        let live = self.wired.checked_runtime()?;
+        next_cfg.policy_mode = live.policy_mode;
         let provider = if allow_placeholder {
             ProviderUpdate::AllowPlaceholder
         } else {
             ProviderUpdate::RequireConfigured
         };
-        let change = RuntimeChange::new(next_cfg, ChangeKind::SelectModel, provider);
+        let change = RuntimeChange::new(next_cfg, ChangeKind::SelectModel, provider)
+            .at_revision(live.revision);
         let events = Box::pin(self.apply_runtime(change, self.wiring_options())).await?;
         renderer.set_pricing(self.cfg.catalog_entry.pricing);
         for event in events {

@@ -208,6 +208,10 @@ pub enum CommandAction {
     UpdateSandboxPolicy(SandboxPolicyUpdate),
     /// 切换运行期权限策略模式（支持进入/退出真 YOLO 时联动热切 OS 沙箱）。
     SetPolicyMode(PolicyMode),
+    /// 由控制器确认当前会话的推理配置。
+    SetThinking(ThinkingConfig),
+    /// 查看或临时切换当前会话的审批器，不更改磁盘默认值。
+    Approver(Option<String>),
     /// 执行 `/yolo` 命令（开关/查询）。
     Yolo(YoloCommand),
     /// 首次开启真 YOLO 前需要前端执行二次确认（REPL 走终端 y/N，TUI 走确认弹窗）。

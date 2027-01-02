@@ -16,7 +16,9 @@ mod guardrails;
 mod handle;
 mod journal;
 mod persistence;
+mod revision;
 pub use persistence::RuntimeWrite;
+pub use revision::{RuntimeCommit, RuntimeGuard, RuntimeRevision, RuntimeState};
 mod stream;
 mod title;
 mod turn;
@@ -225,8 +227,16 @@ impl AgentRuntime {
             cmd_rx,
             event_tx,
         );
+        let runtime = actor.runtime.subscribe();
         tokio::spawn(actor.run());
 
-        Ok((SessionHandle { session_id, cmd_tx }, event_rx))
+        Ok((
+            SessionHandle {
+                session_id,
+                runtime,
+                cmd_tx,
+            },
+            event_rx,
+        ))
     }
 }

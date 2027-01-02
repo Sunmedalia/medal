@@ -214,6 +214,17 @@ async fn independent_client_preserves_history_and_checks_restore_before_rewind()
     assert_eq!(client.handle().session_id(), id);
     assert_eq!(client.status().await?.head_entry_id, before);
     assert!(previous.status().await.is_err());
+    let old = previous.runtime_state().revision;
+    let current = client.runtime_state().revision;
+    assert_eq!(old.generation, current.generation);
+    assert!(
+        client
+            .handle()
+            .update_system_prompt_checked("stale".into(), Some(old))
+            .await
+            .is_err()
+    );
+    assert_eq!(client.runtime_state().revision, current);
     assert_eq!(client.changes(1).await?.rows.len(), 1);
     assert!(client.handle().handoff(None, 0).await.is_err());
     let status = client.status().await?;
@@ -1576,6 +1587,108 @@ async fn stale_credential_edit_restores_config_and_preserves_other_writer() -> T
     let after = client.snapshot().await?;
     assert_eq!(after.head_entry_id, before.head_entry_id);
     assert_eq!(after.policy_mode, before.policy_mode);
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_client_recovers_live_changes_and_requires_reload_after_lost_prompt_ack()
+-> TestResult {
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let home = tempdir()?;
+    let mut start = launch(
+        ws.path(),
+        dir.path(),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )?;
+    start.config.medal_home = home.path().into();
+    start.config.cache_path = home.path().join("cache.json");
+    let mut client = Client::new_session(start).await?;
+    let handle = client.handle().clone();
+    let mut request = Box::pin(client.set_policy_mode(PolicyMode::Plan));
+    assert!(futures::poll!(&mut request).is_pending());
+    handle.ordered_runtime_state().await?;
+    assert!(futures::poll!(&mut request).is_pending());
+    assert_eq!(handle.policy_mode().await?, PolicyMode::Plan);
+    drop(request);
+    client
+        .set_thinking(medal_core::ThinkingConfig::disabled())
+        .await?;
+    assert_eq!(client.host().config().policy_mode, PolicyMode::Plan);
+
+    let before = client.runtime_state().revision;
+    let mut refresh = Box::pin(client.refresh_context());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while handle.runtime_state().revision == before {
+            assert!(futures::poll!(&mut refresh).is_pending());
+            handle.policy_mode().await?;
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    drop(refresh);
+    let err = client
+        .set_policy_mode(PolicyMode::Standard)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("without acknowledgement"));
+    assert_eq!(client.runtime_state().policy_mode, PolicyMode::Plan);
+    client.reload_config(None).await?;
+    client.set_policy_mode(PolicyMode::Standard).await?;
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_provider_ack_reloads_committed_target_and_does_not_revive_revoked_credentials()
+-> TestResult {
+    use medal_bootstrap::accounts::ProviderAuthUpdate;
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let home = tempdir()?;
+    let mut start = launch(
+        ws.path(),
+        dir.path(),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )?;
+    start.config.medal_home = home.path().into();
+    start.config.cache_path = home.path().join("cache.json");
+    let mut client = Client::new_session(start).await?;
+    let handle = client.handle().clone();
+    let mut save = Box::pin(client.save_provider_auth(ProviderAuthUpdate {
+        provider_id: "openai".into(),
+        api_key: Some("offline-test-key".into()),
+        base_url: Some("https://example.invalid/v1".into()),
+        protocol: None,
+        default_model: Some("gpt-6.3-astra".into()),
+        is_custom: false,
+    }));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while handle.ordered_runtime_state().await?.provider_generation == 0 {
+            assert!(futures::poll!(&mut save).is_pending());
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    drop(save);
+    client.reload_config(None).await?;
+    assert_eq!(client.branch_state().await?.model, "gpt-6.3-astra");
+    assert_eq!(client.host().config().catalog_entry.provider_id, "openai");
+    assert!(client.host().provider_ready());
+    let before = client.runtime_state().provider_generation;
+    let mut revoke = Box::pin(client.remove_provider_auth("openai"));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while handle.ordered_runtime_state().await?.provider_generation == before {
+            assert!(futures::poll!(&mut revoke).is_pending());
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    drop(revoke);
+    assert!(client.set_policy_mode(PolicyMode::Plan).await.is_err());
+    client.reload_config(None).await?;
+    assert!(!client.host().provider_ready());
     client.shutdown().await;
     Ok(())
 }
