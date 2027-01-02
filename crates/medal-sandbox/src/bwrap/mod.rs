@@ -593,11 +593,12 @@ impl BubblewrapSandbox {
                 }
             }
         }
-        let unset_env_keys = crate::env::collect_current_scrubbed_env_keys_for_network(
-            &self.config.env_policy,
-            &spec.env,
-            allow_network,
-        );
+        let (scrubbed_env, unset_env_keys) =
+            crate::env::collect_scrubbed_env_and_unset_keys_for_network(
+                &self.config.env_policy,
+                &spec.env,
+                allow_network,
+            );
 
         let proxy_bridge = if !allow_network
             && let Some(host_proxy_port) = spec.sandbox_overrides.local_proxy_port
@@ -628,12 +629,8 @@ impl BubblewrapSandbox {
 
         let mut cmd = tokio::process::Command::new(&self.config.bwrap_path);
         cmd.args(&args);
-        crate::env::apply_scrubbed_env_clear_for_network(
-            &mut cmd,
-            &self.config.env_policy,
-            &spec.env,
-            allow_network,
-        );
+        cmd.env_clear();
+        cmd.envs(scrubbed_env);
         Ok((cmd, proxy_bridge))
     }
 }

@@ -96,46 +96,39 @@ impl TypedTool for EditFileTool {
         ctx: ToolContext,
         args: Self::Args,
     ) -> Result<ToolOutput, ToolError> {
-        let sandbox = Arc::clone(&ctx.sandbox);
-        let req_path = args.path.clone();
-        let (safe_path, meta, raw_bytes) = tokio::task::spawn_blocking(move || {
-            // 先校验写权限（拦截 spill_dir 等只读根），再通过安全 FD 打开并做 fstat + 大小上限读取
-            let write_safe = sandbox
-                .validate_path(Path::new(&req_path), PathAccess::Write)
-                .map_err(|err| map_sandbox_err(&err))?;
-            let (_, file) = sandbox
-                .open_file_read(Path::new(&req_path))
-                .map_err(|err| map_sandbox_err(&err))?;
-            let (meta, bytes) =
-                read_regular_file_bounded(file, &req_path, MAX_EDIT_FILE_BYTES, "for editing")?;
-            Ok::<_, ToolError>((write_safe, meta, bytes))
-        })
-        .await
-        .map_err(|err| ToolError::Internal {
-            message: format!("edit_file read task panicked: {err}"),
-        })??;
-
-        if let Some(tracker) = &self.tracker {
-            tracker.check_editable_with_content(&safe_path, &args.path, &meta, &raw_bytes)?;
-        }
-
-        let original = String::from_utf8(raw_bytes).map_err(|err| ToolError::ExecutionFailed {
-            message: format!("failed to read '{}' as UTF-8 for editing: {err}", args.path),
-        })?;
-
-        let applied = apply_single_edit(
-            &original,
-            &args.old_text,
-            &args.new_text,
-            args.replace_all.unwrap_or(false),
-            &args.path,
-        )?;
-
-        let sandbox = Arc::clone(&ctx.sandbox);
-        let write_path = args.path.clone();
         let tracker = self.tracker.clone();
-        let (written_path, applied, original) = tokio::task::spawn_blocking(move || {
-            if let Some(tracker) = tracker {
+        let output = tokio::task::spawn_blocking(move || {
+            let req_path = args.path.as_str();
+            // 先校验写权限（拦截 spill_dir 等只读根），再通过安全 FD 打开并做 fstat + 大小上限读取
+            let safe_path = ctx
+                .sandbox
+                .validate_path(Path::new(req_path), PathAccess::Write)
+                .map_err(|err| map_sandbox_err(&err))?;
+            let (_, file) = ctx
+                .sandbox
+                .open_file_read(Path::new(req_path))
+                .map_err(|err| map_sandbox_err(&err))?;
+            let (meta, raw_bytes) =
+                read_regular_file_bounded(file, req_path, MAX_EDIT_FILE_BYTES, "for editing")?;
+
+            if let Some(tracker) = &tracker {
+                tracker.check_editable_with_content(&safe_path, req_path, &meta, &raw_bytes)?;
+            }
+
+            let original =
+                String::from_utf8(raw_bytes).map_err(|err| ToolError::ExecutionFailed {
+                    message: format!("failed to read '{req_path}' as UTF-8 for editing: {err}"),
+                })?;
+
+            let applied = apply_single_edit(
+                &original,
+                &args.old_text,
+                &args.new_text,
+                args.replace_all.unwrap_or(false),
+                req_path,
+            )?;
+
+            if let Some(tracker) = &tracker {
                 tracker.capture(
                     &ctx,
                     &safe_path,
@@ -143,34 +136,36 @@ impl TypedTool for EditFileTool {
                     applied.updated.as_bytes(),
                 )?;
             }
-            sandbox
-                .write_file_atomic(Path::new(&write_path), applied.updated.as_bytes())
-                .map(|path| (path, applied, original))
-                .map_err(|err| map_sandbox_err(&err))
+            let written_path = ctx
+                .sandbox
+                .write_file_atomic(Path::new(req_path), applied.updated.as_bytes())
+                .map_err(|err| map_sandbox_err(&err))?;
+
+            if let Some(tracker) = &tracker
+                && let Ok(new_meta) = std::fs::metadata(&written_path)
+            {
+                tracker.record_with_content(&written_path, &new_meta, applied.updated.as_bytes());
+            }
+
+            let summary = format!(
+                "applied {} edit(s) to '{}'{}:\n",
+                applied.replacements,
+                req_path,
+                applied.tier.note()
+            );
+            Ok::<_, ToolError>(ToolOutput::text(with_unified_diff(
+                summary,
+                req_path,
+                &original,
+                &applied.updated,
+            )))
         })
         .await
         .map_err(|err| ToolError::Internal {
-            message: format!("edit_file write task panicked: {err}"),
+            message: format!("edit_file task panicked: {err}"),
         })??;
 
-        if let Some(tracker) = &self.tracker
-            && let Ok(new_meta) = tokio::fs::metadata(&written_path).await
-        {
-            tracker.record_with_content(&written_path, &new_meta, applied.updated.as_bytes());
-        }
-
-        let summary = format!(
-            "applied {} edit(s) to '{}'{}:\n",
-            applied.replacements,
-            args.path,
-            applied.tier.note()
-        );
-        Ok(ToolOutput::text(with_unified_diff(
-            summary,
-            &args.path,
-            &original,
-            &applied.updated,
-        )))
+        Ok(output)
     }
 }
 

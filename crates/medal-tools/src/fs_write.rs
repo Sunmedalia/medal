@@ -77,132 +77,128 @@ impl TypedTool for WriteFileTool {
         args: Self::Args,
     ) -> Result<ToolOutput, ToolError> {
         let create_dirs = args.create_dirs.unwrap_or(true);
-        let (safe_path, existing) =
-            inspect_existing_target(Arc::clone(&ctx.sandbox), args.path.clone(), create_dirs)
-                .await?;
-
-        let mut previous = None;
-        if let ExistingTarget::Regular { meta, bytes } = existing {
-            if let Some(tracker) = &self.tracker {
-                if let Some(ref raw) = bytes {
-                    tracker.check_editable_with_content(&safe_path, &args.path, &meta, raw)?;
-                } else {
-                    tracker.check_editable(&safe_path, &args.path, &meta)?;
-                }
-            }
-            if self.tracker.as_ref().is_some_and(|t| t.history().is_some()) && bytes.is_none() {
-                return Err(ToolError::ExecutionFailed {
-                    message: "cannot snapshot original file (unreadable or larger than 16 MiB)"
-                        .into(),
-                });
-            }
-            previous = bytes;
-        }
-
-        let byte_len = args.content.len();
-        let line_count = args.content.lines().count();
-        let content = args.content;
-        let sandbox = Arc::clone(&ctx.sandbox);
-        let write_path = args.path.clone();
-
         let tracker = self.tracker.clone();
-        let (written_path, content, previous) = tokio::task::spawn_blocking(move || {
-            if let Some(tracker) = tracker {
+
+        let output = tokio::task::spawn_blocking(move || {
+            let req_path = args.path.as_str();
+            let (safe_path, existing) =
+                inspect_existing_target_sync(&ctx.sandbox, req_path, create_dirs)?;
+
+            let mut previous = None;
+            if let ExistingTarget::Regular { meta, bytes } = existing {
+                if let Some(tracker) = &tracker {
+                    if let Some(ref raw) = bytes {
+                        tracker.check_editable_with_content(&safe_path, req_path, &meta, raw)?;
+                    } else {
+                        tracker.check_editable(&safe_path, req_path, &meta)?;
+                    }
+                }
+                if tracker.as_ref().is_some_and(|t| t.history().is_some()) && bytes.is_none() {
+                    return Err(ToolError::ExecutionFailed {
+                        message: "cannot snapshot original file (unreadable or larger than 16 MiB)"
+                            .into(),
+                    });
+                }
+                previous = bytes;
+            }
+
+            let byte_len = args.content.len();
+            let line_count = args.content.lines().count();
+            let content = args.content;
+
+            if let Some(tracker) = &tracker {
                 tracker.capture(&ctx, &safe_path, previous.as_deref(), content.as_bytes())?;
             }
-            sandbox
-                .write_file_atomic(Path::new(&write_path), content.as_bytes())
-                .map(|path| (path, content, previous))
-                .map_err(|err| map_sandbox_err(&err))
+            let written_path = ctx
+                .sandbox
+                .write_file_atomic(Path::new(req_path), content.as_bytes())
+                .map_err(|err| map_sandbox_err(&err))?;
+
+            if let Some(tracker) = &tracker
+                && let Ok(new_meta) = std::fs::metadata(&written_path)
+            {
+                tracker.record_with_content(&written_path, &new_meta, content.as_bytes());
+            }
+
+            let previous_text = previous
+                .filter(|raw| {
+                    (raw.len() as u64) <= MAX_DIFF_PREVIEW_BYTES && !is_likely_binary(raw)
+                })
+                .and_then(|raw| String::from_utf8(raw).ok());
+            Ok::<_, ToolError>(ToolOutput::text(format_write_result(
+                req_path,
+                &content,
+                byte_len,
+                line_count,
+                previous_text.as_deref(),
+            )))
         })
         .await
         .map_err(|err| ToolError::Internal {
-            message: format!("write_file commit task panicked: {err}"),
+            message: format!("write_file task panicked: {err}"),
         })??;
 
-        if let Some(tracker) = &self.tracker
-            && let Ok(new_meta) = tokio::fs::metadata(&written_path).await
-        {
-            tracker.record_with_content(&written_path, &new_meta, content.as_bytes());
-        }
-
-        let previous_text = previous
-            .filter(|raw| (raw.len() as u64) <= MAX_DIFF_PREVIEW_BYTES && !is_likely_binary(raw))
-            .and_then(|raw| String::from_utf8(raw).ok());
-        Ok(ToolOutput::text(format_write_result(
-            &args.path,
-            &content,
-            byte_len,
-            line_count,
-            previous_text.as_deref(),
-        )))
+        Ok(output)
     }
 }
 
-async fn inspect_existing_target(
-    sandbox: Arc<dyn medal_core::ExecutionSandbox>,
-    req_path: String,
+fn inspect_existing_target_sync(
+    sandbox: &Arc<dyn medal_core::ExecutionSandbox>,
+    req_path: &str,
     create_dirs: bool,
 ) -> Result<(std::path::PathBuf, ExistingTarget), ToolError> {
-    tokio::task::spawn_blocking(move || {
-        let safe = sandbox
-            .validate_path(Path::new(&req_path), PathAccess::Write)
-            .map_err(|err| map_sandbox_err(&err))?;
+    let safe = sandbox
+        .validate_path(Path::new(req_path), PathAccess::Write)
+        .map_err(|err| map_sandbox_err(&err))?;
 
-        if !create_dirs
-            && let Some(parent) = safe.parent()
-            && !parent.exists()
-        {
-            return Err(ToolError::ExecutionFailed {
-                message: format!(
-                    "parent directory for '{req_path}' does not exist and create_dirs=false"
-                ),
-            });
-        }
+    if !create_dirs
+        && let Some(parent) = safe.parent()
+        && !parent.exists()
+    {
+        return Err(ToolError::ExecutionFailed {
+            message: format!(
+                "parent directory for '{req_path}' does not exist and create_dirs=false"
+            ),
+        });
+    }
 
-        // 尝试通过安全 FD 打开已存在目标，避免 open 前后 metadata TOCTOU
-        let target = match sandbox.open_file_read(Path::new(&req_path)) {
-            Ok((_, file)) => {
-                let meta = file.metadata().map_err(|err| ToolError::ExecutionFailed {
-                    message: format!("failed to inspect '{req_path}': {err}"),
-                })?;
-                if meta.is_dir() {
-                    return Err(ToolError::ExecutionFailed {
-                        message: format!("cannot write '{req_path}': target is a directory"),
-                    });
-                }
-                if !meta.is_file() {
-                    return Err(ToolError::ExecutionFailed {
-                        message: format!("cannot write '{req_path}': target is not a regular file"),
-                    });
-                }
-                let bytes = if meta.len() <= MAX_EDIT_FILE_BYTES {
-                    let mut buf = Vec::with_capacity(
-                        usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024),
-                    );
-                    let mut bounded = file.take(MAX_EDIT_FILE_BYTES.saturating_add(1));
-                    if bounded.read_to_end(&mut buf).is_ok()
-                        && (buf.len() as u64) <= MAX_EDIT_FILE_BYTES
-                    {
-                        Some(buf)
-                    } else {
-                        None
-                    }
+    // 尝试通过安全 FD 打开已存在目标，避免 open 前后 metadata TOCTOU
+    let target = match sandbox.open_file_read(Path::new(req_path)) {
+        Ok((_, file)) => {
+            let meta = file.metadata().map_err(|err| ToolError::ExecutionFailed {
+                message: format!("failed to inspect '{req_path}': {err}"),
+            })?;
+            if meta.is_dir() {
+                return Err(ToolError::ExecutionFailed {
+                    message: format!("cannot write '{req_path}': target is a directory"),
+                });
+            }
+            if !meta.is_file() {
+                return Err(ToolError::ExecutionFailed {
+                    message: format!("cannot write '{req_path}': target is not a regular file"),
+                });
+            }
+            let bytes = if meta.len() <= MAX_EDIT_FILE_BYTES {
+                let mut buf =
+                    Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
+                let mut bounded = file.take(MAX_EDIT_FILE_BYTES.saturating_add(1));
+                if bounded.read_to_end(&mut buf).is_ok()
+                    && (buf.len() as u64) <= MAX_EDIT_FILE_BYTES
+                {
+                    Some(buf)
                 } else {
                     None
-                };
-                ExistingTarget::Regular { meta, bytes }
-            }
-            Err(_) if !safe.exists() => ExistingTarget::Missing,
-            Err(err) => return Err(map_sandbox_err(&err)),
-        };
+                }
+            } else {
+                None
+            };
+            ExistingTarget::Regular { meta, bytes }
+        }
+        Err(_) if !safe.exists() => ExistingTarget::Missing,
+        Err(err) => return Err(map_sandbox_err(&err)),
+    };
 
-        Ok::<_, ToolError>((safe, target))
-    })
-    .await
-    .map_err(|err| ToolError::Internal {
-        message: format!("write_file inspect task panicked: {err}"),
-    })?
+    Ok((safe, target))
 }
 
 fn format_write_result(

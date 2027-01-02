@@ -2,9 +2,116 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use medal_core::{ModelStreamEvent, ProviderError};
 use medal_protocol::{StopReason, TokenUsage, ToolCallId};
-use serde_json::Value;
+use serde::Deserialize;
 
-use crate::http::{classify_stream_error, looks_like_context_overflow};
+use crate::http::{
+    LenientCowStr, LenientErrorCode, LenientMap, LenientSeq, classify_stream_error,
+    deserialize_opt_string_lenient, deserialize_opt_u64_lenient, looks_like_context_overflow,
+};
+
+#[derive(Debug, Default, Deserialize)]
+struct ResponsesSsePayload<'a> {
+    #[serde(rename = "type", default, borrow)]
+    event_type: LenientCowStr<'a>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    delta: Option<String>,
+    #[serde(default, borrow)]
+    item_id: LenientCowStr<'a>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    output_index: Option<u64>,
+    #[serde(default, borrow)]
+    arguments: LenientCowStr<'a>,
+    #[serde(default, borrow)]
+    item: LenientMap<ResponsesOutputItem<'a>>,
+    #[serde(default, borrow)]
+    response: LenientMap<ResponsesResponseObj<'a>>,
+    #[serde(default, borrow)]
+    error: LenientMap<ResponsesErrorObj<'a>>,
+    #[serde(default, borrow)]
+    code: Option<LenientErrorCode<'a>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    status: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    message: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResponsesOutputItem<'a> {
+    #[serde(rename = "type", default, borrow)]
+    item_type: LenientCowStr<'a>,
+    #[serde(default, borrow)]
+    id: LenientCowStr<'a>,
+    #[serde(default, borrow)]
+    call_id: LenientCowStr<'a>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    name: Option<String>,
+    #[serde(default, borrow)]
+    arguments: LenientCowStr<'a>,
+    #[serde(default, borrow)]
+    status: LenientCowStr<'a>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    encrypted_content: Option<String>,
+    #[serde(default, borrow)]
+    summary: LenientSeq<LenientMap<ResponsesSummaryPart<'a>>>,
+    #[serde(default, borrow)]
+    content: LenientSeq<LenientMap<ResponsesContentPart<'a>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResponsesSummaryPart<'a> {
+    #[serde(default, borrow)]
+    text: LenientCowStr<'a>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResponsesContentPart<'a> {
+    #[serde(rename = "type", default, borrow)]
+    part_type: LenientCowStr<'a>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResponsesResponseObj<'a> {
+    #[serde(default)]
+    usage: LenientMap<ResponsesUsage>,
+    #[serde(default, borrow)]
+    incomplete_details: LenientMap<ResponsesIncompleteDetails<'a>>,
+    #[serde(default, borrow)]
+    error: LenientMap<ResponsesErrorObj<'a>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResponsesUsage {
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    output_tokens: Option<u64>,
+    #[serde(default)]
+    input_tokens_details: LenientMap<ResponsesInputTokensDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResponsesInputTokensDetails {
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResponsesIncompleteDetails<'a> {
+    #[serde(default, borrow)]
+    reason: LenientCowStr<'a>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResponsesErrorObj<'a> {
+    #[serde(rename = "type", default, borrow)]
+    err_type: LenientCowStr<'a>,
+    #[serde(default, borrow)]
+    code: Option<LenientErrorCode<'a>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    status: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    message: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 struct ResponsesToolCallState {
@@ -101,75 +208,116 @@ impl OpenAiResponsesSseParser {
             || !self.calls_by_id.is_empty()
     }
 
+    #[cfg(test)]
     pub(crate) fn feed(
         &mut self,
         event_name: &str,
         data: &str,
     ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
+        let mut out = Vec::new();
+        self.feed_into(event_name, data, &mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn feed_into(
+        &mut self,
+        event_name: &str,
+        data: &str,
+        out: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
         let trimmed = data.trim();
         if trimmed.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if trimmed == "[DONE]" {
             if self.phase != ResponsesStreamPhase::DoneEmitted {
                 self.phase = ResponsesStreamPhase::DoneMarkerReceived;
             }
-            return Ok(Vec::new());
+            return Ok(());
         }
 
-        let payload: Value =
+        let LenientMap(Some(payload)): LenientMap<ResponsesSsePayload<'_>> =
             serde_json::from_str(trimmed).map_err(|err| ProviderError::StreamCorrupted {
                 message: format!("invalid OpenAI Responses SSE JSON on '{event_name}': {err}"),
-            })?;
+            })?
+        else {
+            return Ok(());
+        };
 
         // 兼容省略 `event:` 行或统一使用 `event: message` 的网关/代理：回退读取 `payload["type"]`。
         let kind = if event_name.is_empty() || event_name == "message" {
-            payload["type"].as_str().unwrap_or("")
+            payload.event_type.as_deref().unwrap_or("")
         } else {
             event_name
         };
 
         match kind {
-            "response.output_item.added" => self.handle_output_item_added(&payload),
+            "response.output_item.added" => {
+                self.handle_output_item_added(payload.output_index, payload.item.0, out)
+            }
             "response.output_text.delta" => {
-                let evts = extract_delta(&payload, ModelStreamEvent::TextDelta);
-                if !evts.is_empty() {
+                if let Some(text) = payload.delta
+                    && !text.is_empty()
+                {
                     self.has_open_text = true;
                     self.mark_streaming_active();
+                    out.push(ModelStreamEvent::TextDelta(text));
                 }
-                Ok(evts)
+                Ok(())
             }
             "response.output_text.done" | "response.refusal.done" => {
                 self.has_open_text = false;
-                Ok(Vec::new())
+                Ok(())
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                let evts = extract_delta(&payload, ModelStreamEvent::ThinkingDelta);
-                if !evts.is_empty() {
+                if let Some(text) = payload.delta
+                    && !text.is_empty()
+                {
                     self.has_open_reasoning_text = true;
                     self.mark_streaming_active();
+                    out.push(ModelStreamEvent::ThinkingDelta(text));
                 }
-                Ok(evts)
+                Ok(())
             }
             "response.refusal.delta" => {
                 self.note_refusal();
-                let evts = extract_delta(&payload, ModelStreamEvent::TextDelta);
-                if !evts.is_empty() {
+                if let Some(text) = payload.delta
+                    && !text.is_empty()
+                {
                     self.has_open_text = true;
                     self.mark_streaming_active();
+                    out.push(ModelStreamEvent::TextDelta(text));
                 }
-                Ok(evts)
+                Ok(())
             }
             "response.function_call_arguments.delta" => {
                 self.mark_streaming_active();
-                self.handle_func_args_delta(&payload)
+                self.handle_func_args_delta(
+                    payload.delta,
+                    payload.item_id.as_deref(),
+                    payload.output_index,
+                    out,
+                )
             }
-            "response.function_call_arguments.done" => Ok(self.handle_func_args_done(&payload)),
-            "response.output_item.done" => self.handle_output_item_done(&payload),
-            "response.completed" | "response.done" => Ok(self.handle_completed(&payload)),
-            "response.incomplete" => self.handle_incomplete(&payload),
-            "response.failed" | "error" => Err(parse_responses_error(&payload)),
-            _ => Ok(Vec::new()),
+            "response.function_call_arguments.done" => {
+                self.handle_func_args_done(
+                    payload.arguments.as_deref(),
+                    payload.item_id.as_deref(),
+                    payload.output_index,
+                    out,
+                );
+                Ok(())
+            }
+            "response.output_item.done" => {
+                self.handle_output_item_done(payload.output_index, payload.item.0, out)
+            }
+            "response.completed" | "response.done" => {
+                self.handle_completed(payload.response.0, out);
+                Ok(())
+            }
+            "response.incomplete" => self.handle_incomplete(payload.response.0, out),
+            "response.failed" | "error" => Err(parse_responses_error(payload)),
+            _ => Ok(()),
         }
     }
 
@@ -195,12 +343,13 @@ impl OpenAiResponsesSseParser {
         out
     }
 
-    fn lookup_call_id(&self, payload: &Value) -> Option<ToolCallId> {
-        let by_item = payload["item_id"]
-            .as_str()
-            .and_then(|id| self.calls_by_item_id.get(id));
-        let by_idx = payload["output_index"]
-            .as_u64()
+    fn lookup_call_id(
+        &self,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+    ) -> Option<ToolCallId> {
+        let by_item = item_id.and_then(|id| self.calls_by_item_id.get(id));
+        let by_idx = output_index
             .and_then(|i| usize::try_from(i).ok())
             .and_then(|idx| self.calls_by_index.get(&idx));
         by_item.or(by_idx).cloned()
@@ -233,19 +382,20 @@ impl OpenAiResponsesSseParser {
 
     fn handle_output_item_added(
         &mut self,
-        payload: &Value,
-    ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
+        raw_output_index: Option<u64>,
+        item: Option<ResponsesOutputItem<'_>>,
+        out: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
         self.mark_streaming_active();
-        let item = &payload["item"];
-        let item_id = item["id"]
-            .as_str()
+        let output_index = raw_output_index.and_then(|i| usize::try_from(i).ok());
+        let item_id = item
+            .as_ref()
+            .and_then(|it| it.id.as_deref())
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let output_index = payload["output_index"]
-            .as_u64()
-            .and_then(|i| usize::try_from(i).ok());
-        let call_id_opt = item["call_id"]
-            .as_str()
+        let call_id_opt = item
+            .as_ref()
+            .and_then(|it| it.call_id.as_deref())
             .and_then(|cid| ToolCallId::new(cid).ok());
         if item_id.is_some() || output_index.is_some() || call_id_opt.is_some() {
             let item_ref = OpenItemRef {
@@ -264,19 +414,23 @@ impl OpenAiResponsesSseParser {
             }
         }
 
-        if item["type"].as_str() != Some("function_call") {
-            return Ok(Vec::new());
+        let Some(item) = item else {
+            return Ok(());
+        };
+        if item.item_type.as_deref() != Some("function_call") {
+            return Ok(());
         }
 
-        let raw_call_id = item["call_id"]
-            .as_str()
-            .or_else(|| item["id"].as_str())
+        let raw_call_id = item
+            .call_id
+            .as_deref()
+            .or_else(|| item.id.as_deref())
             .unwrap_or("");
         let call_id =
             ToolCallId::new(raw_call_id).map_err(|err| ProviderError::StreamCorrupted {
                 message: format!("missing or invalid Responses function_call id: {err}"),
             })?;
-        let name = item["name"].as_str().unwrap_or("").to_owned();
+        let name = item.name.unwrap_or_default();
 
         if let Some(ref id_str) = item_id {
             self.calls_by_item_id
@@ -287,114 +441,138 @@ impl OpenAiResponsesSseParser {
         }
 
         self.note_tool_call();
-        let mut out = vec![ModelStreamEvent::ToolCallStart {
+        out.push(ModelStreamEvent::ToolCallStart {
             id: call_id.clone(),
             name: name.clone(),
-        }];
+        });
         let mut state = ResponsesToolCallState {
             id: call_id.clone(),
             name,
             emitted_args: String::new(),
             started: true,
         };
-        if let Some(initial_args) = item["arguments"].as_str()
+        if let Some(initial_args) = item.arguments.as_deref()
             && !initial_args.is_empty()
         {
-            Self::append_missing_args(&mut state, initial_args, &mut out);
+            Self::append_missing_args(&mut state, initial_args, out);
         }
         self.calls_by_id.insert(call_id, state);
-        Ok(out)
+        Ok(())
     }
 
     fn handle_func_args_delta(
         &mut self,
-        payload: &Value,
-    ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
-        let delta = payload["delta"].as_str().unwrap_or("");
-        if delta.is_empty() {
-            return Ok(Vec::new());
-        }
+        delta: Option<String>,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+        out: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
+        let Some(delta) = delta.filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
 
-        let Some(call_id) = self.lookup_call_id(payload) else {
+        let Some(call_id) = self.lookup_call_id(item_id, output_index) else {
             return Err(ProviderError::StreamCorrupted {
                 message: "received function_call_arguments.delta for unknown tool item".to_owned(),
             });
         };
 
         if let Some(slot) = self.calls_by_id.get_mut(&call_id) {
-            slot.emitted_args.push_str(delta);
+            slot.emitted_args.push_str(&delta);
         }
 
-        Ok(vec![ModelStreamEvent::ToolCallArgsDelta {
-            id: call_id,
-            delta: delta.to_owned(),
-        }])
+        out.push(ModelStreamEvent::ToolCallArgsDelta { id: call_id, delta });
+        Ok(())
     }
 
-    fn handle_func_args_done(&mut self, payload: &Value) -> Vec<ModelStreamEvent> {
-        let final_args = payload["arguments"].as_str().unwrap_or("");
-        if final_args.is_empty() {
-            return Vec::new();
-        }
-        let Some(call_id) = self.lookup_call_id(payload) else {
-            return Vec::new();
+    fn handle_func_args_done(
+        &mut self,
+        final_args: Option<&str>,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+        out: &mut Vec<ModelStreamEvent>,
+    ) {
+        let Some(final_args) = final_args.filter(|s| !s.is_empty()) else {
+            return;
         };
-        let mut out = Vec::new();
+        let Some(call_id) = self.lookup_call_id(item_id, output_index) else {
+            return;
+        };
         if let Some(slot) = self.calls_by_id.get_mut(&call_id) {
-            Self::append_missing_args(slot, final_args, &mut out);
+            Self::append_missing_args(slot, final_args, out);
         }
-        out
     }
 
     fn handle_output_item_done(
         &mut self,
-        payload: &Value,
-    ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
-        let item = &payload["item"];
-        let item_type = item["type"].as_str().unwrap_or("");
+        raw_output_index: Option<u64>,
+        item: Option<ResponsesOutputItem<'_>>,
+        out: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
+        let item_type = item
+            .as_ref()
+            .and_then(|it| it.item_type.as_deref())
+            .unwrap_or("")
+            .to_owned();
         let item_incomplete = item
-            .get("status")
-            .and_then(Value::as_str)
+            .as_ref()
+            .and_then(|it| it.status.as_deref())
             .is_some_and(|s| s != "completed");
-        let done_item_id = item["id"].as_str().filter(|s| !s.is_empty());
-        let done_output_idx = payload["output_index"]
-            .as_u64()
-            .and_then(|i| usize::try_from(i).ok());
-        let done_call_id = item["call_id"]
-            .as_str()
+        let done_item_id = item
+            .as_ref()
+            .and_then(|it| it.id.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let done_output_idx = raw_output_index.and_then(|i| usize::try_from(i).ok());
+        let done_call_id = item
+            .as_ref()
+            .and_then(|it| it.call_id.as_deref())
             .and_then(|cid| ToolCallId::new(cid).ok());
         if !item_incomplete
             && let Some(pos) = self.open_items.iter().position(|entry| {
-                entry.matches(done_item_id, done_output_idx, done_call_id.as_ref())
+                entry.matches(
+                    done_item_id.as_deref(),
+                    done_output_idx,
+                    done_call_id.as_ref(),
+                )
             })
         {
             self.open_items.remove(pos);
         }
 
-        let events = match item_type {
-            "function_call" => {
-                self.handle_function_call_done(item, done_item_id, done_output_idx, done_call_id)?
-            }
-            "reasoning" => self.handle_reasoning_done(item),
-            "message" => {
-                if !item_incomplete {
-                    self.has_open_text = false;
-                    self.saw_completed_non_reasoning_item = true;
+        if let Some(item) = item {
+            match item_type.as_str() {
+                "function_call" => {
+                    self.handle_function_call_done(
+                        item,
+                        done_item_id.as_deref(),
+                        done_output_idx,
+                        done_call_id,
+                        out,
+                    )?;
                 }
-                if let Some(parts) = item["content"].as_array()
-                    && parts.iter().any(|p| p["type"].as_str() == Some("refusal"))
-                {
-                    self.note_refusal();
+                "reasoning" => self.handle_reasoning_done(item, out),
+                "message" => {
+                    if !item_incomplete {
+                        self.has_open_text = false;
+                        self.saw_completed_non_reasoning_item = true;
+                    }
+                    if let Some(parts) = item.content.0
+                        && parts.iter().any(|p| {
+                            p.0.as_ref().and_then(|part| part.part_type.as_deref())
+                                == Some("refusal")
+                        })
+                    {
+                        self.note_refusal();
+                    }
                 }
-                Vec::new()
-            }
-            other => {
-                if !other.is_empty() && !item_incomplete {
-                    self.saw_completed_non_reasoning_item = true;
+                other => {
+                    if !other.is_empty() && !item_incomplete {
+                        self.saw_completed_non_reasoning_item = true;
+                    }
                 }
-                Vec::new()
             }
-        };
+        }
 
         // 绝不因单个 reasoning 项或未完成项结束就进入 CompletableOnEof；仅当非推理输出项完成且零挂起项/文本时才允许 EOF 收尾。
         if !item_incomplete
@@ -405,24 +583,21 @@ impl OpenAiResponsesSseParser {
         {
             self.phase = ResponsesStreamPhase::CompletableOnEof;
         }
-        Ok(events)
+        Ok(())
     }
 
     fn handle_function_call_done(
         &mut self,
-        item: &Value,
+        item: ResponsesOutputItem<'_>,
         done_item_id: Option<&str>,
         done_output_idx: Option<usize>,
         done_call_id: Option<ToolCallId>,
-    ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
-        if item
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s != "completed")
-        {
+        out: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
+        if item.status.as_deref().is_some_and(|s| s != "completed") {
             // 未完成的 function_call（如 status == "incomplete"）保持挂起、不发射 ToolCallEnd，
             // 也不进入 CompletableOnEof，让上层在 MaxTokens 时干净丢弃且早 EOF 不伪造 Done。
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         self.note_tool_call();
@@ -432,23 +607,23 @@ impl OpenAiResponsesSseParser {
         let from_call_id = done_call_id.filter(|cid| self.calls_by_id.contains_key(cid));
         let existing_id = from_item.or(from_idx).or(from_call_id);
 
-        let mut out = Vec::new();
         let mut slot = if let Some(id) = existing_id
             && let Some(st) = self.calls_by_id.remove(&id)
         {
             st
         } else {
             // 兼容部分网关跳过 output_item.added 直接在 output_item.done 返回完整 function_call
-            let raw_id = item["call_id"]
-                .as_str()
-                .or_else(|| item["id"].as_str())
+            let raw_id = item
+                .call_id
+                .as_deref()
+                .or_else(|| item.id.as_deref())
                 .unwrap_or("");
             let id = ToolCallId::new(raw_id).map_err(|err| ProviderError::StreamCorrupted {
                 message: format!(
                     "missing or invalid Responses function_call id in output_item.done: {err}"
                 ),
             })?;
-            let name = item["name"].as_str().unwrap_or("").to_owned();
+            let name = item.name.clone().unwrap_or_default();
             out.push(ModelStreamEvent::ToolCallStart {
                 id: id.clone(),
                 name: name.clone(),
@@ -467,9 +642,9 @@ impl OpenAiResponsesSseParser {
         self.calls_by_index.retain(|_, v| *v != slot.id);
 
         if slot.name.is_empty()
-            && let Some(name) = item["name"].as_str().filter(|s| !s.is_empty())
+            && let Some(name) = item.name.filter(|s| !s.is_empty())
         {
-            name.clone_into(&mut slot.name);
+            slot.name = name;
             out.push(ModelStreamEvent::ToolCallStart {
                 id: slot.id.clone(),
                 name: slot.name.clone(),
@@ -482,68 +657,77 @@ impl OpenAiResponsesSseParser {
             });
         }
 
-        if let Some(final_args) = item["arguments"].as_str() {
-            Self::append_missing_args(&mut slot, final_args, &mut out);
+        if let Some(final_args) = item.arguments.as_deref() {
+            Self::append_missing_args(&mut slot, final_args, out);
         }
 
         out.push(ModelStreamEvent::ToolCallEnd { id: slot.id });
-        Ok(out)
+        Ok(())
     }
 
-    fn handle_reasoning_done(&mut self, item: &Value) -> Vec<ModelStreamEvent> {
+    fn handle_reasoning_done(
+        &mut self,
+        item: ResponsesOutputItem<'_>,
+        out: &mut Vec<ModelStreamEvent>,
+    ) {
         let had_text = std::mem::replace(&mut self.has_open_reasoning_text, false);
         let fallback_summary = if had_text {
             String::new()
         } else {
-            extract_reasoning_summary_text(item)
+            extract_reasoning_summary_text(item.summary.0.as_deref())
         };
-        let enc = item["encrypted_content"].as_str().filter(|s| !s.is_empty());
+        let enc = item.encrypted_content.filter(|s| !s.is_empty());
 
-        let mut out = Vec::new();
         if let Some(enc_blob) = enc {
             if had_text {
-                out.push(ModelStreamEvent::ThinkingSignature(enc_blob.to_owned()));
+                out.push(ModelStreamEvent::ThinkingSignature(enc_blob));
             } else if !fallback_summary.is_empty() {
                 // ThinkingDelta 会驱动 StreamAccumulator 先落盘前一个带签名的思考块，防止多段签名拼接损坏
                 out.push(ModelStreamEvent::ThinkingDelta(fallback_summary));
-                out.push(ModelStreamEvent::ThinkingSignature(enc_blob.to_owned()));
+                out.push(ModelStreamEvent::ThinkingSignature(enc_blob));
             } else {
                 // 无摘要文本的加密推理块先发 RedactedThinking 强制切分块边界，避免多段 encrypted_content 串接
                 out.push(ModelStreamEvent::RedactedThinking);
-                out.push(ModelStreamEvent::ThinkingSignature(enc_blob.to_owned()));
+                out.push(ModelStreamEvent::ThinkingSignature(enc_blob));
             }
         } else if !had_text && !fallback_summary.is_empty() {
             out.push(ModelStreamEvent::ThinkingDelta(fallback_summary));
         }
-        out
     }
 
-    fn handle_completed(&mut self, payload: &Value) -> Vec<ModelStreamEvent> {
+    fn handle_completed(
+        &mut self,
+        response: Option<ResponsesResponseObj<'_>>,
+        out: &mut Vec<ModelStreamEvent>,
+    ) {
         if self.phase == ResponsesStreamPhase::DoneEmitted {
-            return Vec::new();
+            return;
         }
         self.phase = ResponsesStreamPhase::DoneEmitted;
 
-        let mut out = Vec::new();
-        let usage_val = &payload["response"]["usage"];
-        if let Some(usage) = extract_responses_usage(usage_val) {
+        if let Some(usage) = response
+            .and_then(|r| r.usage.0)
+            .map(extract_responses_usage)
+        {
             out.push(ModelStreamEvent::Usage(usage));
         }
 
-        self.flush_open_tool_calls(&mut out);
+        self.flush_open_tool_calls(out);
 
         out.push(ModelStreamEvent::Done {
             stop_reason: self.stop_hint.to_stop_reason(),
         });
-        out
     }
 
     fn handle_incomplete(
         &mut self,
-        payload: &Value,
-    ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
-        let reason = payload["response"]["incomplete_details"]["reason"]
-            .as_str()
+        response: Option<ResponsesResponseObj<'_>>,
+        out: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
+        let reason = response
+            .as_ref()
+            .and_then(|r| r.incomplete_details.0.as_ref())
+            .and_then(|d| d.reason.as_deref())
             .unwrap_or("");
         if looks_like_context_overflow(reason) {
             return Err(ProviderError::ContextOverflow {
@@ -554,14 +738,9 @@ impl OpenAiResponsesSseParser {
         }
 
         if self.phase == ResponsesStreamPhase::DoneEmitted {
-            return Ok(Vec::new());
+            return Ok(());
         }
         self.phase = ResponsesStreamPhase::DoneEmitted;
-
-        let mut out = Vec::new();
-        if let Some(usage) = extract_responses_usage(&payload["response"]["usage"]) {
-            out.push(ModelStreamEvent::Usage(usage));
-        }
 
         let stop_reason =
             if reason == "content_filter" || self.stop_hint == ResponsesStopHint::Refusal {
@@ -569,6 +748,13 @@ impl OpenAiResponsesSseParser {
             } else {
                 StopReason::MaxTokens
             };
+        if let Some(usage) = response
+            .and_then(|r| r.usage.0)
+            .map(extract_responses_usage)
+        {
+            out.push(ModelStreamEvent::Usage(usage));
+        }
+
         if stop_reason == StopReason::MaxTokens {
             // `MaxTokens` 截断时保留未闭合工具调用（不补发 `ToolCallEnd`），
             // 由上层 `StreamAccumulator::drop_incomplete_tool_calls()` 丢弃半截工具调用。
@@ -576,11 +762,11 @@ impl OpenAiResponsesSseParser {
             self.calls_by_item_id.clear();
             self.calls_by_id.clear();
         } else {
-            self.flush_open_tool_calls(&mut out);
+            self.flush_open_tool_calls(out);
         }
 
         out.push(ModelStreamEvent::Done { stop_reason });
-        Ok(out)
+        Ok(())
     }
 
     fn flush_open_tool_calls(&mut self, out: &mut Vec<ModelStreamEvent>) {
@@ -597,13 +783,20 @@ impl OpenAiResponsesSseParser {
     }
 }
 
-fn extract_reasoning_summary_text(item: &Value) -> String {
-    let Some(parts) = item["summary"].as_array() else {
+fn extract_reasoning_summary_text(
+    summary: Option<&[LenientMap<ResponsesSummaryPart<'_>>]>,
+) -> String {
+    let Some(parts) = summary else {
         return String::new();
     };
     let mut out = String::new();
     for part in parts {
-        if let Some(text) = part["text"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(text) = part
+            .0
+            .as_ref()
+            .and_then(|p| p.text.as_deref())
+            .filter(|s| !s.is_empty())
+        {
             if !out.is_empty() {
                 out.push('\n');
             }
@@ -613,57 +806,64 @@ fn extract_reasoning_summary_text(item: &Value) -> String {
     out
 }
 
-fn extract_delta<F>(payload: &Value, wrap: F) -> Vec<ModelStreamEvent>
-where
-    F: FnOnce(String) -> ModelStreamEvent,
-{
-    payload["delta"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(|s| vec![wrap(s.to_owned())])
-        .unwrap_or_default()
-}
-
-fn extract_responses_usage(usage: &Value) -> Option<TokenUsage> {
-    let obj = usage.as_object()?;
-    let total_input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let output_tokens = obj
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+fn extract_responses_usage(obj: ResponsesUsage) -> TokenUsage {
+    let total_input = obj.input_tokens.unwrap_or(0);
+    let output_tokens = obj.output_tokens.unwrap_or(0);
     let cached_tokens = obj
-        .get("input_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_u64)
+        .input_tokens_details
+        .0
+        .and_then(|d| d.cached_tokens)
         .unwrap_or(0);
     // 设计意图：与 Chat Completions 相同，Responses API 的 input_tokens 也包含 cached_tokens，必须去重。
-    Some(TokenUsage {
+    TokenUsage {
         input_tokens: total_input.saturating_sub(cached_tokens),
         output_tokens,
         cache_read_tokens: cached_tokens,
         cache_write_tokens: 0,
-    })
+    }
 }
 
-fn parse_responses_error(payload: &Value) -> ProviderError {
-    let err_obj = if payload["response"]["error"].is_object() {
-        &payload["response"]["error"]
-    } else if payload["error"].is_object() {
-        &payload["error"]
-    } else {
-        payload
-    };
+fn parse_responses_error(payload: ResponsesSsePayload<'_>) -> ProviderError {
+    let err_obj = payload
+        .response
+        .0
+        .and_then(|r| r.error.0)
+        .or(payload.error.0);
 
-    let err_type = err_obj["type"].as_str().unwrap_or("");
-    let code = err_obj["code"].as_str().unwrap_or("");
-    let status = err_obj["code"]
-        .as_u64()
-        .or_else(|| err_obj["status"].as_u64())
+    if let Some(err) = err_obj {
+        let err_type = err.err_type.as_deref().unwrap_or("");
+        let code = err
+            .code
+            .as_ref()
+            .and_then(LenientErrorCode::as_str)
+            .unwrap_or("");
+        let status = err
+            .code
+            .as_ref()
+            .and_then(LenientErrorCode::as_u64)
+            .or(err.status)
+            .and_then(|v| u16::try_from(v).ok());
+        let message = err
+            .message
+            .unwrap_or_else(|| "OpenAI Responses stream error".to_owned());
+        return classify_stream_error(err_type, code, status, message);
+    }
+
+    let err_type = payload.event_type.as_deref().unwrap_or("");
+    let code = payload
+        .code
+        .as_ref()
+        .and_then(LenientErrorCode::as_str)
+        .unwrap_or("");
+    let status = payload
+        .code
+        .as_ref()
+        .and_then(LenientErrorCode::as_u64)
+        .or(payload.status)
         .and_then(|v| u16::try_from(v).ok());
-    let message = err_obj["message"]
-        .as_str()
-        .unwrap_or("OpenAI Responses stream error")
-        .to_owned();
+    let message = payload
+        .message
+        .unwrap_or_else(|| "OpenAI Responses stream error".to_owned());
 
     classify_stream_error(err_type, code, status, message)
 }

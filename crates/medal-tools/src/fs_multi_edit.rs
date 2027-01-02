@@ -83,69 +83,66 @@ impl TypedTool for MultiEditTool {
             });
         }
 
-        let sandbox = Arc::clone(&ctx.sandbox);
-        let req_path = args.path.clone();
-        let (safe_path, meta, raw_bytes) = tokio::task::spawn_blocking(move || {
-            let write_safe = sandbox
-                .validate_path(Path::new(&req_path), PathAccess::Write)
+        let tracker = self.tracker.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            let req_path = args.path.as_str();
+            let safe_path = ctx
+                .sandbox
+                .validate_path(Path::new(req_path), PathAccess::Write)
                 .map_err(|err| map_sandbox_err(&err))?;
-            let (_, file) = sandbox
-                .open_file_read(Path::new(&req_path))
+            let (_, file) = ctx
+                .sandbox
+                .open_file_read(Path::new(req_path))
                 .map_err(|err| map_sandbox_err(&err))?;
-            let (meta, bytes) =
-                read_regular_file_bounded(file, &req_path, MAX_EDIT_FILE_BYTES, "for editing")?;
-            Ok::<_, ToolError>((write_safe, meta, bytes))
-        })
-        .await
-        .map_err(|err| ToolError::Internal {
-            message: format!("multi_edit read task panicked: {err}"),
-        })??;
+            let (meta, raw_bytes) =
+                read_regular_file_bounded(file, req_path, MAX_EDIT_FILE_BYTES, "for editing")?;
 
-        if let Some(tracker) = &self.tracker {
-            tracker.check_editable_with_content(&safe_path, &args.path, &meta, &raw_bytes)?;
-        }
+            if let Some(tracker) = &tracker {
+                tracker.check_editable_with_content(&safe_path, req_path, &meta, &raw_bytes)?;
+            }
 
-        let original = String::from_utf8(raw_bytes).map_err(|err| ToolError::ExecutionFailed {
-            message: format!("failed to read '{}' as UTF-8 for editing: {err}", args.path),
-        })?;
-
-        let mut working = String::new();
-        let mut spare = String::new();
-        let mut total_replacements = 0usize;
-        let mut used_fallback = false;
-
-        for (idx, edit) in args.edits.iter().enumerate() {
-            let applied = edit_into(
-                if idx == 0 { &original } else { &working },
-                &edit.old_text,
-                &edit.new_text,
-                edit.replace_all.unwrap_or(false),
-                &args.path,
-                spare,
-            )
-            .map_err(|err| match err {
-                ToolError::InvalidInput { message } => ToolError::InvalidInput {
-                    message: format!("edit #{} invalid (no changes written): {message}", idx + 1),
-                },
-                ToolError::ExecutionFailed { message } => ToolError::ExecutionFailed {
-                    message: format!("edit #{} failed (no changes written): {message}", idx + 1),
-                },
-                other => other,
+            let original = String::from_utf8(raw_bytes).map_err(|err| {
+                ToolError::ExecutionFailed {
+                    message: format!("failed to read '{req_path}' as UTF-8 for editing: {err}"),
+                }
             })?;
 
-            spare = std::mem::replace(&mut working, applied.updated);
-            total_replacements += applied.replacements;
-            if applied.tier != MatchTier::Exact {
-                used_fallback = true;
-            }
-        }
+            let mut working = String::new();
+            let mut spare = String::new();
+            let mut total_replacements = 0usize;
+            let mut used_fallback = false;
 
-        drop(spare);
-        let sandbox = Arc::clone(&ctx.sandbox);
-        let write_path = args.path.clone();
-        let tracker = self.tracker.clone();
-        let (written_path, working, original) = tokio::task::spawn_blocking(move || {
-            if let Some(tracker) = tracker {
+            for (idx, edit) in args.edits.iter().enumerate() {
+                let applied = edit_into(
+                    if idx == 0 { &original } else { &working },
+                    &edit.old_text,
+                    &edit.new_text,
+                    edit.replace_all.unwrap_or(false),
+                    req_path,
+                    spare,
+                )
+                .map_err(|err| match err {
+                    ToolError::InvalidInput { message } => ToolError::InvalidInput {
+                        message: format!(
+                            "edit #{} invalid (no changes written): {message}",
+                            idx + 1
+                        ),
+                    },
+                    ToolError::ExecutionFailed { message } => ToolError::ExecutionFailed {
+                        message: format!("edit #{} failed (no changes written): {message}", idx + 1),
+                    },
+                    other => other,
+                })?;
+
+                spare = std::mem::replace(&mut working, applied.updated);
+                total_replacements += applied.replacements;
+                if applied.tier != MatchTier::Exact {
+                    used_fallback = true;
+                }
+            }
+
+            drop(spare);
+            if let Some(tracker) = &tracker {
                 tracker.capture(
                     &ctx,
                     &safe_path,
@@ -153,34 +150,35 @@ impl TypedTool for MultiEditTool {
                     working.as_bytes(),
                 )?;
             }
-            sandbox
-                .write_file_atomic(Path::new(&write_path), working.as_bytes())
-                .map(|path| (path, working, original))
-                .map_err(|err| map_sandbox_err(&err))
+            let written_path = ctx
+                .sandbox
+                .write_file_atomic(Path::new(req_path), working.as_bytes())
+                .map_err(|err| map_sandbox_err(&err))?;
+
+            if let Some(tracker) = &tracker
+                && let Ok(new_meta) = std::fs::metadata(&written_path)
+            {
+                tracker.record_with_content(&written_path, &new_meta, working.as_bytes());
+            }
+
+            let fallback_note = if used_fallback {
+                " (with line-ending/trailing-whitespace normalization)"
+            } else {
+                ""
+            };
+            let summary = format!(
+                "applied {} edit step(s) ({total_replacements} replacement(s)) to '{req_path}'{fallback_note}:\n",
+                args.edits.len(),
+            );
+            Ok::<_, ToolError>(ToolOutput::text(with_unified_diff(
+                summary, req_path, &original, &working,
+            )))
         })
         .await
         .map_err(|err| ToolError::Internal {
-            message: format!("multi_edit write task panicked: {err}"),
+            message: format!("multi_edit task panicked: {err}"),
         })??;
 
-        if let Some(tracker) = &self.tracker
-            && let Ok(new_meta) = tokio::fs::metadata(&written_path).await
-        {
-            tracker.record_with_content(&written_path, &new_meta, working.as_bytes());
-        }
-
-        let fallback_note = if used_fallback {
-            " (with line-ending/trailing-whitespace normalization)"
-        } else {
-            ""
-        };
-        let summary = format!(
-            "applied {} edit step(s) ({total_replacements} replacement(s)) to '{}'{fallback_note}:\n",
-            args.edits.len(),
-            args.path
-        );
-        Ok(ToolOutput::text(with_unified_diff(
-            summary, &args.path, &original, &working,
-        )))
+        Ok(output)
     }
 }

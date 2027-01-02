@@ -1,10 +1,15 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use medal_core::{ModelStreamEvent, ProviderError};
 use medal_protocol::{StopReason, TokenUsage, ToolCallId};
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::http::classify_stream_error;
+use crate::http::{
+    LenientCowStr, LenientErrorCode, LenientMap, LenientSeq, classify_stream_error,
+    deserialize_opt_string_lenient, deserialize_opt_u64_lenient,
+};
 
 #[derive(Debug, Clone)]
 struct OpenAiToolCallSlot {
@@ -12,6 +17,209 @@ struct OpenAiToolCallSlot {
     name: String,
     args_buf: String,
     started: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiSseChunk<'a> {
+    #[serde(default, borrow)]
+    error: Option<OpenAiStreamError<'a>>,
+    #[serde(default, borrow)]
+    choices: FirstChoiceOnly<'a>,
+    #[serde(default)]
+    usage: LenientMap<OpenAiUsage>,
+}
+
+/// 兼容 `error` 为 JSON 对象或任意非 null 值的零 DOM 包装器。
+#[derive(Debug)]
+enum OpenAiStreamError<'a> {
+    Object(OpenAiErrorObj<'a>),
+    NonObject,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OpenAiStreamError<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ErrorVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ErrorVisitor {
+            type Value = OpenAiStreamError<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("OpenAI error object or value")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                OpenAiErrorObj::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(OpenAiStreamError::Object)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(OpenAiStreamError::NonObject)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(OpenAiStreamError::NonObject)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(OpenAiStreamError::NonObject)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(OpenAiStreamError::NonObject)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(OpenAiStreamError::NonObject)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OpenAiStreamError::NonObject)
+            }
+        }
+
+        deserializer.deserialize_any(ErrorVisitor)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiErrorObj<'a> {
+    #[serde(rename = "type", default, borrow)]
+    err_type: LenientCowStr<'a>,
+    #[serde(default, borrow)]
+    code: Option<LenientErrorCode<'a>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    status: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    message: Option<String>,
+}
+
+/// 零 `Vec` 分配提取 `choices[0]`，其余元素零分配跳过（等价于 `choices.as_array()?.first()`）。
+#[derive(Debug, Default)]
+struct FirstChoiceOnly<'a>(Option<OpenAiChoice<'a>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for FirstChoiceOnly<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ChoiceSeqVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ChoiceSeqVisitor {
+            type Value = FirstChoiceOnly<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("choices array or ignored non-array value")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let first = seq.next_element::<LenientMap<OpenAiChoice<'de>>>()?;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(FirstChoiceOnly(first.and_then(|m| m.0)))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FirstChoiceOnly(None))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FirstChoiceOnly(None))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(FirstChoiceOnly(None))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(FirstChoiceOnly(None))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(FirstChoiceOnly(None))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(FirstChoiceOnly(None))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(FirstChoiceOnly(None))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(FirstChoiceOnly(None))
+            }
+        }
+
+        deserializer.deserialize_any(ChoiceSeqVisitor)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiChoice<'a> {
+    #[serde(default, borrow)]
+    delta: LenientMap<OpenAiDelta<'a>>,
+    #[serde(default, borrow)]
+    finish_reason: LenientCowStr<'a>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiDelta<'a> {
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    reasoning_content: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    reasoning: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    content: Option<String>,
+    #[serde(default, borrow)]
+    tool_calls: LenientSeq<LenientMap<OpenAiToolCallDelta<'a>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiToolCallDelta<'a> {
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    index: Option<u64>,
+    #[serde(default, borrow)]
+    id: LenientCowStr<'a>,
+    #[serde(default, borrow)]
+    function: LenientMap<OpenAiFunctionDelta<'a>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiFunctionDelta<'a> {
+    #[serde(default, borrow)]
+    name: LenientCowStr<'a>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiUsage {
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    prompt_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    completion_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_tokens_details: LenientMap<OpenAiPromptTokensDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiPromptTokensDetails {
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    cached_tokens: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -45,45 +253,76 @@ impl OpenAiSseParser {
     }
 
     pub(crate) fn feed(&mut self, data: &str) -> Result<Vec<ModelStreamEvent>, ProviderError> {
+        let mut out = Vec::new();
+        self.feed_into(data, &mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn feed_into(
+        &mut self,
+        data: &str,
+        out: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
         let trimmed = data.trim();
         if trimmed.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         if trimmed == "[DONE]" {
-            return Ok(self.flush_done());
+            self.flush_done_into(out);
+            return Ok(());
         }
 
-        let chunk: Value =
-            serde_json::from_str(trimmed).map_err(|err| ProviderError::StreamCorrupted {
+        let LenientMap(Some(chunk)): LenientMap<OpenAiSseChunk<'_>> = serde_json::from_str(trimmed)
+            .map_err(|err| ProviderError::StreamCorrupted {
                 message: format!("invalid OpenAI SSE JSON chunk: {err}"),
-            })?;
+            })?
+        else {
+            return Ok(());
+        };
 
-        if let Some(err_obj) = chunk.get("error").filter(|v| !v.is_null()) {
-            let err_type = err_obj["type"].as_str().unwrap_or("");
-            let err_code = err_obj["code"].as_str().unwrap_or("");
-            let status = err_obj["code"]
-                .as_u64()
-                .or_else(|| err_obj["status"].as_u64())
-                .and_then(|v| u16::try_from(v).ok());
-            let msg = err_obj["message"]
-                .as_str()
-                .unwrap_or("OpenAI stream error")
-                .to_owned();
-            return Err(classify_stream_error(err_type, err_code, status, msg));
+        if let Some(err_val) = chunk.error {
+            let (err_type, err_code, status, msg) = match err_val {
+                OpenAiStreamError::Object(err_obj) => {
+                    let err_type = err_obj.err_type.as_deref().unwrap_or("").to_owned();
+                    let err_code = err_obj
+                        .code
+                        .as_ref()
+                        .and_then(LenientErrorCode::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let status = err_obj
+                        .code
+                        .as_ref()
+                        .and_then(LenientErrorCode::as_u64)
+                        .or(err_obj.status)
+                        .and_then(|v| u16::try_from(v).ok());
+                    let msg = err_obj
+                        .message
+                        .unwrap_or_else(|| "OpenAI stream error".to_owned());
+                    (err_type, err_code, status, msg)
+                }
+                OpenAiStreamError::NonObject => (
+                    String::new(),
+                    String::new(),
+                    None,
+                    "OpenAI stream error".to_owned(),
+                ),
+            };
+            return Err(classify_stream_error(&err_type, &err_code, status, msg));
         }
 
-        let mut out = Vec::new();
-
-        if let Some(choice) = chunk["choices"].as_array().and_then(|arr| arr.first()) {
-            self.extract_choice_events(choice, &mut out)?;
+        if let Some(choice) = chunk.choices.0 {
+            self.extract_choice_events(choice, out)?;
         }
 
-        if let Some(usage) = chunk.get("usage").filter(|v| !v.is_null()) {
-            let prompt_tokens = usage["prompt_tokens"].as_u64().unwrap_or(0);
-            let output_tokens = usage["completion_tokens"].as_u64().unwrap_or(0);
-            let cached_tokens = usage["prompt_tokens_details"]["cached_tokens"]
-                .as_u64()
+        if let Some(usage) = chunk.usage.0 {
+            let prompt_tokens = usage.prompt_tokens.unwrap_or(0);
+            let output_tokens = usage.completion_tokens.unwrap_or(0);
+            let cached_tokens = usage
+                .prompt_tokens_details
+                .0
+                .and_then(|d| d.cached_tokens)
                 .unwrap_or(0);
             // 设计意图：OpenAI 的 prompt_tokens 已包含 cached_tokens，必须减去以避免 total_input_tokens 双倍计费。
             out.push(ModelStreamEvent::Usage(TokenUsage {
@@ -94,39 +333,38 @@ impl OpenAiSseParser {
             }));
         }
 
-        Ok(out)
+        Ok(())
     }
 
     fn extract_choice_events(
         &mut self,
-        choice: &Value,
+        choice: OpenAiChoice<'_>,
         out: &mut Vec<ModelStreamEvent>,
     ) -> Result<(), ProviderError> {
-        let delta = &choice["delta"];
+        if let Some(delta) = choice.delta.0 {
+            let reasoning = delta.reasoning_content.or(delta.reasoning);
+            if let Some(reasoning) = reasoning
+                && !reasoning.is_empty()
+            {
+                out.push(ModelStreamEvent::ThinkingDelta(reasoning));
+            }
 
-        if let Some(reasoning) = delta
-            .get("reasoning_content")
-            .or_else(|| delta.get("reasoning"))
-            .and_then(Value::as_str)
-            && !reasoning.is_empty()
-        {
-            out.push(ModelStreamEvent::ThinkingDelta(reasoning.to_owned()));
-        }
+            if let Some(text) = delta.content
+                && !text.is_empty()
+            {
+                out.push(ModelStreamEvent::TextDelta(text));
+            }
 
-        if let Some(text) = delta["content"].as_str()
-            && !text.is_empty()
-        {
-            out.push(ModelStreamEvent::TextDelta(text.to_owned()));
-        }
-
-        if let Some(tool_calls) = delta["tool_calls"].as_array() {
-            for tc in tool_calls {
-                self.extract_tool_call_delta(tc, out)?;
+            if let Some(tool_calls) = delta.tool_calls.0 {
+                for LenientMap(tc) in tool_calls {
+                    self.extract_tool_call_delta(tc.unwrap_or_default(), out)?;
+                }
             }
         }
 
-        if let Some(reason) = choice["finish_reason"]
-            .as_str()
+        if let Some(reason) = choice
+            .finish_reason
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -136,9 +374,13 @@ impl OpenAiSseParser {
         Ok(())
     }
 
-    fn resolve_tool_call_id(&mut self, tc: &Value) -> Result<ToolCallId, ProviderError> {
-        let wire_idx = tc["index"].as_u64().and_then(|i| usize::try_from(i).ok());
-        let raw_id = tc["id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    fn resolve_tool_call_id(
+        &mut self,
+        raw_index: Option<u64>,
+        raw_id_str: Option<&str>,
+    ) -> Result<ToolCallId, ProviderError> {
+        let wire_idx = raw_index.and_then(|i| usize::try_from(i).ok());
+        let raw_id = raw_id_str.map(str::trim).filter(|s| !s.is_empty());
 
         // 优先按显式 `id` 分槽（解决兼容网关省略 `index` 或并行调用重复返回 `index: 0` 导致的串槽覆盖），
         // 续片无 `id` 时回退到 `active_by_index[idx]` 或 `last_active_call`。
@@ -192,16 +434,19 @@ impl OpenAiSseParser {
 
     fn extract_tool_call_delta(
         &mut self,
-        tc: &Value,
+        tc: OpenAiToolCallDelta<'_>,
         out: &mut Vec<ModelStreamEvent>,
     ) -> Result<(), ProviderError> {
-        let call_id = self.resolve_tool_call_id(tc)?;
-        let name_chunk = tc["function"]["name"]
-            .as_str()
-            .map(str::trim)
+        let call_id = self.resolve_tool_call_id(tc.index, tc.id.as_deref())?;
+        let mut func = tc.function.0;
+        let args_chunk = func
+            .as_mut()
+            .and_then(|f| f.arguments.take())
             .filter(|s| !s.is_empty());
-        let args_chunk = tc["function"]["arguments"]
-            .as_str()
+        let name_chunk = func
+            .as_ref()
+            .and_then(|f| f.name.as_deref())
+            .map(str::trim)
             .filter(|s| !s.is_empty());
 
         if let Some(slot) = self.calls_by_id.get_mut(&call_id) {
@@ -227,10 +472,10 @@ impl OpenAiSseParser {
             }
 
             if let Some(args_delta) = args_chunk {
-                slot.args_buf.push_str(args_delta);
+                slot.args_buf.push_str(&args_delta);
                 out.push(ModelStreamEvent::ToolCallArgsDelta {
                     id: slot.id.clone(),
-                    delta: args_delta.to_owned(),
+                    delta: args_delta,
                 });
             }
         }
@@ -243,12 +488,14 @@ impl OpenAiSseParser {
         if self.done_emitted || self.finish_reason.is_none() {
             return Vec::new();
         }
-        self.flush_done()
+        let mut out = Vec::new();
+        self.flush_done_into(&mut out);
+        out
     }
 
-    fn flush_done(&mut self) -> Vec<ModelStreamEvent> {
+    fn flush_done_into(&mut self, out: &mut Vec<ModelStreamEvent>) {
         if self.done_emitted {
-            return Vec::new();
+            return;
         }
         self.done_emitted = true;
         let had_tool_calls = !self.calls_by_id.is_empty();
@@ -262,7 +509,6 @@ impl OpenAiSseParser {
             (None, false) => StopReason::EndTurn,
         };
 
-        let mut out = Vec::new();
         if stop_reason == StopReason::MaxTokens {
             // `finish_reason == "length"` 触发输出截断时，仅为参数已构成完整 JSON 对象的调用
             // 补发 `ToolCallEnd`；截断/非法 JSON 调用保留未闭合状态，使上层
@@ -294,7 +540,6 @@ impl OpenAiSseParser {
             }
         }
         out.push(ModelStreamEvent::Done { stop_reason });
-        out
     }
 }
 

@@ -30,12 +30,12 @@ use medal_core::{
 };
 
 use self::compat::should_attempt_legacy_2023_fallback;
-pub(crate) use self::request::build_request_body;
+pub(crate) use self::request::{build_request_body, encode_request_body};
 pub(crate) use self::stream::AnthropicSseParser;
 use crate::http::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_SSE_IDLE_TIMEOUT, HttpClientConfig, MAX_ERROR_BODY_BYTES,
     apply_safe_extra_headers, build_http_client_for_url_with_config, classify_http_error,
-    drive_sse_stream_with_options, map_reqwest_error, read_bounded_text_lossy,
+    drive_sse_stream_with_options_into, map_reqwest_error, read_bounded_text_lossy,
     redact_headers_for_debug, redact_url_for_debug,
 };
 
@@ -375,7 +375,7 @@ impl ModelProvider for AnthropicProvider {
         let prepare = |cfg: &AnthropicConfig| {
             let request = Arc::clone(&request);
             let config = cfg.clone();
-            crate::http::encode_request(move || build_request_body(&request, &config))
+            crate::http::encode_request_bytes(move || encode_request_body(&request, &config))
         };
         let send_with_config = |cfg: &AnthropicConfig, body: Vec<u8>| {
             let mut req_builder = self
@@ -446,11 +446,11 @@ impl ModelProvider for AnthropicProvider {
             }
         };
 
-        Ok(drive_sse_stream_with_options(
+        Ok(drive_sse_stream_with_options_into(
             response,
             AnthropicSseParser::default(),
             self.config.idle_timeout,
-            AnthropicSseParser::feed,
+            AnthropicSseParser::feed_into,
             AnthropicSseParser::finish_on_eof,
         ))
     }

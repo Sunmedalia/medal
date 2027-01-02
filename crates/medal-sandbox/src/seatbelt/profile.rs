@@ -248,7 +248,16 @@ fn build_seatbelt_profile_internal(
             .collect()
     };
 
-    let mut profile = String::from(
+    let estimated_profile_cap = 2048
+        + (extra_strs.len()
+            + protected_strs.len() * 2
+            + no_unlink_strs.len() * 5
+            + denied_read_strs.len() * 2
+            + allow_read_strs.len()
+            + allow_socket_exprs.len())
+            * 160;
+    let mut profile = String::with_capacity(estimated_profile_cap);
+    profile.push_str(
         "(version 1)\n\
          (deny default)\n\
          (allow process-exec)\n\
@@ -296,8 +305,7 @@ fn build_seatbelt_profile_internal(
         profile.push_str("(deny file-write*\n");
         if read_only_workspace {
             let _ = writeln!(profile, "    (subpath {ws_expr})");
-            let ws_re = case_insensitive_subpath_regex(ws_str);
-            let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&ws_re));
+            push_sbpl_case_insensitive_subpath_rule(&mut profile, ws_str);
         }
         for (expr, path_str) in protected_exprs
             .iter()
@@ -305,8 +313,7 @@ fn build_seatbelt_profile_internal(
             .chain(denied_read_exprs.iter().zip(denied_read_strs.iter()))
         {
             let _ = writeln!(profile, "    (subpath {expr})");
-            let re = case_insensitive_subpath_regex(path_str);
-            let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
+            push_sbpl_case_insensitive_subpath_rule(&mut profile, path_str);
         }
         profile.push_str(")\n");
     }
@@ -324,8 +331,7 @@ fn build_seatbelt_profile_internal(
             let _ = writeln!(profile, "(deny {op}");
             for (expr, path_str) in no_unlink_exprs.iter().zip(no_unlink_strs.iter()) {
                 let _ = writeln!(profile, "    (literal {expr})");
-                let re = case_insensitive_literal_regex(path_str);
-                let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
+                push_sbpl_case_insensitive_literal_rule(&mut profile, path_str);
             }
             profile.push_str(")\n");
         }
@@ -335,8 +341,7 @@ fn build_seatbelt_profile_internal(
         profile.push_str("(deny file-read*\n");
         for (expr, path_str) in denied_read_exprs.iter().zip(denied_read_strs.iter()) {
             let _ = writeln!(profile, "    (subpath {expr})");
-            let re = case_insensitive_subpath_regex(path_str);
-            let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
+            push_sbpl_case_insensitive_subpath_rule(&mut profile, path_str);
         }
         profile.push_str(")\n");
     }
@@ -346,8 +351,7 @@ fn build_seatbelt_profile_internal(
         profile.push_str("(allow file-read*\n");
         for (expr, path_str) in allow_read_exprs.iter().zip(allow_read_strs.iter()) {
             let _ = writeln!(profile, "    (subpath {expr})");
-            let re = case_insensitive_subpath_regex(path_str);
-            let _ = writeln!(profile, "    (regex #\"{}\")", escape_sbpl(&re));
+            push_sbpl_case_insensitive_subpath_rule(&mut profile, path_str);
         }
         profile.push_str(")\n");
     }
@@ -426,44 +430,48 @@ fn ensure_utf8_paths(paths: &[PathBuf]) -> Result<Vec<&str>, SandboxError> {
     paths.iter().map(|p| ensure_utf8_path(p)).collect()
 }
 
-/// 将绝对路径转换为 APFS 大小写不敏感的 POSIX ERE 正则（匹配路径自身及所有子路径 `($|/)`）。
-fn case_insensitive_subpath_regex(path: &str) -> String {
+/// 直接向 SBPL 策略正文写入经 SBPL 转义的 APFS 大小写不敏感子树正则规则（零中间字符串分配）。
+fn push_sbpl_case_insensitive_subpath_rule(out: &mut String, path: &str) {
+    out.push_str("    (regex #\"^");
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() && path.starts_with('/') {
-        return "^/".to_owned();
+        out.push('/');
+    } else {
+        push_sbpl_escaped_case_insensitive_ere(out, trimmed);
+        out.push_str("($|/)");
     }
-    let mut out = String::with_capacity(trimmed.len() * 3 + 8);
-    out.push('^');
-    push_case_insensitive_ere(&mut out, trimmed);
-    out.push_str("($|/)");
-    out
+    out.push_str("\")\n");
 }
 
-/// 将绝对路径转换为 APFS 大小写不敏感的 POSIX ERE 精确匹配正则（仅匹配路径本身）。
-fn case_insensitive_literal_regex(path: &str) -> String {
+/// 直接向 SBPL 策略正文写入经 SBPL 转义的 APFS 大小写不敏感精确路径正则规则（零中间字符串分配）。
+fn push_sbpl_case_insensitive_literal_rule(out: &mut String, path: &str) {
+    out.push_str("    (regex #\"^");
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() && path.starts_with('/') {
-        return "^/$".to_owned();
+        out.push_str("/$");
+    } else {
+        push_sbpl_escaped_case_insensitive_ere(out, trimmed);
+        out.push('$');
     }
-    let mut out = String::with_capacity(trimmed.len() * 3 + 4);
-    out.push('^');
-    push_case_insensitive_ere(&mut out, trimmed);
-    out.push('$');
-    out
+    out.push_str("\")\n");
 }
 
-fn push_case_insensitive_ere(out: &mut String, raw: &str) {
+fn push_sbpl_escaped_case_insensitive_ere(out: &mut String, raw: &str) {
     for ch in raw.chars() {
         if ch.is_ascii_alphabetic() {
             out.push('[');
             out.push(ch.to_ascii_uppercase());
             out.push(ch.to_ascii_lowercase());
             out.push(']');
+        } else if ch == '\\' {
+            out.push_str("\\\\\\\\");
+        } else if ch == '"' {
+            out.push_str("\\\"");
         } else if matches!(
             ch,
-            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
         ) {
-            out.push('\\');
+            out.push_str("\\\\");
             out.push(ch);
         } else {
             out.push(ch);
@@ -473,4 +481,109 @@ fn push_case_insensitive_ere(out: &mut String, raw: &str) {
 
 pub(super) fn escape_sbpl(raw: &str) -> String {
     raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod profile_equivalence_tests {
+    use super::*;
+
+    fn reference_subpath_rule(path: &str) -> String {
+        let trimmed = path.trim_end_matches('/');
+        let re = if trimmed.is_empty() && path.starts_with('/') {
+            "^/".to_owned()
+        } else {
+            let mut out = String::from("^");
+            for ch in trimmed.chars() {
+                if ch.is_ascii_alphabetic() {
+                    out.push('[');
+                    out.push(ch.to_ascii_uppercase());
+                    out.push(ch.to_ascii_lowercase());
+                    out.push(']');
+                } else if matches!(
+                    ch,
+                    '.' | '^'
+                        | '$'
+                        | '*'
+                        | '+'
+                        | '?'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '|'
+                        | '\\'
+                ) {
+                    out.push('\\');
+                    out.push(ch);
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push_str("($|/)");
+            out
+        };
+        format!("    (regex #\"{}\")\n", escape_sbpl(&re))
+    }
+
+    fn reference_literal_rule(path: &str) -> String {
+        let trimmed = path.trim_end_matches('/');
+        let re = if trimmed.is_empty() && path.starts_with('/') {
+            "^/$".to_owned()
+        } else {
+            let mut out = String::from("^");
+            for ch in trimmed.chars() {
+                if ch.is_ascii_alphabetic() {
+                    out.push('[');
+                    out.push(ch.to_ascii_uppercase());
+                    out.push(ch.to_ascii_lowercase());
+                    out.push(']');
+                } else if matches!(
+                    ch,
+                    '.' | '^'
+                        | '$'
+                        | '*'
+                        | '+'
+                        | '?'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '|'
+                        | '\\'
+                ) {
+                    out.push('\\');
+                    out.push(ch);
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push('$');
+            out
+        };
+        format!("    (regex #\"{}\")\n", escape_sbpl(&re))
+    }
+
+    #[test]
+    fn single_pass_sbpl_regex_writer_matches_two_step_escaping() {
+        for path in [
+            "/",
+            "///",
+            "/Users/alice/.git",
+            "/tmp/a.b+c?d(e)[f]{g}|h^i$j*k",
+            "/tmp/quote\"and\\slash/中文路径",
+            "/private/var/folders/xx/dir/",
+        ] {
+            let mut sub = String::new();
+            push_sbpl_case_insensitive_subpath_rule(&mut sub, path);
+            assert_eq!(sub, reference_subpath_rule(path), "subpath for {path}");
+
+            let mut lit = String::new();
+            push_sbpl_case_insensitive_literal_rule(&mut lit, path);
+            assert_eq!(lit, reference_literal_rule(path), "literal for {path}");
+        }
+    }
 }

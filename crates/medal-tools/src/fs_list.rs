@@ -13,7 +13,7 @@ use medal_protocol::{CapabilityKind, ConcurrencySafety};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::util::{build_safe_walker, is_protected_credential_path, map_sandbox_err};
+use crate::util::{build_safe_walker, map_sandbox_err};
 
 const DEFAULT_MAX_DEPTH: usize = 2;
 const MAX_ALLOWED_DEPTH: usize = 4;
@@ -71,26 +71,7 @@ impl TypedTool for ListDirTool {
         ctx: ToolContext,
         args: Self::Args,
     ) -> Result<ToolOutput, ToolError> {
-        let dir_input = args.path.as_deref().unwrap_or(".");
-        let safe_dir = ctx
-            .sandbox
-            .validate_path(Path::new(dir_input), PathAccess::Read)
-            .map_err(|err| map_sandbox_err(&err))?;
-
-        let meta =
-            tokio::fs::metadata(&safe_dir)
-                .await
-                .map_err(|err| ToolError::ExecutionFailed {
-                    message: format!("failed to inspect directory '{dir_input}': {err}"),
-                })?;
-        if !meta.is_dir() {
-            return Err(ToolError::ExecutionFailed {
-                message: format!(
-                    "'{dir_input}' is not a directory; use read_file to inspect file contents"
-                ),
-            });
-        }
-
+        let dir_input = args.path.unwrap_or_else(|| ".".to_owned());
         let max_depth = args
             .max_depth
             .unwrap_or(DEFAULT_MAX_DEPTH)
@@ -101,16 +82,30 @@ impl TypedTool for ListDirTool {
             .max_entries
             .unwrap_or(DEFAULT_MAX_ENTRIES)
             .clamp(1, MAX_ALLOWED_ENTRIES);
-        let workspace_root = std::fs::canonicalize(&ctx.workspace_root)
-            .unwrap_or_else(|_| ctx.workspace_root.clone());
-        let display_root = dir_input.to_owned();
+        let sandbox = Arc::clone(&ctx.sandbox);
+        let raw_workspace_root = ctx.workspace_root;
         let cancel = ctx.cancel;
 
         let rendered = tokio::task::spawn_blocking(move || {
+            let safe_dir = sandbox
+                .validate_path(Path::new(&dir_input), PathAccess::Read)
+                .map_err(|err| map_sandbox_err(&err))?;
+            let meta = std::fs::metadata(&safe_dir).map_err(|err| ToolError::ExecutionFailed {
+                message: format!("failed to inspect directory '{dir_input}': {err}"),
+            })?;
+            if !meta.is_dir() {
+                return Err(ToolError::ExecutionFailed {
+                    message: format!(
+                        "'{dir_input}' is not a directory; use read_file to inspect file contents"
+                    ),
+                });
+            }
+            let workspace_root =
+                std::fs::canonicalize(&raw_workspace_root).unwrap_or(raw_workspace_root);
             list_directory_tree(
                 &safe_dir,
                 &workspace_root,
-                &display_root,
+                &dir_input,
                 max_depth,
                 show_hidden,
                 no_ignore,
@@ -242,7 +237,6 @@ fn collect_entries_parallel(
     .build_parallel();
     walker.run(|| {
         let safe_dir = safe_dir.to_path_buf();
-        let workspace_root = workspace_root.to_path_buf();
         let cancel = cancel.clone();
         let scanned = Arc::clone(&scanned);
         let hit_scan_cap = Arc::clone(&hit_scan_cap);
@@ -261,14 +255,6 @@ fn collect_entries_parallel(
                 return WalkState::Continue;
             };
             if entry.depth() == 0 {
-                return WalkState::Continue;
-            }
-            let cred_rel = entry
-                .path()
-                .strip_prefix(&workspace_root)
-                .or_else(|_| entry.path().strip_prefix(&safe_dir))
-                .unwrap_or_else(|_| entry.path());
-            if is_protected_credential_path(cred_rel) {
                 return WalkState::Continue;
             }
             if scanned.fetch_add(1, Ordering::Relaxed) >= MAX_SCAN_ENTRIES {

@@ -2,9 +2,12 @@ use std::collections::BTreeMap;
 
 use medal_core::{ModelStreamEvent, ProviderError};
 use medal_protocol::{StopReason, TokenUsage, ToolCallId};
-use serde_json::Value;
+use serde::Deserialize;
 
-use crate::http::classify_stream_error;
+use crate::http::{
+    LenientCowStr, LenientErrorCode, LenientMap, classify_stream_error,
+    deserialize_opt_string_lenient, deserialize_opt_u64_lenient,
+};
 
 #[derive(Debug, Clone)]
 enum ActiveBlock {
@@ -12,6 +15,102 @@ enum ActiveBlock {
     Thinking,
     ToolUse(ToolCallId),
     Other,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AnthropicSsePayload<'a> {
+    #[serde(rename = "type", default, borrow)]
+    event_type: LenientCowStr<'a>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    index: Option<u64>,
+    #[serde(default, borrow)]
+    content_block: LenientMap<AnthropicContentBlock<'a>>,
+    #[serde(default, borrow)]
+    delta: LenientMap<AnthropicDelta<'a>>,
+    #[serde(default)]
+    usage: LenientMap<AnthropicUsage>,
+    #[serde(default)]
+    message: LenientMap<AnthropicMessageStart>,
+    #[serde(default, borrow)]
+    error: LenientMap<AnthropicErrorObj<'a>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AnthropicContentBlock<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: LenientCowStr<'a>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    text: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    thinking: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    data: Option<String>,
+    #[serde(default, borrow)]
+    id: LenientCowStr<'a>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    name: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AnthropicDelta<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: LenientCowStr<'a>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    text: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    thinking: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    signature: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    partial_json: Option<String>,
+    #[serde(default, borrow)]
+    stop_reason: LenientCowStr<'a>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AnthropicUsage {
+    #[serde(
+        rename = "input_tokens",
+        default,
+        deserialize_with = "deserialize_opt_u64_lenient"
+    )]
+    input: Option<u64>,
+    #[serde(
+        rename = "output_tokens",
+        default,
+        deserialize_with = "deserialize_opt_u64_lenient"
+    )]
+    output: Option<u64>,
+    #[serde(
+        rename = "cache_read_input_tokens",
+        default,
+        deserialize_with = "deserialize_opt_u64_lenient"
+    )]
+    cache_read: Option<u64>,
+    #[serde(
+        rename = "cache_creation_input_tokens",
+        default,
+        deserialize_with = "deserialize_opt_u64_lenient"
+    )]
+    cache_creation: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AnthropicMessageStart {
+    #[serde(default)]
+    usage: LenientMap<AnthropicUsage>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AnthropicErrorObj<'a> {
+    #[serde(rename = "type", default, borrow)]
+    err_type: LenientCowStr<'a>,
+    #[serde(default, borrow)]
+    code: Option<LenientErrorCode<'a>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    status: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+    message: Option<String>,
 }
 
 /// 纯增量 Anthropic SSE 状态机，便于独立离线验证分片事件与错误映射。
@@ -30,86 +129,113 @@ impl AnthropicSseParser {
         event_name: &str,
         data: &str,
     ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
+        let mut out = Vec::new();
+        self.feed_into(event_name, data, &mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn feed_into(
+        &mut self,
+        event_name: &str,
+        data: &str,
+        out: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
         let trimmed = data.trim();
         if trimmed.is_empty() || event_name == "ping" {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
-        let payload: Value =
+        let LenientMap(Some(payload)): LenientMap<AnthropicSsePayload<'_>> =
             serde_json::from_str(trimmed).map_err(|err| ProviderError::StreamCorrupted {
                 message: format!("invalid Anthropic SSE JSON on '{event_name}': {err}"),
-            })?;
+            })?
+        else {
+            return Ok(());
+        };
 
         // 兼容省略 `event:` 行或统一发送 `event: message` 的网关/代理：回退读取 `payload["type"]`。
         let effective_event = if event_name.is_empty() || event_name == "message" {
-            payload["type"].as_str().unwrap_or("")
+            payload.event_type.as_deref().unwrap_or("")
         } else {
             event_name
         };
 
         match effective_event {
-            "error" => Err(parse_stream_error(&payload)),
-            "message_start" => Ok(self.handle_message_start(&payload)),
-            "content_block_start" => self.handle_block_start(&payload),
-            "content_block_delta" => self.handle_block_delta(&payload),
-            "content_block_stop" => Ok(self.handle_block_stop(&payload)),
-            "message_delta" => self.handle_message_delta(&payload),
-            "message_stop" => {
-                if self.done_emitted {
-                    Ok(Vec::new())
-                } else {
-                    self.done_emitted = true;
-                    Ok(vec![ModelStreamEvent::Done {
-                        stop_reason: self.stop_reason.unwrap_or(StopReason::EndTurn),
-                    }])
-                }
+            "error" => Err(parse_stream_error(payload.error.0)),
+            "message_start" => {
+                self.handle_message_start(payload.message.0, out);
+                Ok(())
             }
-            _ => Ok(Vec::new()),
+            "content_block_start" => {
+                self.handle_block_start(payload.index, payload.content_block.0, out)
+            }
+            "content_block_delta" => self.handle_block_delta(payload.index, payload.delta.0, out),
+            "content_block_stop" => {
+                self.handle_block_stop(payload.index, out);
+                Ok(())
+            }
+            "message_delta" => {
+                self.handle_message_delta(payload.delta.0.as_ref(), payload.usage.0, out)
+            }
+            "message_stop" => {
+                if !self.done_emitted {
+                    self.done_emitted = true;
+                    out.push(ModelStreamEvent::Done {
+                        stop_reason: self.stop_reason.unwrap_or(StopReason::EndTurn),
+                    });
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
     fn handle_block_start(
         &mut self,
-        payload: &Value,
-    ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
-        let index = usize::try_from(payload["index"].as_u64().unwrap_or(0)).unwrap_or(0);
-        let block = &payload["content_block"];
-        let kind = block["type"].as_str().unwrap_or("");
-        let mut out = Vec::new();
+        raw_index: Option<u64>,
+        block: Option<AnthropicContentBlock<'_>>,
+        out: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
+        let index = usize::try_from(raw_index.unwrap_or(0)).unwrap_or(0);
+        let Some(block) = block else {
+            self.blocks.insert(index, ActiveBlock::Other);
+            return Ok(());
+        };
+        let kind = block.kind.as_deref().unwrap_or("");
 
         match kind {
             "text" => {
                 self.blocks.insert(index, ActiveBlock::Text);
-                if let Some(initial) = block["text"].as_str()
+                if let Some(initial) = block.text
                     && !initial.is_empty()
                 {
-                    out.push(ModelStreamEvent::TextDelta(initial.to_owned()));
+                    out.push(ModelStreamEvent::TextDelta(initial));
                 }
             }
             "thinking" => {
                 self.blocks.insert(index, ActiveBlock::Thinking);
-                if let Some(initial) = block["thinking"].as_str()
+                if let Some(initial) = block.thinking
                     && !initial.is_empty()
                 {
-                    out.push(ModelStreamEvent::ThinkingDelta(initial.to_owned()));
+                    out.push(ModelStreamEvent::ThinkingDelta(initial));
                 }
             }
             "redacted_thinking" => {
                 self.blocks.insert(index, ActiveBlock::Other);
                 out.push(ModelStreamEvent::RedactedThinking);
-                if let Some(sig) = block["data"].as_str()
+                if let Some(sig) = block.data
                     && !sig.is_empty()
                 {
-                    out.push(ModelStreamEvent::ThinkingSignature(sig.to_owned()));
+                    out.push(ModelStreamEvent::ThinkingSignature(sig));
                 }
             }
             "tool_use" => {
-                let raw_id = block["id"].as_str().unwrap_or("");
+                let raw_id = block.id.as_deref().unwrap_or("");
                 let call_id =
                     ToolCallId::new(raw_id).map_err(|err| ProviderError::StreamCorrupted {
                         message: format!("missing or invalid tool_use id: {err}"),
                     })?;
-                let name = block["name"].as_str().unwrap_or("").to_owned();
+                let name = block.name.unwrap_or_default();
                 self.blocks
                     .insert(index, ActiveBlock::ToolUse(call_id.clone()));
                 out.push(ModelStreamEvent::ToolCallStart { id: call_id, name });
@@ -119,65 +245,81 @@ impl AnthropicSseParser {
             }
         }
 
-        Ok(out)
+        Ok(())
     }
 
-    fn handle_block_delta(&self, payload: &Value) -> Result<Vec<ModelStreamEvent>, ProviderError> {
-        let index = usize::try_from(payload["index"].as_u64().unwrap_or(0)).unwrap_or(0);
-        let delta = &payload["delta"];
-        let kind = delta["type"].as_str().unwrap_or("");
+    fn handle_block_delta(
+        &self,
+        raw_index: Option<u64>,
+        delta: Option<AnthropicDelta<'_>>,
+        out: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
+        let Some(delta) = delta else {
+            return Ok(());
+        };
+        let index = usize::try_from(raw_index.unwrap_or(0)).unwrap_or(0);
+        let kind = delta.kind.as_deref().unwrap_or("");
 
         match kind {
-            "text_delta" => Ok(delta["text"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| vec![ModelStreamEvent::TextDelta(s.to_owned())])
-                .unwrap_or_default()),
-            "thinking_delta" => Ok(delta["thinking"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| vec![ModelStreamEvent::ThinkingDelta(s.to_owned())])
-                .unwrap_or_default()),
-            "signature_delta" => Ok(delta["signature"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| vec![ModelStreamEvent::ThinkingSignature(s.to_owned())])
-                .unwrap_or_default()),
+            "text_delta" => {
+                if let Some(text) = delta.text
+                    && !text.is_empty()
+                {
+                    out.push(ModelStreamEvent::TextDelta(text));
+                }
+                Ok(())
+            }
+            "thinking_delta" => {
+                if let Some(thinking) = delta.thinking
+                    && !thinking.is_empty()
+                {
+                    out.push(ModelStreamEvent::ThinkingDelta(thinking));
+                }
+                Ok(())
+            }
+            "signature_delta" => {
+                if let Some(sig) = delta.signature
+                    && !sig.is_empty()
+                {
+                    out.push(ModelStreamEvent::ThinkingSignature(sig));
+                }
+                Ok(())
+            }
             "input_json_delta" => {
                 let Some(ActiveBlock::ToolUse(call_id)) = self.blocks.get(&index) else {
                     return Err(ProviderError::StreamCorrupted {
                         message: format!("received input_json_delta for non-tool block {index}"),
                     });
                 };
-                Ok(delta["partial_json"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| {
-                        vec![ModelStreamEvent::ToolCallArgsDelta {
-                            id: call_id.clone(),
-                            delta: s.to_owned(),
-                        }]
-                    })
-                    .unwrap_or_default())
+                if let Some(partial) = delta.partial_json
+                    && !partial.is_empty()
+                {
+                    out.push(ModelStreamEvent::ToolCallArgsDelta {
+                        id: call_id.clone(),
+                        delta: partial,
+                    });
+                }
+                Ok(())
             }
-            _ => Ok(Vec::new()),
+            _ => Ok(()),
         }
     }
 
-    fn handle_block_stop(&mut self, payload: &Value) -> Vec<ModelStreamEvent> {
-        let index = usize::try_from(payload["index"].as_u64().unwrap_or(0)).unwrap_or(0);
-        match self.blocks.remove(&index) {
-            Some(ActiveBlock::ToolUse(id)) => vec![ModelStreamEvent::ToolCallEnd { id }],
-            _ => Vec::new(),
+    fn handle_block_stop(&mut self, raw_index: Option<u64>, out: &mut Vec<ModelStreamEvent>) {
+        let index = usize::try_from(raw_index.unwrap_or(0)).unwrap_or(0);
+        if let Some(ActiveBlock::ToolUse(id)) = self.blocks.remove(&index) {
+            out.push(ModelStreamEvent::ToolCallEnd { id });
         }
     }
 
     fn handle_message_delta(
         &mut self,
-        payload: &Value,
-    ) -> Result<Vec<ModelStreamEvent>, ProviderError> {
-        if let Some(reason_str) = payload["delta"]["stop_reason"]
-            .as_str()
+        delta: Option<&AnthropicDelta<'_>>,
+        usage: Option<AnthropicUsage>,
+        out: &mut Vec<ModelStreamEvent>,
+    ) -> Result<(), ProviderError> {
+        if let Some(reason_str) = delta
+            .and_then(|d| d.stop_reason.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -191,12 +333,8 @@ impl AnthropicSseParser {
             self.stop_reason = Some(map_stop_reason(reason_str));
         }
 
-        let mut out = Vec::new();
-        if let Some(usage_obj) = payload["usage"].as_object() {
-            let cumulative_output = usage_obj
-                .get("output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+        if let Some(usage_obj) = usage {
+            let cumulative_output = usage_obj.output.unwrap_or(0);
             let delta_output = cumulative_output.saturating_sub(self.emitted_output_tokens);
             if delta_output > 0 {
                 self.emitted_output_tokens = cumulative_output;
@@ -208,34 +346,26 @@ impl AnthropicSseParser {
                 }));
             }
         }
-        Ok(out)
+        Ok(())
     }
 
-    fn handle_message_start(&mut self, payload: &Value) -> Vec<ModelStreamEvent> {
-        let Some(usage) = payload["message"]["usage"].as_object() else {
-            return Vec::new();
+    fn handle_message_start(
+        &mut self,
+        message: Option<AnthropicMessageStart>,
+        out: &mut Vec<ModelStreamEvent>,
+    ) {
+        let Some(usage) = message.and_then(|m| m.usage.0) else {
+            return;
         };
-        let initial_output = usage
-            .get("output_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let initial_output = usage.output.unwrap_or(0);
         self.emitted_output_tokens = self.emitted_output_tokens.max(initial_output);
         let parsed = TokenUsage {
-            input_tokens: usage
-                .get("input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
+            input_tokens: usage.input.unwrap_or(0),
             output_tokens: initial_output,
-            cache_read_tokens: usage
-                .get("cache_read_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            cache_write_tokens: usage
-                .get("cache_creation_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
+            cache_read_tokens: usage.cache_read.unwrap_or(0),
+            cache_write_tokens: usage.cache_creation.unwrap_or(0),
         };
-        vec![ModelStreamEvent::Usage(parsed)]
+        out.push(ModelStreamEvent::Usage(parsed));
     }
 
     /// 流正常 EOF 兜底：当代理在 `message_delta` 之后、`message_stop` 之前断开连接，且所有已开启的
@@ -253,16 +383,23 @@ impl AnthropicSseParser {
     }
 }
 
-fn parse_stream_error(payload: &Value) -> ProviderError {
-    let err_type = payload["error"]["type"].as_str().unwrap_or("api_error");
-    let err_code = payload["error"]["code"].as_str().unwrap_or("");
-    let status = payload["error"]["status"]
-        .as_u64()
+fn parse_stream_error(mut error: Option<AnthropicErrorObj<'_>>) -> ProviderError {
+    let message = error
+        .as_mut()
+        .and_then(|e| e.message.take())
+        .unwrap_or_else(|| "Anthropic stream error".to_owned());
+    let err_type = error
+        .as_ref()
+        .and_then(|e| e.err_type.as_deref())
+        .unwrap_or("api_error");
+    let err_code = error
+        .as_ref()
+        .and_then(|e| e.code.as_ref().and_then(LenientErrorCode::as_str))
+        .unwrap_or("");
+    let status = error
+        .as_ref()
+        .and_then(|e| e.status)
         .and_then(|v| u16::try_from(v).ok());
-    let message = payload["error"]["message"]
-        .as_str()
-        .unwrap_or("Anthropic stream error")
-        .to_owned();
 
     classify_stream_error(err_type, err_code, status, message)
 }
