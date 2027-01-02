@@ -2,12 +2,12 @@
 
 use std::fmt;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, BoxShadow, Context, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    App, AppContext as _, BoxShadow, Context, ElementId, Entity, EventEmitter, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla, point, px,
-    relative,
 };
 use medal_protocol::{ApprovalDecision, CapabilityKind, ToolCallId};
 use serde_json::Value;
@@ -16,6 +16,8 @@ use crate::state::SessionViewModel;
 use crate::state::types::PendingApprovalView;
 use crate::theme::MedalTheme;
 use crate::ui::primitives::diff_view::compute_unified_diff;
+use crate::ui::primitives::icons::{self, IconName};
+use crate::ui::primitives::markdown::render_selectable_plain_text;
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome, render_unified_diff,
 };
@@ -209,6 +211,12 @@ pub fn build_approval_preview(approval: &PendingApprovalView) -> ApprovalPreview
     ApprovalPreview::Json { pretty, truncated }
 }
 
+struct CachedApprovalPreview {
+    call_id: ToolCallId,
+    show_raw_json: bool,
+    preview: Arc<ApprovalPreview>,
+}
+
 /// Docked GPUI entity rendering the active [`PendingApprovalView`] from [`SessionViewModel`].
 pub struct ApprovalCardView {
     session: Entity<SessionViewModel>,
@@ -218,6 +226,8 @@ pub struct ApprovalCardView {
     showing_deny_reason: bool,
     show_raw_json: bool,
     active_call_id: Option<ToolCallId>,
+    last_approval_rev: u64,
+    cached_preview: Option<CachedApprovalPreview>,
 }
 
 impl fmt::Debug for ApprovalCardView {
@@ -253,12 +263,16 @@ impl ApprovalCardView {
             },
         );
 
-        let active_call_id = session
-            .read(cx)
-            .model
-            .pending_approval
-            .as_ref()
-            .map(|p| p.call_id.clone());
+        let (active_call_id, last_approval_rev) = {
+            let vm = session.read(cx);
+            (
+                vm.model
+                    .pending_approval
+                    .as_ref()
+                    .map(|p| p.call_id.clone()),
+                vm.revisions().approval,
+            )
+        };
         let session_subscription = Self::observe_session(&session, cx);
 
         Self {
@@ -269,12 +283,16 @@ impl ApprovalCardView {
             showing_deny_reason: false,
             show_raw_json: false,
             active_call_id,
+            last_approval_rev,
+            cached_preview: None,
         }
     }
 
     /// Rebind this approval card to a different active tab's [`SessionViewModel`].
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
         self.session = session;
+        self.last_approval_rev = self.session.read(cx).revisions().approval;
+        self.cached_preview = None;
         self.session_subscription = Self::observe_session(&self.session, cx);
         self.sync_active_call(cx);
         cx.notify();
@@ -286,7 +304,19 @@ impl ApprovalCardView {
     }
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
-        cx.observe(session, |this, _session, cx| {
+        cx.observe(session, |this, session, cx| {
+            let (rev, has_call_change) = {
+                let vm = session.read(cx);
+                let next_id = vm.model.pending_approval.as_ref().map(|p| &p.call_id);
+                (
+                    vm.revisions().approval,
+                    this.active_call_id.as_ref() != next_id,
+                )
+            };
+            if rev == this.last_approval_rev && !has_call_change {
+                return;
+            }
+            this.last_approval_rev = rev;
             this.sync_active_call(cx);
             cx.notify();
         })
@@ -305,8 +335,30 @@ impl ApprovalCardView {
             self.active_call_id = next_call_id;
             self.showing_deny_reason = false;
             self.show_raw_json = false;
+            self.cached_preview = None;
             self.deny_reason_editor.update(cx, TextEditor::clear);
         }
+    }
+
+    fn get_or_build_preview(&mut self, approval: &PendingApprovalView) -> Arc<ApprovalPreview> {
+        if let Some(cached) = &self.cached_preview
+            && cached.call_id == approval.call_id
+            && cached.show_raw_json == self.show_raw_json
+        {
+            return Arc::clone(&cached.preview);
+        }
+        let preview = Arc::new(if self.show_raw_json {
+            let (pretty, truncated) = format_bounded_json(&approval.input);
+            ApprovalPreview::Json { pretty, truncated }
+        } else {
+            build_approval_preview(approval)
+        });
+        self.cached_preview = Some(CachedApprovalPreview {
+            call_id: approval.call_id.clone(),
+            show_raw_json: self.show_raw_json,
+            preview: Arc::clone(&preview),
+        });
+        preview
     }
 
     /// Whether the inline deny-reason editor currently has active IME preedit text.
@@ -334,6 +386,7 @@ impl ApprovalCardView {
         }
         self.showing_deny_reason = false;
         self.show_raw_json = false;
+        self.cached_preview = None;
         self.deny_reason_editor.update(cx, TextEditor::clear);
         cx.emit(ApprovalCardEvent::Respond { call_id, decision });
         cx.notify();
@@ -349,6 +402,7 @@ impl ApprovalCardView {
         }
         self.showing_deny_reason = false;
         self.show_raw_json = false;
+        self.cached_preview = None;
         self.deny_reason_editor.update(cx, TextEditor::clear);
         cx.emit(ApprovalCardEvent::ApproveAndAutoEdit { call_id });
         cx.notify();
@@ -406,8 +460,10 @@ impl ApprovalCardView {
         if let Some((session_label, session_decision)) = plan.session_action.clone() {
             let call_session = approval.call_id.clone();
             allow_group = allow_group.child(
-                chrome::button(
+                icon_label_button(
                     "approval-allow-session",
+                    IconName::ShieldCheck,
+                    theme.text_primary,
                     session_label,
                     ButtonVariant::Secondary,
                     ButtonSize::Md,
@@ -421,8 +477,10 @@ impl ApprovalCardView {
 
         if plan.allow_auto_edit {
             allow_group = allow_group.child(
-                chrome::button(
+                icon_label_button(
                     "approval-allow-auto-edit",
+                    IconName::Zap,
+                    theme.warning,
                     "Allow & Auto-Edit",
                     ButtonVariant::Secondary,
                     ButtonSize::Md,
@@ -434,13 +492,25 @@ impl ApprovalCardView {
             );
         }
 
+        let deny_group = self.render_deny_actions_group(call_deny, theme, cx);
+
+        bar = bar.child(allow_group).child(deny_group);
+        bar
+    }
+
+    fn render_deny_actions_group(
+        &self,
+        call_deny: ToolCallId,
+        theme: &MedalTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let deny_toggle_label = if self.showing_deny_reason {
             "Hide reason"
         } else {
             "Deny with reason…"
         };
 
-        let deny_group = div()
+        div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -463,8 +533,10 @@ impl ApprovalCardView {
                 })),
             )
             .child(
-                chrome::button(
+                icon_label_button(
                     "approval-deny",
+                    IconName::X,
+                    theme.text_inverse,
                     "Deny",
                     ButtonVariant::Danger,
                     ButtonSize::Md,
@@ -477,10 +549,7 @@ impl ApprovalCardView {
                         cx,
                     );
                 })),
-            );
-
-        bar = bar.child(allow_group).child(deny_group);
-        bar
+            )
     }
 
     fn render_deny_reason_row(
@@ -551,12 +620,7 @@ impl Render for ApprovalCardView {
             .unwrap_or_else(MedalTheme::dark);
 
         let plan = compute_approval_action_plan(&approval);
-        let preview = if self.show_raw_json {
-            let (pretty, truncated) = format_bounded_json(&approval.input);
-            ApprovalPreview::Json { pretty, truncated }
-        } else {
-            build_approval_preview(&approval)
-        };
+        let preview = self.get_or_build_preview(&approval);
         let (cap_label, cap_tone) = capability_badge(approval.capability);
 
         let card_border = if approval.outside_sandbox {
@@ -564,7 +628,7 @@ impl Render for ApprovalCardView {
         } else if approval.sandbox_retry {
             theme.warning
         } else {
-            theme.accent_border
+            theme.warning.opacity(0.45)
         };
 
         let mut scroll_inner = div()
@@ -621,8 +685,10 @@ impl Render for ApprovalCardView {
         } else {
             "Raw JSON"
         };
-        let raw_toggle = chrome::button(
+        let raw_toggle = icon_label_button(
             "approval-toggle-raw-json",
+            IconName::FileCode,
+            theme.text_secondary,
             toggle_label,
             ButtonVariant::Ghost,
             ButtonSize::Sm,
@@ -635,7 +701,7 @@ impl Render for ApprovalCardView {
 
         body = body
             .child(div().w_full().flex().justify_end().child(raw_toggle))
-            .child(render_preview_section(&preview, &theme))
+            .child(render_preview_section(&preview, &theme, cx))
             .child(self.render_actions_bar(&approval, &plan, &theme, cx));
 
         if self.showing_deny_reason {
@@ -667,19 +733,17 @@ fn render_approval_header(
     queued_more: usize,
     theme: &MedalTheme,
 ) -> gpui::Div {
+    let shield_icon = if approval.outside_sandbox {
+        icons::icon_sm(IconName::ShieldAlert, theme.danger)
+    } else {
+        icons::icon_sm(IconName::Shield, theme.warning)
+    };
     let mut header_left = div()
         .flex()
         .flex_wrap()
         .items_center()
         .gap(MedalTheme::space_2())
-        .child(chrome::status_dot(
-            if approval.outside_sandbox {
-                BadgeTone::Danger
-            } else {
-                BadgeTone::Warning
-            },
-            theme,
-        ))
+        .child(shield_icon)
         .child(
             div()
                 .text_size(MedalTheme::text_sm())
@@ -755,6 +819,14 @@ fn render_alert_banner(
         .bg(bg)
         .border_b_1()
         .border_color(border)
+        .child(icons::icon_xs(
+            if is_danger {
+                IconName::ShieldAlert
+            } else {
+                IconName::AlertTriangle
+            },
+            fg,
+        ))
         .child(chrome::badge(tag.to_owned(), tone, theme))
         .child(
             div()
@@ -765,9 +837,13 @@ fn render_alert_banner(
         )
 }
 
-fn render_preview_section(preview: &ApprovalPreview, theme: &MedalTheme) -> gpui::AnyElement {
+fn render_preview_section(
+    preview: &ApprovalPreview,
+    theme: &MedalTheme,
+    cx: &App,
+) -> gpui::AnyElement {
     match preview {
-        ApprovalPreview::Shell { .. } => render_shell_preview(preview, theme),
+        ApprovalPreview::Shell { .. } => render_shell_preview(preview, theme, cx),
         ApprovalPreview::Diff {
             path,
             summary,
@@ -792,12 +868,16 @@ fn render_preview_section(preview: &ApprovalPreview, theme: &MedalTheme) -> gpui
             theme,
         ),
         ApprovalPreview::Json { pretty, truncated } => {
-            render_json_preview(pretty, *truncated, theme)
+            render_json_preview(pretty, *truncated, theme, cx)
         }
     }
 }
 
-fn render_shell_preview(preview: &ApprovalPreview, theme: &MedalTheme) -> gpui::AnyElement {
+fn render_shell_preview(
+    preview: &ApprovalPreview,
+    theme: &MedalTheme,
+    cx: &App,
+) -> gpui::AnyElement {
     let ApprovalPreview::Shell {
         command,
         cwd,
@@ -878,8 +958,54 @@ fn render_shell_preview(preview: &ApprovalPreview, theme: &MedalTheme) -> gpui::
         );
     }
 
-    let cmd_lines = format_shell_command_display(command);
     box_el
+        .child(render_shell_command_box(command, theme, cx))
+        .into_any_element()
+}
+
+fn render_shell_command_box(command: &str, theme: &MedalTheme, cx: &App) -> gpui::Div {
+    let cmd_lines = format_shell_command_display(command);
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(MedalTheme::radius_md())
+        .bg(theme.bg_code)
+        .border_1()
+        .border_color(theme.border)
+        .overflow_hidden()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(MedalTheme::space_3())
+                .py(px(4.0))
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(icons::icon_xs(IconName::Terminal, theme.text_muted))
+                        .child(
+                            div()
+                                .text_size(MedalTheme::text_xs())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_muted)
+                                .child("Command"),
+                        ),
+                )
+                .child(chrome::copy_button_with_feedback(
+                    "approval-copy-cmd",
+                    "Copy",
+                    command.to_owned(),
+                    theme,
+                    cx,
+                )),
+        )
         .child(
             div()
                 .id("approval-shell-cmd")
@@ -888,17 +1014,13 @@ fn render_shell_preview(preview: &ApprovalPreview, theme: &MedalTheme) -> gpui::
                 .overflow_y_scroll()
                 .px(MedalTheme::space_3())
                 .py(MedalTheme::space_2())
-                .rounded(MedalTheme::radius_md())
-                .bg(theme.bg_code)
-                .border_1()
-                .border_color(theme.border)
-                .font_family(MedalTheme::mono_font())
-                .text_size(MedalTheme::text_mono())
-                .line_height(relative(1.45))
-                .text_color(theme.text_primary)
-                .child(SharedString::from(cmd_lines)),
+                .child(render_selectable_plain_text(
+                    "approval-shell-cmd-text",
+                    &cmd_lines,
+                    true,
+                    theme,
+                )),
         )
-        .into_any_element()
 }
 
 fn render_diff_preview(
@@ -911,6 +1033,7 @@ fn render_diff_preview(
         .flex()
         .items_center()
         .gap(MedalTheme::space_2())
+        .child(icons::icon_xs(IconName::FileDiff, theme.text_muted))
         .child(
             div()
                 .font_family(MedalTheme::mono_font())
@@ -1051,24 +1174,69 @@ fn render_subagent_preview(
     box_el.into_any_element()
 }
 
-fn render_json_preview(pretty: &str, truncated: bool, theme: &MedalTheme) -> gpui::AnyElement {
+fn render_json_preview(
+    pretty: &str,
+    truncated: bool,
+    theme: &MedalTheme,
+    cx: &App,
+) -> gpui::AnyElement {
     let mut box_el = div().w_full().flex().flex_col().gap(px(4.0)).child(
         div()
-            .id("approval-json-preview")
             .w_full()
-            .max_h(px(180.0))
-            .overflow_y_scroll()
-            .px(MedalTheme::space_3())
-            .py(MedalTheme::space_2())
+            .flex()
+            .flex_col()
             .rounded(MedalTheme::radius_md())
             .bg(theme.bg_code)
             .border_1()
             .border_color(theme.border)
-            .font_family(MedalTheme::mono_font())
-            .text_size(MedalTheme::text_mono())
-            .line_height(relative(1.4))
-            .text_color(theme.text_secondary)
-            .child(SharedString::from(pretty.to_owned())),
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(MedalTheme::space_3())
+                    .py(px(4.0))
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(icons::icon_xs(IconName::FileCode, theme.text_muted))
+                            .child(
+                                div()
+                                    .text_size(MedalTheme::text_xs())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_muted)
+                                    .child("Arguments (JSON)"),
+                            ),
+                    )
+                    .child(chrome::copy_button_with_feedback(
+                        "approval-copy-json",
+                        "Copy",
+                        pretty.to_owned(),
+                        theme,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .id("approval-json-preview")
+                    .w_full()
+                    .max_h(px(180.0))
+                    .overflow_y_scroll()
+                    .px(MedalTheme::space_3())
+                    .py(MedalTheme::space_2())
+                    .child(render_selectable_plain_text(
+                        "approval-json-preview-text",
+                        pretty,
+                        true,
+                        theme,
+                    )),
+            ),
     );
     if truncated {
         box_el = box_el.child(
@@ -1079,6 +1247,108 @@ fn render_json_preview(pretty: &str, truncated: bool, theme: &MedalTheme) -> gpu
         );
     }
     box_el.into_any_element()
+}
+
+fn icon_label_button(
+    id: impl Into<ElementId>,
+    icon_name: IconName,
+    icon_color: Hsla,
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
+    size: ButtonSize,
+    theme: &MedalTheme,
+) -> Stateful<gpui::Div> {
+    let (height, pad_x, text_size, radius) = match size {
+        ButtonSize::Sm => (
+            px(24.0),
+            px(8.0),
+            MedalTheme::text_xs(),
+            MedalTheme::radius_sm(),
+        ),
+        ButtonSize::Md => (
+            px(30.0),
+            MedalTheme::space_3(),
+            MedalTheme::text_sm(),
+            MedalTheme::radius_md(),
+        ),
+        ButtonSize::Lg => (
+            px(36.0),
+            MedalTheme::space_4(),
+            MedalTheme::text_md(),
+            MedalTheme::radius_md(),
+        ),
+    };
+    let (bg, border, text, hover_bg, hover_text, hover_border, active_bg, weight) = match variant {
+        ButtonVariant::Primary => (
+            theme.accent,
+            theme.accent,
+            theme.text_inverse,
+            theme.accent_hover,
+            theme.text_inverse,
+            theme.accent_hover,
+            theme.accent.opacity(0.86),
+            FontWeight::SEMIBOLD,
+        ),
+        ButtonVariant::Secondary => (
+            theme.bg_elevated,
+            theme.border,
+            theme.text_primary,
+            theme.bg_surface_hover,
+            theme.text_primary,
+            theme.border_strong,
+            theme.bg_surface_active,
+            FontWeight::MEDIUM,
+        ),
+        ButtonVariant::Ghost => (
+            theme.bg_canvas.opacity(0.0),
+            theme.bg_canvas.opacity(0.0),
+            theme.text_secondary,
+            theme.bg_surface_hover,
+            theme.text_primary,
+            theme.bg_canvas.opacity(0.0),
+            theme.bg_surface_active,
+            FontWeight::MEDIUM,
+        ),
+        ButtonVariant::Danger => (
+            theme.danger,
+            theme.danger,
+            theme.text_inverse,
+            theme.danger.opacity(0.90),
+            theme.text_inverse,
+            theme.danger.opacity(0.90),
+            theme.danger.opacity(0.80),
+            FontWeight::SEMIBOLD,
+        ),
+    };
+    let focus_border = theme.border_focus;
+
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(height)
+        .px(pad_x)
+        .rounded(radius)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(text)
+        .text_size(text_size)
+        .font_weight(weight)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(hover_bg)
+                .text_color(hover_text)
+                .border_color(hover_border)
+        })
+        .active(move |s| s.bg(active_bg))
+        .focus(move |s| s.border_color(focus_border))
+        .child(icons::icon_xs(icon_name, icon_color))
+        .child(label.into())
 }
 
 fn emerald_primary_button(
@@ -1098,7 +1368,7 @@ fn emerald_primary_button(
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .gap(MedalTheme::space_1())
+        .gap(px(5.0))
         .h(px(30.0))
         .px(MedalTheme::space_3())
         .rounded(MedalTheme::radius_md())
@@ -1123,6 +1393,7 @@ fn emerald_primary_button(
         .hover(move |s| s.bg(hover_bg).border_color(hover_bg))
         .active(move |s| s.bg(active_bg))
         .focus(move |s| s.border_color(focus_border))
+        .child(icons::icon_xs(IconName::Check, text))
         .child(label.into())
 }
 
@@ -1696,5 +1967,101 @@ mod tests {
             }) if call_id.as_str() == "call_test_2" && reason == "use unit test instead"
         ));
         card.read_with(vcx, |view, cx| assert!(!view.has_pending(cx)));
+    }
+
+    #[gpui::test]
+    fn approval_card_caches_preview_and_ignores_unrelated_stream_notifications(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::{Cell, RefCell};
+        use std::path::PathBuf;
+        use std::rc::Rc;
+
+        use medal_protocol::{AgentEvent, TurnId};
+
+        use crate::runtime::protocol::BridgeEvent;
+        use crate::state::types::TabId;
+
+        let notify_count = Rc::new(Cell::new(0usize));
+        let notify_count_clone = notify_count.clone();
+        let session_slot: Rc<RefCell<Option<Entity<SessionViewModel>>>> =
+            Rc::new(RefCell::new(None));
+        let session_slot_clone = session_slot.clone();
+
+        let (card, vcx) = cx.add_window_view(|_window, cx| {
+            let session = cx.new(|_cx| {
+                let mut vm = SessionViewModel::new(TabId::new(), PathBuf::from("/tmp/ws"));
+                vm.model.pending_approval = Some(sample_approval(
+                    "edit_file",
+                    json!({"path": "src/lib.rs", "old_text": "old\n", "new_text": "new\n"}),
+                    ApprovalOptions::default(),
+                ));
+                vm
+            });
+            *session_slot_clone.borrow_mut() = Some(session.clone());
+            let view = ApprovalCardView::new(session, cx);
+            let entity = cx.entity();
+            cx.observe(&entity, move |_this, _card, _cx| {
+                notify_count_clone.set(notify_count_clone.get() + 1);
+            })
+            .detach();
+            view
+        });
+        vcx.run_until_parked();
+
+        // Cache was populated during initial render with a Diff preview.
+        let initial_ptr = card.read_with(vcx, |view, _cx| {
+            let cached = view.cached_preview.as_ref().expect("preview cached");
+            assert!(matches!(*cached.preview, ApprovalPreview::Diff { .. }));
+            Arc::as_ptr(&cached.preview)
+        });
+
+        // Re-rendering without changing call_id or show_raw_json reuses the exact cached Arc.
+        card.update(vcx, |view, cx| {
+            view.showing_deny_reason = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let reused_ptr = card.read_with(vcx, |view, _cx| {
+            Arc::as_ptr(&view.cached_preview.as_ref().expect("still cached").preview)
+        });
+        assert_eq!(
+            initial_ptr, reused_ptr,
+            "ApprovalPreview must be reused across re-renders for the same (call_id, show_raw_json)"
+        );
+
+        // Toggling show_raw_json invalidates and rebuilds as Json preview.
+        card.update(vcx, |view, cx| {
+            view.show_raw_json = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        card.read_with(vcx, |view, _cx| {
+            let cached = view.cached_preview.as_ref().expect("raw json cached");
+            assert!(cached.show_raw_json);
+            assert!(matches!(*cached.preview, ApprovalPreview::Json { .. }));
+        });
+
+        // Unrelated StreamBatch notifications on SessionViewModel must NOT notify ApprovalCardView.
+        notify_count.set(0);
+        let session = session_slot.borrow().clone().expect("session");
+        let turn_id = TurnId::new();
+        session.update(vcx, |vm, cx| {
+            vm.apply_event(BridgeEvent::Agent(AgentEvent::TurnStarted { turn_id }), cx);
+            vm.apply_event(
+                BridgeEvent::StreamBatch {
+                    turn_id,
+                    text_delta: "delta chunk".to_owned(),
+                    thinking_delta: String::new(),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            notify_count.get(),
+            0,
+            "ApprovalCardView must ignore unrelated streaming updates"
+        );
     }
 }
