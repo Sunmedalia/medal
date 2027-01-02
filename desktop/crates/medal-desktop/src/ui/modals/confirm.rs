@@ -5,7 +5,7 @@ use std::fmt;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    Styled as _, Window, div, px, relative,
 };
 use medal_protocol::{PolicyMode, SessionId};
 
@@ -74,12 +74,12 @@ pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
     match action {
         ConfirmAction::EnableYoloMode => ConfirmCopy {
             title: "Enable YOLO Mode?".to_owned(),
-            badge_label: "Security Warning",
-            description: "Disables tool approval prompts and turns off the OS process sandbox \
-                          for this session. Only hard-deny safety rules remain active."
+            badge_label: "Security",
+            description: "Bypasses tool approvals and disables the OS sandbox for this session. \
+                          Hard-deny rules stay active."
                 .to_owned(),
-            detail: Some("Policy mode -> Yolo (approvals bypassed, sandbox disabled)".to_owned()),
-            confirm_label: "Enable YOLO Mode".to_owned(),
+            detail: Some("Policy mode -> Yolo".to_owned()),
+            confirm_label: "Enable YOLO".to_owned(),
             tone: ConfirmTone::Danger,
         },
         ConfirmAction::DeleteSession { session_id, title } => {
@@ -91,10 +91,9 @@ pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
                 format!("{clean_title} ({short_id})")
             };
             ConfirmCopy {
-                title: "Delete Session Permanently?".to_owned(),
+                title: "Delete Session?".to_owned(),
                 badge_label: "Destructive",
-                description: "Permanently deletes this session log and its branch history from \
-                              disk. This action cannot be undone."
+                description: "Permanently deletes this session and its branch history from disk."
                     .to_owned(),
                 detail: Some(detail),
                 confirm_label: "Delete Session".to_owned(),
@@ -104,11 +103,10 @@ pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
         ConfirmAction::RestoreSingleFile {
             from_turn, path, ..
         } => ConfirmCopy {
-            title: "Restore File to Pre-Edit Snapshot?".to_owned(),
-            badge_label: "File Restore",
+            title: "Restore File?".to_owned(),
+            badge_label: "Restore",
             description: format!(
-                "Reverts tracked edits made since turn {from_turn} for this file. Any newer \
-                 working-tree changes in this file will be overwritten."
+                "Reverts tracked edits since turn {from_turn}. Newer changes to this file will be overwritten."
             ),
             detail: Some(path.clone()),
             confirm_label: "Restore File".to_owned(),
@@ -121,15 +119,14 @@ pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
             let plural = if *file_count == 1 { "" } else { "s" };
             ConfirmCopy {
                 title: format!("Restore All {file_count} Changed File{plural}?"),
-                badge_label: "Workspace Restore",
+                badge_label: "Restore",
                 description: format!(
-                    "Reverts all {file_count} tracked file{plural} modified since turn \
-                     {from_turn} back to their pre-edit snapshots."
+                    "Reverts all {file_count} tracked file{plural} edited since turn {from_turn} to pre-edit snapshots."
                 ),
                 detail: Some(format!(
                     "{file_count} tracked file{plural} from turn {from_turn}"
                 )),
-                confirm_label: "Restore All Files".to_owned(),
+                confirm_label: "Restore All".to_owned(),
                 tone: ConfirmTone::Danger,
             }
         }
@@ -142,23 +139,22 @@ pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
             };
             ConfirmCopy {
                 title: format!("Rewind to Turn {} & Restore Files?", point.turn_index),
-                badge_label: "Rewind + Restore",
-                description: "Branches the conversation back before this turn and restores \
-                              tracked workspace files edited from this turn onward."
-                    .to_owned(),
+                badge_label: "Rewind",
+                description:
+                    "Branches before this turn and restores tracked files edited from this turn onward."
+                        .to_owned(),
                 detail: Some(detail),
                 confirm_label: "Rewind & Restore".to_owned(),
                 tone: ConfirmTone::Warning,
             }
         }
         ConfirmAction::RemoveProviderAuth { provider_id } => ConfirmCopy {
-            title: format!("Remove Credentials for '{provider_id}'?"),
+            title: format!("Remove '{provider_id}' Credentials?"),
             badge_label: "Credentials",
-            description: "Deletes saved API key and gateway settings for this provider from \
-                          ~/.medal/auth.json and revokes live credentials."
+            description: "Deletes saved credentials for this provider from ~/.medal/auth.json."
                 .to_owned(),
             detail: Some(provider_id.clone()),
-            confirm_label: "Remove Credentials".to_owned(),
+            confirm_label: "Remove".to_owned(),
             tone: ConfirmTone::Danger,
         },
     }
@@ -271,49 +267,30 @@ impl ConfirmModal {
         div()
             .flex()
             .items_center()
-            .justify_between()
+            .justify_end()
             .gap(MedalTheme::space_2())
             .px(px(metrics::SPACE_5))
             .py(MedalTheme::space_3())
             .bg(theme.bg_sidebar)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(MedalTheme::space_1())
-                    .child(chrome::kbd_hint("Esc", theme))
-                    .child(
-                        div()
-                            .text_size(MedalTheme::text_xs())
-                            .text_color(theme.text_muted)
-                            .child("to cancel"),
-                    ),
+                chrome::button(
+                    "confirm-cancel-btn",
+                    "Cancel",
+                    ButtonVariant::Secondary,
+                    ButtonSize::Md,
+                    theme,
+                )
+                .on_click(cx.listener(|_this, _ev, _window, cx| Self::cancel(cx))),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(MedalTheme::space_2())
-                    .child(
-                        chrome::button(
-                            "confirm-cancel-btn",
-                            "Cancel",
-                            ButtonVariant::Secondary,
-                            ButtonSize::Md,
-                            theme,
-                        )
-                        .on_click(cx.listener(|_this, _ev, _window, cx| Self::cancel(cx))),
-                    )
-                    .child(
-                        chrome::button(
-                            "confirm-accept-btn",
-                            confirm_label,
-                            confirm_variant,
-                            ButtonSize::Md,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _ev, _window, cx| this.confirm(cx))),
-                    ),
+                chrome::button(
+                    "confirm-accept-btn",
+                    confirm_label,
+                    confirm_variant,
+                    ButtonSize::Md,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| this.confirm(cx))),
             )
     }
 }
@@ -371,8 +348,8 @@ impl Render for ConfirmModal {
             .on_key_down(cx.listener(|_this, event, window, cx| {
                 Self::on_key_down(event, window, cx);
             }))
-            .w(px(460.0))
-            .max_w(px(520.0))
+            .w(px(440.0))
+            .max_w(relative(0.92))
             .rounded(MedalTheme::radius_xl())
             .border_color(accent_border)
             .overflow_hidden()
@@ -390,6 +367,7 @@ impl Render for ConfirmModal {
                             .flex()
                             .items_center()
                             .gap(MedalTheme::space_2())
+                            .min_w_0()
                             .child(chrome::badge(
                                 copy.badge_label,
                                 copy.tone.badge_tone(),
@@ -400,6 +378,7 @@ impl Render for ConfirmModal {
                                     .text_size(MedalTheme::text_lg())
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
+                                    .truncate()
                                     .child(copy.title),
                             ),
                     )
@@ -502,9 +481,7 @@ mod tests {
             raw_input: "Add retry loop".to_owned(),
             timestamp_ms: 1_700_000_000_000,
         };
-        let rewind_action = ConfirmAction::RewindWithRestore {
-            point: point.clone(),
-        };
+        let rewind_action = ConfirmAction::RewindWithRestore { point };
         let rewind_copy = confirm_copy_for_action(&rewind_action);
         assert_eq!(rewind_copy.tone, ConfirmTone::Warning);
         assert!(rewind_copy.title.contains("Turn 5"));
@@ -556,12 +533,12 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        // Enter must NOT accidentally trigger YOLO mode
+        // Enter must NOT accidentally trigger YOLO mode.
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
         assert!(events.borrow().is_empty());
 
-        // Escape cancels cleanly
+        // Escape cancels cleanly without rendering any shortcut hint.
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
         assert!(matches!(
