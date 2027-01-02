@@ -19,8 +19,9 @@ pub(crate) mod tagged {
     use std::fmt;
 
     use serde::Deserialize;
-    use serde::de::{self, DeserializeSeed, Deserializer, IntoDeserializer, MapAccess, Visitor};
-    use serde_json::Value;
+    use serde::de::{
+        self, DeserializeSeed, Deserializer, IntoDeserializer, MapAccess, SeqAccess, Visitor,
+    };
 
     struct KeyStr<'de>(Cow<'de, str>);
 
@@ -52,14 +53,333 @@ pub(crate) mod tagged {
         }
     }
 
+    /// 仅在 tag 键未排在首字段时启用的保序缓冲内容，保留嵌套对象中的所有重复键，
+    /// 避免 `serde_json::Value`（`BTreeMap`）在回退路径静默覆盖重复字段。
+    enum BufferedContent {
+        Bool(bool),
+        I64(i64),
+        U64(u64),
+        F64(f64),
+        Char(char),
+        String(String),
+        Bytes(Vec<u8>),
+        None,
+        Some(Box<Self>),
+        Unit,
+        Seq(Vec<Self>),
+        Map(Vec<(Self, Self)>),
+    }
+
+    impl BufferedContent {
+        fn unexpected(&self) -> de::Unexpected<'_> {
+            match self {
+                Self::Bool(v) => de::Unexpected::Bool(*v),
+                Self::I64(v) => de::Unexpected::Signed(*v),
+                Self::U64(v) => de::Unexpected::Unsigned(*v),
+                Self::F64(v) => de::Unexpected::Float(*v),
+                Self::Char(v) => de::Unexpected::Char(*v),
+                Self::String(v) => de::Unexpected::Str(v),
+                Self::Bytes(v) => de::Unexpected::Bytes(v),
+                Self::None | Self::Unit => de::Unexpected::Unit,
+                Self::Some(_) => de::Unexpected::Option,
+                Self::Seq(_) => de::Unexpected::Seq,
+                Self::Map(_) => de::Unexpected::Map,
+            }
+        }
+    }
+
+    impl<'de> Deserialize<'de> for BufferedContent {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct BufferedVisitor;
+
+            impl<'de> Visitor<'de> for BufferedVisitor {
+                type Value = BufferedContent;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("any valid serde value")
+                }
+
+                fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(BufferedContent::Bool(v))
+                }
+
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(BufferedContent::I64(v))
+                }
+
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(BufferedContent::U64(v))
+                }
+
+                fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    Ok(BufferedContent::F64(v))
+                }
+
+                fn visit_char<E: de::Error>(self, v: char) -> Result<Self::Value, E> {
+                    Ok(BufferedContent::Char(v))
+                }
+
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(BufferedContent::String(v.to_owned()))
+                }
+
+                fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(BufferedContent::String(v))
+                }
+
+                fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    Ok(BufferedContent::Bytes(v.to_vec()))
+                }
+
+                fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                    Ok(BufferedContent::Bytes(v))
+                }
+
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(BufferedContent::Unit)
+                }
+
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(BufferedContent::None)
+                }
+
+                fn visit_some<D: Deserializer<'de>>(
+                    self,
+                    deserializer: D,
+                ) -> Result<Self::Value, D::Error> {
+                    BufferedContent::deserialize(deserializer)
+                        .map(|inner| BufferedContent::Some(Box::new(inner)))
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
+                    while let Some(item) = seq.next_element()? {
+                        items.push(item);
+                    }
+                    Ok(BufferedContent::Seq(items))
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0).min(64));
+                    while let Some(entry) = map.next_entry()? {
+                        entries.push(entry);
+                    }
+                    Ok(BufferedContent::Map(entries))
+                }
+            }
+
+            deserializer.deserialize_any(BufferedVisitor)
+        }
+    }
+
+    struct BufferedSeqAccess {
+        iter: std::vec::IntoIter<BufferedContent>,
+    }
+
+    impl<'de> SeqAccess<'de> for BufferedSeqAccess {
+        type Error = de::value::Error;
+
+        fn next_element_seed<T: DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, Self::Error> {
+            self.iter
+                .next()
+                .map(|elem| seed.deserialize(elem))
+                .transpose()
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            Some(self.iter.len())
+        }
+    }
+
+    struct BufferedMapAccess {
+        iter: std::vec::IntoIter<(BufferedContent, BufferedContent)>,
+        pending_value: Option<BufferedContent>,
+    }
+
+    impl<'de> MapAccess<'de> for BufferedMapAccess {
+        type Error = de::value::Error;
+
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            let Some((key, value)) = self.iter.next() else {
+                return Ok(None);
+            };
+            self.pending_value = Some(value);
+            seed.deserialize(key).map(Some)
+        }
+
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            let value = self
+                .pending_value
+                .take()
+                .ok_or_else(|| de::Error::custom("value is missing for buffered map entry"))?;
+            seed.deserialize(value)
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            Some(self.iter.len())
+        }
+    }
+
+    struct BufferedEnumAccess {
+        tag: BufferedContent,
+        value: BufferedContent,
+    }
+
+    impl<'de> de::EnumAccess<'de> for BufferedEnumAccess {
+        type Error = de::value::Error;
+        type Variant = BufferedVariantAccess;
+
+        fn variant_seed<V: DeserializeSeed<'de>>(
+            self,
+            seed: V,
+        ) -> Result<(V::Value, Self::Variant), Self::Error> {
+            let variant = seed.deserialize(self.tag)?;
+            Ok((variant, BufferedVariantAccess(self.value)))
+        }
+    }
+
+    struct BufferedVariantAccess(BufferedContent);
+
+    impl<'de> de::VariantAccess<'de> for BufferedVariantAccess {
+        type Error = de::value::Error;
+
+        fn unit_variant(self) -> Result<(), Self::Error> {
+            match self.0 {
+                BufferedContent::Unit | BufferedContent::None => Ok(()),
+                other => Err(de::Error::invalid_type(other.unexpected(), &"unit variant")),
+            }
+        }
+
+        fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+            self,
+            seed: T,
+        ) -> Result<T::Value, Self::Error> {
+            seed.deserialize(self.0)
+        }
+
+        fn tuple_variant<V: Visitor<'de>>(
+            self,
+            _len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0.deserialize_seq(visitor)
+        }
+
+        fn struct_variant<V: Visitor<'de>>(
+            self,
+            _fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0.deserialize_map(visitor)
+        }
+    }
+
+    impl<'de> Deserializer<'de> for BufferedContent {
+        type Error = de::value::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            match self {
+                Self::Bool(v) => visitor.visit_bool(v),
+                Self::I64(v) => visitor.visit_i64(v),
+                Self::U64(v) => visitor.visit_u64(v),
+                Self::F64(v) => visitor.visit_f64(v),
+                Self::Char(v) => visitor.visit_char(v),
+                Self::String(v) => visitor.visit_string(v),
+                Self::Bytes(v) => visitor.visit_byte_buf(v),
+                Self::None | Self::Unit => visitor.visit_unit(),
+                Self::Some(v) => visitor.visit_some(*v),
+                Self::Seq(v) => visitor.visit_seq(BufferedSeqAccess {
+                    iter: v.into_iter(),
+                }),
+                Self::Map(v) => visitor.visit_map(BufferedMapAccess {
+                    iter: v.into_iter(),
+                    pending_value: None,
+                }),
+            }
+        }
+
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            match self {
+                Self::None | Self::Unit => visitor.visit_none(),
+                Self::Some(v) => visitor.visit_some(*v),
+                other => visitor.visit_some(other),
+            }
+        }
+
+        fn deserialize_newtype_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_newtype_struct(self)
+        }
+
+        fn deserialize_unit_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            match self {
+                Self::Unit | Self::None => visitor.visit_unit(),
+                other => other.deserialize_any(visitor),
+            }
+        }
+
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            _variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            match self {
+                Self::String(s) => visitor.visit_enum(s.into_deserializer()),
+                Self::Map(mut entries) => {
+                    if entries.len() != 1 {
+                        return Err(de::Error::invalid_length(
+                            entries.len(),
+                            &"a map with a single enum variant entry",
+                        ));
+                    }
+                    let (tag, value) = entries.remove(0);
+                    visitor.visit_enum(BufferedEnumAccess { tag, value })
+                }
+                other => Err(de::Error::invalid_type(
+                    other.unexpected(),
+                    &"string or map",
+                )),
+            }
+        }
+
+        fn deserialize_ignored_any<V: Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_unit()
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf unit seq tuple tuple_struct map struct identifier
+        }
+    }
+
     struct ChainedMapAccess<A> {
-        buffered: std::vec::IntoIter<(String, Value)>,
-        pending_value: Option<Value>,
+        buffered: std::vec::IntoIter<(String, BufferedContent)>,
+        pending_value: Option<BufferedContent>,
         rest: A,
     }
 
     impl<A> ChainedMapAccess<A> {
-        fn new(buffered: Vec<(String, Value)>, rest: A) -> Self {
+        fn new(buffered: Vec<(String, BufferedContent)>, rest: A) -> Self {
             Self {
                 buffered: buffered.into_iter(),
                 pending_value: None,
@@ -123,7 +443,7 @@ pub(crate) mod tagged {
             let tag = map.next_value::<T::Tag>()?;
             return T::deserialize_variant(tag, &mut map);
         }
-        let first_val = map.next_value::<Value>()?;
+        let first_val = map.next_value::<BufferedContent>()?;
         let mut buffered = vec![(first_key.0.into_owned(), first_val)];
         while let Some(key) = map.next_key::<KeyStr<'de>>()? {
             if key.0.as_ref() == tag_key {
@@ -131,7 +451,7 @@ pub(crate) mod tagged {
                 let mut chained = ChainedMapAccess::new(buffered, map);
                 return T::deserialize_variant(tag, &mut chained);
             }
-            let val = map.next_value::<Value>()?;
+            let val = map.next_value::<BufferedContent>()?;
             buffered.push((key.0.into_owned(), val));
         }
         Err(de::Error::missing_field(tag_key))
@@ -1429,6 +1749,42 @@ mod tests {
                 "expected error for {bad_out}"
             );
         }
+
+        // Duplicate keys inside nested objects must be rejected on out-of-order fallback too
+        for bad_nested in [
+            r#"{
+                "media_type": "image/png",
+                "source": {"source_type": "base64", "data": "a", "data": "b"},
+                "type": "image"
+            }"#,
+            r#"{
+                "content": [{"type": "text", "text": "a", "text": "b"}],
+                "tool_use_id": "c1",
+                "type": "tool_result"
+            }"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ContentBlock>(bad_nested).is_err(),
+                "expected duplicate-key error for {bad_nested}"
+            );
+        }
+
+        // Out-of-order ToolUse with nested JSON object and EntryPayload with externally tagged enum
+        let reordered_tool_use = r#"{
+            "input": {"nested": [1, true, null, {"k": "v"}]},
+            "name": "read_file",
+            "id": "c42",
+            "type": "tool_use"
+        }"#;
+        let decoded_tool_use: ContentBlock = serde_json::from_str(reordered_tool_use).unwrap();
+        assert_eq!(
+            decoded_tool_use,
+            ContentBlock::ToolUse {
+                id: ToolCallId::new("c42").unwrap(),
+                name: "read_file".to_owned(),
+                input: serde_json::json!({"nested": [1, true, null, {"k": "v"}]}),
+            }
+        );
 
         // Truncated JSON preserves is_eof() in both tag-first and out-of-order inputs
         let eof_fast =

@@ -1093,5 +1093,65 @@ mod perf_bench {
             &ProjectionConfig::default(),
             "forked_before_compaction",
         );
+
+        // Malformed log with duplicate ToolCallId in one assistant turn preserves reference parity
+        let dup_id = ToolCallId::new("dup_call").unwrap();
+        let mut dup_state = SessionState::new(SessionId::new());
+        let dup_root = SessionEntry::new(
+            None,
+            1,
+            EntryPayload::SessionCreated {
+                model: "m".to_owned(),
+                provider: None,
+                system_prompt: "sys".to_owned(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        dup_state.apply(dup_root).unwrap();
+        let dup_turn = medal_protocol::TurnId::new();
+        let dup_assist = SessionEntry::new(
+            dup_state.head(),
+            2,
+            EntryPayload::AssistantMessage {
+                content: vec![
+                    ContentBlock::ToolUse {
+                        id: dup_id.clone(),
+                        name: "read".to_owned(),
+                        input: serde_json::json!({"path": "a"}),
+                    },
+                    ContentBlock::ToolUse {
+                        id: dup_id.clone(),
+                        name: "read".to_owned(),
+                        input: serde_json::json!({"path": "b"}),
+                    },
+                ],
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::default(),
+                turn_id: dup_turn,
+            },
+        );
+        dup_state.apply(dup_assist).unwrap();
+        let dup_results = SessionEntry::new(
+            dup_state.head(),
+            3,
+            EntryPayload::ToolResults {
+                results: vec![
+                    ContentBlock::tool_result_text(dup_id.clone(), "first", false),
+                    ContentBlock::tool_result_text(dup_id, "second", false),
+                ],
+                delegated_usage: TokenUsage::default(),
+                turn_id: dup_turn,
+            },
+        );
+        dup_state.apply(dup_results).unwrap();
+        assert_inspect_matches_reference(
+            &dup_state,
+            &tools,
+            &budget,
+            &ProjectionConfig::default(),
+            "duplicate_tool_call_id_parity",
+        );
     }
 }

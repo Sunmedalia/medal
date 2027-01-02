@@ -7,9 +7,8 @@ async fn drains_large_pipe_and_keeps_both_ends() {
     input[0] = b'A';
     input[3 * PIPE_LIMIT - 1] = b'Z';
     let output = spawn_pipe_reader(Some(std::io::Cursor::new(input)), false, None)
-        .task
-        .await
-        .unwrap();
+        .join()
+        .await;
     assert!(output.starts_with('A') && output.ends_with('Z'));
     assert!(output.contains("[pipe truncated: 2097152 bytes omitted]"));
     assert!(output.len() < PIPE_LIMIT + 100);
@@ -293,4 +292,18 @@ async fn clean_exit_does_not_signal_reaped_pgid_when_pipes_close_immediately() {
         }
         _ => panic!("expected clean completion"),
     }
+}
+
+#[tokio::test]
+async fn abort_and_snapshot_preserves_output_after_reader_eof_finalization() {
+    let handle = spawn_pipe_reader(
+        Some(std::io::Cursor::new(b"hello-after-eof".to_vec())),
+        false,
+        None,
+    );
+    while !handle.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(handle.snapshot(), "hello-after-eof");
+    assert_eq!(handle.abort_and_snapshot(), "hello-after-eof");
 }

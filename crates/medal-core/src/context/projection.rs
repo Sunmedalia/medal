@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use medal_protocol::{
     ContentBlock, EntryId, EntryPayload, Message, Role, SessionEntry, TodoItem, TodoStatus,
-    ToolCallId, ToolOutputBlock,
+    ToolCallId,
 };
 
 use crate::state::SessionState;
@@ -13,7 +13,7 @@ use crate::state::SessionState;
 use super::ProjectionConfig;
 use super::micro_compact::{
     MICRO_COMPACT_MIN_BYTES, find_active_prune_watermark, prune_tool_result_blocks,
-    record_tool_call_hints,
+    record_tool_call_hints, tool_output_payload_bytes,
 };
 use super::tokens::{HeuristicTokenEstimator, TokenEstimator};
 
@@ -301,6 +301,52 @@ pub(super) fn find_active_checkpoint_start<'a>(
     }
 }
 
+fn tool_results_have_unique_ids(results: &[ContentBlock]) -> bool {
+    if results.len() <= 1 {
+        return true;
+    }
+    if results.len() > 16 {
+        return false;
+    }
+    for (idx, block) in results.iter().enumerate() {
+        let ContentBlock::ToolResult {
+            tool_use_id: lhs, ..
+        } = block
+        else {
+            return false;
+        };
+        for other in &results[idx + 1..] {
+            let ContentBlock::ToolResult {
+                tool_use_id: rhs, ..
+            } = other
+            else {
+                return false;
+            };
+            if lhs == rhs {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn tool_call_ids_all_unique(ids: &[&ToolCallId]) -> bool {
+    if ids.len() <= 1 {
+        return true;
+    }
+    if ids.len() > 16 {
+        return false;
+    }
+    for (idx, lhs) in ids.iter().enumerate() {
+        for rhs in &ids[idx + 1..] {
+            if lhs == rhs {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // 旧版取消、进程意外退出或恰好在 ToolUse 处分叉时可能缺失或孤立结果。
 // 仅在投影视图中按紧邻 Assistant 的 ToolUse 顺序补齐/过滤，绝不重放工具或发送无主 Role::Tool。
 pub(super) fn append_tool_results(messages: &mut Vec<Message>, results: Vec<ContentBlock>) {
@@ -318,7 +364,7 @@ pub(super) fn append_tool_results(messages: &mut Vec<Message>, results: Vec<Cont
         return;
     }
 
-    // 常见路径：工具结果条数与顺序已严格匹配紧邻的 Assistant ToolUse，零 HashMap 直接移入。
+    // 常见路径：工具结果条数与顺序已严格匹配紧邻的 Assistant ToolUse（且 ID 无重复），零 HashMap 直接移入。
     if results.len() == expected_count {
         let mut expected_iter = previous.content.iter().filter_map(|block| match block {
             ContentBlock::ToolUse { id, .. } => Some(id),
@@ -331,7 +377,7 @@ pub(super) fn append_tool_results(messages: &mut Vec<Message>, results: Vec<Cont
                     if expected_iter.next().is_some_and(|exp| exp == tool_use_id)
             )
         });
-        if matches_in_order {
+        if matches_in_order && tool_results_have_unique_ids(&results) {
             messages.push(Message::tool_results(results));
             return;
         }
@@ -380,23 +426,6 @@ pub(super) struct HeuristicMessagesMetrics {
 const MISSING_TOOL_RESULT_TEXT: &str =
     "Tool result missing after interruption. Verify side effects before retrying.";
 
-fn tool_output_bytes(blocks: &[ToolOutputBlock]) -> usize {
-    blocks
-        .iter()
-        .map(|b| match b {
-            ToolOutputBlock::Text { text } => text.len(),
-            ToolOutputBlock::Image { source, .. } => source.approx_byte_len(),
-            ToolOutputBlock::Resource { text, source, .. } => {
-                text.as_deref().map_or(0, str::len)
-                    + source
-                        .as_ref()
-                        .map_or(0, medal_protocol::MediaSource::approx_byte_len)
-            }
-            _ => 0,
-        })
-        .sum()
-}
-
 fn estimate_tool_result_block_with_prune(
     block: &ContentBlock,
     prune: bool,
@@ -404,7 +433,7 @@ fn estimate_tool_result_block_with_prune(
 ) -> u64 {
     if prune
         && let ContentBlock::ToolResult { content, .. } = block
-        && tool_output_bytes(content) > MICRO_COMPACT_MIN_BYTES
+        && tool_output_payload_bytes(content) > MICRO_COMPACT_MIN_BYTES
     {
         let pruned = prune_tool_result_blocks(std::slice::from_ref(block), hints);
         return pruned
@@ -432,6 +461,7 @@ fn flush_heuristic_tool_results(
     let mut msg_tokens = 6u64;
     if let Some(results) = results {
         let matches_in_order = results.len() == pending_tool_use_ids.len()
+            && tool_call_ids_all_unique(pending_tool_use_ids)
             && results
                 .iter()
                 .zip(pending_tool_use_ids.iter())

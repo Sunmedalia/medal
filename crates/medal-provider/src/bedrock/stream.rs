@@ -110,15 +110,15 @@ const CRC32_TABLES: [[u32; 256]; 4] = {
 /// 纯安全 Rust IEEE 802.3 CRC32 计算（Slice-by-4 查表加速，用于 AWS EventStream prelude/message 帧校验）。
 pub(super) fn ieee_crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;
-    let mut chunks = data.chunks_exact(4);
-    for chunk in &mut chunks {
-        let word = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let (chunks, remainder) = data.as_chunks::<4>();
+    for &chunk in chunks {
+        let word = crc ^ u32::from_le_bytes(chunk);
         crc = CRC32_TABLES[3][(word & 0xFF) as usize]
             ^ CRC32_TABLES[2][((word >> 8) & 0xFF) as usize]
             ^ CRC32_TABLES[1][((word >> 16) & 0xFF) as usize]
             ^ CRC32_TABLES[0][(word >> 24) as usize];
     }
-    for &byte in chunks.remainder() {
+    for &byte in remainder {
         crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize];
     }
     !crc

@@ -111,9 +111,30 @@ fn bytes_to_string_lossy_owned(bytes: Vec<u8>) -> String {
     }
 }
 
+enum PipeBufferState {
+    Live(PipeBuffer),
+    Finalized(String),
+}
+
+impl PipeBufferState {
+    fn render_snapshot(&self) -> String {
+        match self {
+            Self::Live(buf) => buf.render_snapshot(),
+            Self::Finalized(out) => out.clone(),
+        }
+    }
+
+    fn take_or_snapshot(&mut self) -> String {
+        match self {
+            Self::Live(buf) => buf.render_snapshot(),
+            Self::Finalized(out) => std::mem::take(out),
+        }
+    }
+}
+
 pub(super) struct PipeReaderHandle {
-    pub(super) task: JoinHandle<String>,
-    buffer: Arc<Mutex<PipeBuffer>>,
+    pub(super) task: JoinHandle<()>,
+    buffer: Arc<Mutex<PipeBufferState>>,
 }
 
 impl PipeReaderHandle {
@@ -121,6 +142,7 @@ impl PipeReaderHandle {
         self.task.abort();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn snapshot(&self) -> String {
         self.buffer
             .lock()
@@ -128,9 +150,26 @@ impl PipeReaderHandle {
             .render_snapshot()
     }
 
+    /// 消费已由读任务就地定稿的输出（零拷贝）；若任务未完成/已 panic 则回退渲染当前缓冲内容。
+    pub(super) fn take_finalized(&mut self) -> String {
+        self.buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_or_snapshot()
+    }
+
     pub(super) fn abort_and_snapshot(self) -> String {
         self.task.abort();
-        self.snapshot()
+        self.buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_or_snapshot()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn join(mut self) -> String {
+        let _ = (&mut self.task).await;
+        self.take_finalized()
     }
 }
 
@@ -142,11 +181,11 @@ pub(super) fn spawn_pipe_reader<R>(
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let buffer = Arc::new(Mutex::new(PipeBuffer::new()));
+    let buffer = Arc::new(Mutex::new(PipeBufferState::Live(PipeBuffer::new())));
     let buf_clone = Arc::clone(&buffer);
     let task = tokio::spawn(async move {
         let Some(mut pipe) = maybe_pipe else {
-            return String::new();
+            return;
         };
         let mut chunk = [0_u8; 8192];
         let mut pending_utf8 = Vec::new();
@@ -160,7 +199,9 @@ where
             let mut guard = buf_clone
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.push(&chunk[..n]);
+            if let PipeBufferState::Live(buf) = &mut *guard {
+                buf.push(&chunk[..n]);
+            }
         }
         if let Some(cb) = &on_chunk
             && !pending_utf8.is_empty()
@@ -168,10 +209,13 @@ where
             let flushed = String::from_utf8_lossy(&pending_utf8);
             cb(is_stderr, &flushed);
         }
-        buf_clone
+        let mut guard = buf_clone
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take_snapshot()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let PipeBufferState::Live(buf) = &mut *guard {
+            let finalized = buf.take_snapshot();
+            *guard = PipeBufferState::Finalized(finalized);
+        }
     });
     PipeReaderHandle { task, buffer }
 }
@@ -294,8 +338,8 @@ fn trim_incomplete_utf8_suffix(buf: &mut Vec<u8>) {
 
 pub(super) async fn collect_reader_bounded(mut reader: PipeReaderHandle, wait: Duration) -> String {
     // 进程组已清理后管道写端应迅速关闭；若超时仍未关闭，保留已缓冲的部分输出而非丢弃返回空串
-    if let Ok(res) = tokio::time::timeout(wait, &mut reader.task).await {
-        res.unwrap_or_else(|_| reader.snapshot())
+    if tokio::time::timeout(wait, &mut reader.task).await.is_ok() {
+        reader.take_finalized()
     } else {
         reader.abort_and_snapshot()
     }
@@ -376,9 +420,8 @@ mod perf_tests {
                         std::hint::black_box(s.len());
                     })),
                 )
-                .task
-                .await
-                .unwrap();
+                .join()
+                .await;
                 acc = acc.wrapping_add(out.len());
             }
             std::hint::black_box(acc);

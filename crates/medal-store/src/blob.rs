@@ -331,9 +331,15 @@ pub(crate) fn verify_blob_file_matches(
     let mut buf = [0u8; 16 * 1024];
     let mut offset = 0usize;
     loop {
-        let n = file.read(&mut buf).map_err(|err| StoreError::Io {
-            message: format!("failed to read blob '{}': {err}", path.display()),
-        })?;
+        let n = match file.read(&mut buf) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(StoreError::Io {
+                    message: format!("failed to read blob '{}': {err}", path.display()),
+                });
+            }
+        };
         if n == 0 {
             break;
         }

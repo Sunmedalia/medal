@@ -804,13 +804,13 @@ mod tests {
             .unwrap();
         assert_eq!(evs.len(), 1);
         // Non-object delta ignored gracefully
-        assert!(
+        assert_eq!(
             ant.feed(
                 "content_block_delta",
                 r#"{"type":"content_block_delta","index":0,"delta":["unexpected"]}"#
             )
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+            [] as [medal_core::ModelStreamEvent; 0]
         );
 
         let mut oai = crate::openai::OpenAiSseParser::default();
@@ -838,30 +838,30 @@ mod tests {
             .unwrap();
         assert_eq!(evs.len(), 1);
         // Non-string delta ignored gracefully
-        assert!(
+        assert_eq!(
             resp.feed(
                 "response.output_text.delta",
                 r#"{"type":"response.output_text.delta","delta":{"nested":true}}"#
             )
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+            [] as [medal_core::ModelStreamEvent; 0]
         );
         // Non-array summary & content tolerated like Value::as_array()
-        assert!(
+        assert_eq!(
             resp.feed(
                 "response.output_item.done",
                 r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","status":"completed","summary":"plain-text-quirk"}}"#
             )
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+            [] as [medal_core::ModelStreamEvent; 0]
         );
-        assert!(
+        assert_eq!(
             resp.feed(
                 "response.output_item.done",
                 r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","status":"completed","content":"plain-text-quirk"}}"#
             )
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+            [] as [medal_core::ModelStreamEvent; 0]
         );
     }
 }

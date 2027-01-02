@@ -145,13 +145,12 @@ impl AnthropicSseParser {
             return Ok(());
         }
 
-        let LenientMap(Some(payload)): LenientMap<AnthropicSsePayload<'_>> =
-            serde_json::from_str(trimmed).map_err(|err| ProviderError::StreamCorrupted {
+        let payload = serde_json::from_str::<LenientMap<AnthropicSsePayload<'_>>>(trimmed)
+            .map_err(|err| ProviderError::StreamCorrupted {
                 message: format!("invalid Anthropic SSE JSON on '{event_name}': {err}"),
             })?
-        else {
-            return Ok(());
-        };
+            .0
+            .unwrap_or_default();
 
         // 兼容省略 `event:` 行或统一发送 `event: message` 的网关/代理：回退读取 `payload["type"]`。
         let effective_event = if event_name.is_empty() || event_name == "message" {
@@ -412,5 +411,25 @@ fn map_stop_reason(raw: &str) -> StopReason {
         "refusal" => StopReason::Refusal,
         "pause_turn" => StopReason::PauseTurn,
         _ => StopReason::EndTurn,
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn non_object_sse_payload_still_dispatches_error_and_message_stop() {
+        let mut parser = AnthropicSseParser::default();
+        assert!(parser.feed("error", "\"overloaded\"").is_err());
+        assert!(parser.feed("error", "null").is_err());
+
+        let events = parser.feed("message_stop", "null").unwrap();
+        assert_eq!(
+            events,
+            vec![ModelStreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+            }]
+        );
     }
 }

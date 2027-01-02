@@ -46,15 +46,8 @@ pub fn load_merged_catalog(cache_path: &Path) -> ModelCatalog {
     load_catalog_with_diagnostic(cache_path).0
 }
 
-/// 复用同一次读取与解析的结果供启动诊断和模型解析使用（按内容长度与 SHA-256 缓存解析结果，避免热重载重复反序列化大 JSON）。
-pub fn load_catalog_with_diagnostic(cache_path: &Path) -> (ModelCatalog, Option<String>) {
-    let raw = match std::fs::read_to_string(cache_path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return (ModelCatalog::builtin(), None);
-        }
-        Err(err) => return (ModelCatalog::builtin(), Some(err.to_string())),
-    };
+/// 按内容长度与 SHA-256 缓存 `models.dev.json` 解析结果；仅在首次解析损坏文件时输出告警日志。
+fn parse_and_cache_catalog(cache_path: &Path, raw: &str) -> Result<ModelCatalog, String> {
     let byte_len = raw.len();
     let sha256 = medal_store::sha256_hex(raw.as_bytes());
 
@@ -63,13 +56,10 @@ pub fn load_catalog_with_diagnostic(cache_path: &Path) -> (ModelCatalog, Option<
         && cached.byte_len == byte_len
         && cached.sha256 == sha256
     {
-        return match &cached.result {
-            Ok(merged) => (merged.clone(), None),
-            Err(err_msg) => (ModelCatalog::builtin(), Some(err_msg.clone())),
-        };
+        return cached.result.clone();
     }
 
-    match ModelCatalog::from_models_dev_json(&raw) {
+    match ModelCatalog::from_models_dev_json(raw) {
         Ok(overlay) => {
             let mut catalog = ModelCatalog::builtin();
             catalog.merge_overlay(overlay);
@@ -80,7 +70,7 @@ pub fn load_catalog_with_diagnostic(cache_path: &Path) -> (ModelCatalog, Option<
                     result: Ok(catalog.clone()),
                 });
             }
-            (catalog, None)
+            Ok(catalog)
         }
         Err(err) => {
             let err_msg = err.to_string();
@@ -96,8 +86,23 @@ pub fn load_catalog_with_diagnostic(cache_path: &Path) -> (ModelCatalog, Option<
                     result: Err(err_msg.clone()),
                 });
             }
-            (ModelCatalog::builtin(), Some(err_msg))
+            Err(err_msg)
         }
+    }
+}
+
+/// 复用同一次读取与解析的结果供启动诊断和模型解析使用（按内容长度与 SHA-256 缓存解析结果，避免热重载重复反序列化大 JSON）。
+pub fn load_catalog_with_diagnostic(cache_path: &Path) -> (ModelCatalog, Option<String>) {
+    let raw = match std::fs::read_to_string(cache_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (ModelCatalog::builtin(), None);
+        }
+        Err(err) => return (ModelCatalog::builtin(), Some(err.to_string())),
+    };
+    match parse_and_cache_catalog(cache_path, &raw) {
+        Ok(catalog) => (catalog, None),
+        Err(err_msg) => (ModelCatalog::builtin(), Some(err_msg)),
     }
 }
 
@@ -107,42 +112,7 @@ pub(crate) fn validate_cached_catalog(cache_path: &Path) -> Option<String> {
         Ok(raw) => raw,
         Err(err) => return Some(err.to_string()),
     };
-    let byte_len = raw.len();
-    let sha256 = medal_store::sha256_hex(raw.as_bytes());
-
-    if let Ok(guard) = parse_cache().lock()
-        && let Some(cached) = guard.as_ref()
-        && cached.byte_len == byte_len
-        && cached.sha256 == sha256
-    {
-        return cached.result.as_ref().err().cloned();
-    }
-
-    match ModelCatalog::from_models_dev_json(&raw) {
-        Ok(overlay) => {
-            let mut catalog = ModelCatalog::builtin();
-            catalog.merge_overlay(overlay);
-            if let Ok(mut guard) = parse_cache().lock() {
-                *guard = Some(CachedCatalogParse {
-                    byte_len,
-                    sha256,
-                    result: Ok(catalog),
-                });
-            }
-            None
-        }
-        Err(err) => {
-            let err_msg = err.to_string();
-            if let Ok(mut guard) = parse_cache().lock() {
-                *guard = Some(CachedCatalogParse {
-                    byte_len,
-                    sha256,
-                    result: Err(err_msg.clone()),
-                });
-            }
-            Some(err_msg)
-        }
-    }
+    parse_and_cache_catalog(cache_path, &raw).err()
 }
 
 /// 显式从 `https://models.dev/api.json` 拉取最新目录，校验合法后通过临时文件原子落盘。

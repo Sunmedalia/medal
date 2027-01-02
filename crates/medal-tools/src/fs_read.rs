@@ -700,11 +700,7 @@ mod perf_tests {
         assert_eq!(chunk, b"hello\nworld\n");
         let len = chunk.len();
         reader.consume(len);
-        assert!(
-            fill_buf_retry_eintr(&mut reader, "test.txt")
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(fill_buf_retry_eintr(&mut reader, "test.txt").unwrap(), b"");
     }
 
     struct ReadBenchSandbox {
@@ -798,7 +794,7 @@ mod perf_tests {
                     )
                     .await
                     .unwrap();
-                assert!(!out.content.is_empty());
+                assert_ne!(out.content, [] as [medal_protocol::ToolOutputBlock; 0]);
             }
             small_200.push(t.elapsed().as_secs_f64() * 1000.0);
 
@@ -816,7 +812,7 @@ mod perf_tests {
                     )
                     .await
                     .unwrap();
-                assert!(!out.content.is_empty());
+                assert_ne!(out.content, [] as [medal_protocol::ToolOutputBlock; 0]);
             }
             large_head_50.push(t.elapsed().as_secs_f64() * 1000.0);
 
@@ -834,7 +830,7 @@ mod perf_tests {
                     )
                     .await
                     .unwrap();
-                assert!(!out.content.is_empty());
+                assert_ne!(out.content, [] as [medal_protocol::ToolOutputBlock; 0]);
             }
             large_mid_50.push(t.elapsed().as_secs_f64() * 1000.0);
         }

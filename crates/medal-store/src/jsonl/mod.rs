@@ -21,7 +21,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use medal_core::{SessionStore, SessionWriteLock, StoreError};
@@ -35,8 +35,9 @@ use self::codec::{
     load_entries_blocking, load_session_meta_blocking, scan_session_dir,
 };
 use self::lock::{
-    LockMatch, acquire_session_write_lock_blocking, acquire_unleased_append_guard_blocking,
-    canonical_lock_path, match_session_write_lock, verify_deferred_lock_path,
+    acquire_session_write_lock_blocking, acquire_unleased_append_guard_blocking,
+    canonical_lock_path, extract_write_lock_path, lock_path_from_write_lock,
+    verify_write_lock_path,
 };
 use crate::blob::{DEFAULT_BLOB_OFFLOAD_THRESHOLD_BYTES, FileBlobStore};
 use crate::index::{
@@ -53,7 +54,6 @@ const DIRECT_SERIALIZE_MAX_ESTIMATED_BYTES: usize = 16 * 1024;
 #[derive(Debug)]
 pub struct JsonlSessionStore {
     root_dir: PathBuf,
-    canonical_root: Arc<OnceLock<PathBuf>>,
     recover_truncated_tail: bool,
     blob_store: Option<FileBlobStore>,
     session_locks: Mutex<HashMap<SessionId, Weak<Mutex<()>>>>,
@@ -68,7 +68,6 @@ impl JsonlSessionStore {
     pub fn new(root_dir: impl Into<PathBuf>) -> Self {
         Self {
             root_dir: root_dir.into(),
-            canonical_root: Arc::new(OnceLock::new()),
             recover_truncated_tail: true,
             blob_store: None,
             session_locks: Mutex::new(HashMap::new()),
@@ -180,12 +179,11 @@ impl JsonlSessionStore {
         &self,
         session_id: &SessionId,
         entry: &SessionEntry,
-        lock_match: LockMatch,
+        guard_lock_path: Option<PathBuf>,
     ) -> Result<(), StoreError> {
         let session_lock = self.lock_for(*session_id).await;
         let session_guard = session_lock.lock_owned().await;
         let index = Arc::clone(&self.index);
-        let canonical_root = Arc::clone(&self.canonical_root);
 
         let root_dir = self.root_dir.clone();
         let path = self.session_file_path(session_id);
@@ -215,21 +213,13 @@ impl JsonlSessionStore {
         tokio::task::spawn_blocking(move || {
             // 即使等待方被取消，也要将会话锁持有到真正完成写入。
             let _guard = session_guard;
-            let caller_holds_write_lock = match &lock_match {
-                LockMatch::Matched => true,
-                LockMatch::Unmatched => false,
-                LockMatch::Deferred(guard_path) => {
-                    verify_deferred_lock_path(guard_path, &canonical_root, &root_dir, sid)
-                }
-            };
+            let caller_holds_write_lock = guard_lock_path
+                .as_deref()
+                .is_some_and(|guard_path| verify_write_lock_path(guard_path, &root_dir, sid));
             let _shared_lease = if caller_holds_write_lock {
                 None
             } else {
-                Some(acquire_unleased_append_guard_blocking(
-                    &canonical_root,
-                    &root_dir,
-                    sid,
-                )?)
+                Some(acquire_unleased_append_guard_blocking(&root_dir, sid)?)
             };
 
             let (serialized, update) = finalize_prepared_append(sid, prepared)?;
@@ -417,16 +407,13 @@ impl SessionStore for JsonlSessionStore {
         &self,
         session_id: &SessionId,
     ) -> Result<SessionWriteLock, StoreError> {
-        let canonical_root = Arc::clone(&self.canonical_root);
         let root_dir = self.root_dir.clone();
         let sid = *session_id;
-        tokio::task::spawn_blocking(move || {
-            acquire_session_write_lock_blocking(&canonical_root, &root_dir, sid)
-        })
-        .await
-        .map_err(|err| StoreError::Io {
-            message: format!("blocking lock task failed for session '{session_id}': {err}"),
-        })?
+        tokio::task::spawn_blocking(move || acquire_session_write_lock_blocking(&root_dir, sid))
+            .await
+            .map_err(|err| StoreError::Io {
+                message: format!("blocking lock task failed for session '{session_id}': {err}"),
+            })?
     }
 
     async fn append_locked(
@@ -435,13 +422,12 @@ impl SessionStore for JsonlSessionStore {
         entry: &SessionEntry,
     ) -> Result<(), StoreError> {
         let session_id = lock.session_id();
-        let lock_match = match_session_write_lock(lock, &self.canonical_root, session_id);
-        self.append_inner(&session_id, entry, lock_match).await
+        let guard_lock_path = extract_write_lock_path(lock, session_id);
+        self.append_inner(&session_id, entry, guard_lock_path).await
     }
 
     async fn append(&self, session_id: &SessionId, entry: &SessionEntry) -> Result<(), StoreError> {
-        self.append_inner(session_id, entry, LockMatch::Unmatched)
-            .await
+        self.append_inner(session_id, entry, None).await
     }
 
     async fn delete_session(&self, session_id: &SessionId) -> Result<(), StoreError> {
@@ -453,14 +439,14 @@ impl SessionStore for JsonlSessionStore {
         let write_lock = self.acquire_write_lock(session_id).await?;
         let session_lock = self.lock_for(*session_id).await;
         let session_guard = session_lock.lock_owned().await;
-        let canonical_root = Arc::clone(&self.canonical_root);
         let root_dir = self.root_dir.clone();
         let sid = *session_id;
         let index = Arc::clone(&self.index);
 
         tokio::task::spawn_blocking(move || {
             let _guard = session_guard;
-            let lock_path = canonical_lock_path(&canonical_root, &root_dir, &sid);
+            let lock_path = lock_path_from_write_lock(&write_lock)
+                .unwrap_or_else(|| canonical_lock_path(&root_dir, &sid));
             let remove_res = std::fs::remove_file(&path);
             let result = match remove_res {
                 Ok(()) => {

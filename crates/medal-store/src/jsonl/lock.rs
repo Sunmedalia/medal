@@ -7,7 +7,7 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 use medal_core::{SessionWriteGuard, SessionWriteLock, StoreError};
 use medal_protocol::SessionId;
@@ -19,23 +19,24 @@ pub(super) fn session_lock_file_name(session_id: &SessionId) -> String {
     format!(".{session_id}.lock")
 }
 
-/// 解析并缓存规范化的 `root_dir`（仅在 `canonicalize` 成功时写入 `OnceLock`，避免缓存未创建的非规范路径）。
-pub(super) fn resolve_canonical_root(cache: &OnceLock<PathBuf>, root_dir: &Path) -> PathBuf {
-    if let Some(cached) = cache.get() {
-        return cached.clone();
-    }
-    match std::fs::canonicalize(root_dir) {
-        Ok(canon) => cache.get_or_init(|| canon).clone(),
-        Err(_) => root_dir.to_path_buf(),
-    }
+pub(super) fn canonical_lock_path(root_dir: &Path, session_id: &SessionId) -> PathBuf {
+    let dir = std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+    dir.join(session_lock_file_name(session_id))
 }
 
-pub(super) fn canonical_lock_path(
-    cache: &OnceLock<PathBuf>,
-    root_dir: &Path,
-    session_id: &SessionId,
-) -> PathBuf {
-    resolve_canonical_root(cache, root_dir).join(session_lock_file_name(session_id))
+/// 实时规范化 `root_dir`（目录已存在时跳过 `create_dir_all`，仅在缺失时按需创建），
+/// 避免长期缓存旧路径导致符号链接重定向或工作目录切换后出现锁脑裂 / 永久 ENOENT。
+fn ensure_canonical_root(root_dir: &Path) -> Result<PathBuf, StoreError> {
+    if let Ok(canon) = std::fs::canonicalize(root_dir) {
+        return Ok(canon);
+    }
+    std::fs::create_dir_all(root_dir).map_err(|err| StoreError::Io {
+        message: format!(
+            "failed to create session directory '{}': {err}",
+            root_dir.display()
+        ),
+    })?;
+    Ok(std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf()))
 }
 
 #[derive(Debug)]
@@ -116,10 +117,11 @@ fn open_lock_file_ensuring_dir(root_dir: &Path, lock_path: &Path) -> Result<File
     {
         Ok(file) => Ok(file),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(root_dir).map_err(|dir_err| StoreError::Io {
+            let parent = lock_path.parent().unwrap_or(root_dir);
+            std::fs::create_dir_all(parent).map_err(|dir_err| StoreError::Io {
                 message: format!(
                     "failed to create session directory '{}': {dir_err}",
-                    root_dir.display()
+                    parent.display()
                 ),
             })?;
             open_lock_file(lock_path)
@@ -165,6 +167,7 @@ fn try_flock_nonblocking(
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 fn try_flock_nonblocking(
     _file: &File,
     _exclusive: bool,
@@ -175,20 +178,10 @@ fn try_flock_nonblocking(
 }
 
 pub(super) fn acquire_session_write_lock_blocking(
-    canonical_root: &OnceLock<PathBuf>,
     root_dir: &Path,
     session_id: SessionId,
 ) -> Result<SessionWriteLock, StoreError> {
-    if canonical_root.get().is_none() {
-        std::fs::create_dir_all(root_dir).map_err(|err| StoreError::Io {
-            message: format!(
-                "failed to create session directory '{}': {err}",
-                root_dir.display()
-            ),
-        })?;
-    }
-
-    let lock_path = canonical_lock_path(canonical_root, root_dir, &session_id);
+    let lock_path = ensure_canonical_root(root_dir)?.join(session_lock_file_name(&session_id));
     {
         let mut active = ACTIVE_SESSION_LOCKS
             .lock()
@@ -228,20 +221,10 @@ pub(super) fn acquire_session_write_lock_blocking(
 }
 
 pub(super) fn acquire_unleased_append_guard_blocking(
-    canonical_root: &OnceLock<PathBuf>,
     root_dir: &Path,
     session_id: SessionId,
 ) -> Result<SharedAppendLease, StoreError> {
-    if canonical_root.get().is_none() {
-        std::fs::create_dir_all(root_dir).map_err(|err| StoreError::Io {
-            message: format!(
-                "failed to create session directory '{}': {err}",
-                root_dir.display()
-            ),
-        })?;
-    }
-
-    let lock_path = canonical_lock_path(canonical_root, root_dir, &session_id);
+    let lock_path = ensure_canonical_root(root_dir)?.join(session_lock_file_name(&session_id));
     {
         let active = ACTIVE_SESSION_LOCKS
             .lock()
@@ -256,43 +239,26 @@ pub(super) fn acquire_unleased_append_guard_blocking(
     Ok(SharedAppendLease { file: Some(file) })
 }
 
-/// 异步路径零系统调用校验写锁归属：
-/// - `Matched`：已确认属于当前存储与会话；
-/// - `Unmatched`：不匹配；
-/// - `Deferred(guard_lock_path)`：当前存储尚未缓存规范根目录，延后到阻塞线程池校验。
-pub(super) enum LockMatch {
-    Matched,
-    Unmatched,
-    Deferred(PathBuf),
+pub(super) fn lock_path_from_write_lock(lock: &SessionWriteLock) -> Option<PathBuf> {
+    lock.downcast_guard::<JsonlSessionWriteGuard>()
+        .map(|guard| guard.lock_path().to_path_buf())
 }
 
-pub(super) fn match_session_write_lock(
+/// 在异步路径零系统调用提取写锁对应的锁文件路径，把文件系统规范化比对延后到阻塞线程池执行。
+pub(super) fn extract_write_lock_path(
     lock: &SessionWriteLock,
-    canonical_root: &OnceLock<PathBuf>,
     session_id: SessionId,
-) -> LockMatch {
+) -> Option<PathBuf> {
     if lock.session_id() != session_id {
-        return LockMatch::Unmatched;
+        return None;
     }
-    let Some(guard) = lock.downcast_guard::<JsonlSessionWriteGuard>() else {
-        return LockMatch::Unmatched;
-    };
-    if let Some(root) = canonical_root.get() {
-        if guard.lock_path().parent() == Some(root.as_path()) {
-            LockMatch::Matched
-        } else {
-            LockMatch::Unmatched
-        }
-    } else {
-        LockMatch::Deferred(guard.lock_path().to_path_buf())
-    }
+    lock_path_from_write_lock(lock)
 }
 
-pub(super) fn verify_deferred_lock_path(
+pub(super) fn verify_write_lock_path(
     guard_lock_path: &Path,
-    canonical_root: &OnceLock<PathBuf>,
     root_dir: &Path,
     session_id: SessionId,
 ) -> bool {
-    guard_lock_path == canonical_lock_path(canonical_root, root_dir, &session_id)
+    guard_lock_path == canonical_lock_path(root_dir, &session_id)
 }

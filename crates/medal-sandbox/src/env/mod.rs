@@ -339,6 +339,7 @@ pub(crate) fn collect_scrubbed_env_and_unset_keys_for_network(
 
 /// 纯函数：基于给定的宿主环境键值集合构造脱敏后的子进程环境表（供 `Command::env_clear().envs(...)` 使用，
 /// 避免把敏感环境值拼进 `bwrap --setenv` CLI 参数而泄露到 `/proc/<pid>/cmdline`）。
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn build_scrubbed_env_from_iter(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     policy: &SandboxEnvPolicy,
@@ -366,6 +367,7 @@ pub(crate) fn build_scrubbed_env_from_iter(
 }
 
 /// 清空 `cmd` 继承环境并仅注入经脱敏后的宿主环境与 `explicit_env`。
+#[cfg(target_os = "macos")]
 pub(crate) fn apply_scrubbed_env_clear_for_network(
     cmd: &mut tokio::process::Command,
     policy: &SandboxEnvPolicy,

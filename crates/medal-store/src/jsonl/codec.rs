@@ -450,6 +450,7 @@ fn is_hyphenated_uuid_shape(stem: &str) -> bool {
     b.len() == 36 && b[8] == b'-' && b[13] == b'-' && b[18] == b'-' && b[23] == b'-'
 }
 
+#[cfg(unix)]
 fn materialize_slots(view: &IndexView, slots: &[IndexSlot]) -> Vec<DiscoveredSessionFile> {
     let mut out = Vec::with_capacity(slots.len());
     for &slot in slots {
@@ -470,6 +471,7 @@ fn materialize_slots(view: &IndexView, slots: &[IndexSlot]) -> Vec<DiscoveredSes
     out
 }
 
+#[cfg(unix)]
 fn warm_slot_matches(
     view: &IndexView,
     name: &str,
@@ -750,6 +752,7 @@ fn scan_session_dir_unix_cold(
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::too_many_lines)]
 pub(super) fn scan_session_dir(
     root_dir: &Path,
     prefix: Option<&str>,
@@ -847,33 +850,40 @@ pub(super) fn scan_session_dir(
         }));
     }
     let index = load_cached_index(root_dir, index_cache);
-    if let LoadedIndex::Cached(view) = index
-        && (prefix.is_some() || (!has_non_canonical_key && discovered.len() == view.total_keys()))
-    {
-        let mut slots = Vec::with_capacity(discovered.len());
-        let mut all_hit = true;
-        for file in &discovered {
-            let Some((slot, entry)) = view.lookup_slot(&file.key) else {
-                all_hit = false;
-                break;
-            };
-            if entry.stamp() != file.stamp
-                || (!entry.invalid && !entry.meta.as_ref().is_some_and(|m| m.id == file.session_id))
+    match index {
+        LoadedIndex::Cached(view) => {
+            if prefix.is_some() || (!has_non_canonical_key && discovered.len() == view.total_keys())
             {
-                all_hit = false;
-                break;
+                let mut slots = Vec::with_capacity(discovered.len());
+                let mut all_hit = true;
+                for file in &discovered {
+                    let Some((slot, entry)) = view.lookup_slot(&file.key) else {
+                        all_hit = false;
+                        break;
+                    };
+                    if entry.stamp() != file.stamp
+                        || (!entry.invalid
+                            && entry.meta.as_ref().is_none_or(|m| m.id != file.session_id))
+                    {
+                        all_hit = false;
+                        break;
+                    }
+                    slots.push(slot);
+                }
+                if all_hit {
+                    return Ok(Some(ScanOutcome::WarmHit { view, slots }));
+                }
             }
-            slots.push(slot);
+            Ok(Some(ScanOutcome::NeedsResolve {
+                discovered,
+                index: LoadedIndex::Cached(view),
+            }))
         }
-        if all_hit {
-            return Ok(Some(ScanOutcome::WarmHit { view, slots }));
-        }
-        return Ok(Some(ScanOutcome::NeedsResolve {
+        other @ LoadedIndex::Uncached(..) => Ok(Some(ScanOutcome::NeedsResolve {
             discovered,
-            index: LoadedIndex::Cached(view),
-        }));
+            index: other,
+        })),
     }
-    Ok(Some(ScanOutcome::NeedsResolve { discovered, index }))
 }
 
 /// 末尾含 `\0` 字节块的分类结果。
@@ -1018,21 +1028,27 @@ fn find_newline(bytes: &[u8]) -> Option<usize> {
     const NL_MASK: u64 = 0x0a0a_0a0a_0a0a_0a0a;
 
     #[inline]
-    fn word_nl_mask(chunk: &[u8]) -> u64 {
-        let word = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    fn word_nl_mask(chunk: [u8; 8]) -> u64 {
+        let word = u64::from_le_bytes(chunk);
         let x = word ^ NL_MASK;
         x.wrapping_sub(ONES) & !x & HIGHS
     }
 
     let mut offset = 0usize;
-    let mut chunks32 = bytes.chunks_exact(32);
-    for block in &mut chunks32 {
-        let m0 = word_nl_mask(&block[0..8]);
-        let m1 = word_nl_mask(&block[8..16]);
-        let m2 = word_nl_mask(&block[16..24]);
-        let m3 = word_nl_mask(&block[24..32]);
+    let (chunks32, rem32) = bytes.as_chunks::<32>();
+    for block in chunks32 {
+        let m0 = word_nl_mask([
+            block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+        ]);
+        let m1 = word_nl_mask([
+            block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
+        ]);
+        let m2 = word_nl_mask([
+            block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
+        ]);
+        let m3 = word_nl_mask([
+            block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
+        ]);
         if (m0 | m1 | m2 | m3) != 0 {
             if m0 != 0 {
                 return Some(offset + ((m0.trailing_zeros() as usize) >> 3));
@@ -1047,17 +1063,15 @@ fn find_newline(bytes: &[u8]) -> Option<usize> {
         }
         offset += 32;
     }
-    let mut chunks8 = chunks32.remainder().chunks_exact(8);
-    for chunk in &mut chunks8 {
+    let (chunks8, rem8) = rem32.as_chunks::<8>();
+    for &chunk in chunks8 {
         let m = word_nl_mask(chunk);
         if m != 0 {
             return Some(offset + ((m.trailing_zeros() as usize) >> 3));
         }
         offset += 8;
     }
-    chunks8
-        .remainder()
-        .iter()
+    rem8.iter()
         .position(|&b| b == b'\n')
         .map(|pos| offset + pos)
 }

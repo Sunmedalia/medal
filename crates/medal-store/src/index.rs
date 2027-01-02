@@ -67,9 +67,8 @@ impl FileStamp {
     #[allow(clippy::useless_conversion)]
     pub(crate) fn from_unix_stat(st: &rustix::fs::Stat) -> Self {
         let st_mtime = i64::from(st.st_mtime);
-        let st_mtime_nsec = i64::from(st.st_mtime_nsec);
         let size = u64::try_from(st.st_size).unwrap_or(0);
-        let nsec = u32::try_from(st_mtime_nsec).unwrap_or(0);
+        let nsec = u32::try_from(st.st_mtime_nsec).unwrap_or(0);
         let (mtime_secs, mtime_nanos) = if st_mtime < 0 && nsec > 0 {
             (
                 st_mtime.saturating_add(1),
@@ -306,6 +305,7 @@ impl IndexView {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn get_slot_with_key(&self, slot: IndexSlot) -> Option<(&str, &IndexedSession)> {
         match slot {
             IndexSlot::Snapshot(idx) => self

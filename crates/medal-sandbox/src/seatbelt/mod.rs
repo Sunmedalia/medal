@@ -13,7 +13,9 @@ mod profile;
 mod tests;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(any(target_os = "macos", test))]
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use medal_core::{
@@ -127,6 +129,7 @@ impl Default for SeatbeltConfig {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug)]
 struct CachedSeatbeltProfile {
     spec: SeatbeltProfileSpec,
@@ -134,6 +137,7 @@ struct CachedSeatbeltProfile {
     param_args: Vec<String>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Default)]
 struct SeatbeltProfileCache {
     no_network: OnceLock<CachedSeatbeltProfile>,
@@ -145,6 +149,7 @@ struct SeatbeltProfileCache {
 pub struct SeatbeltSandbox {
     guard: WorkspacePathGuard,
     config: SeatbeltConfig,
+    #[cfg(any(target_os = "macos", test))]
     profile_cache: Arc<SeatbeltProfileCache>,
 }
 
@@ -375,6 +380,7 @@ impl SeatbeltSandbox {
         Ok(Self {
             guard,
             config,
+            #[cfg(any(target_os = "macos", test))]
             profile_cache: Arc::new(SeatbeltProfileCache::default()),
         })
     }

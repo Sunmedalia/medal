@@ -236,13 +236,12 @@ impl OpenAiResponsesSseParser {
             return Ok(());
         }
 
-        let LenientMap(Some(payload)): LenientMap<ResponsesSsePayload<'_>> =
-            serde_json::from_str(trimmed).map_err(|err| ProviderError::StreamCorrupted {
+        let payload = serde_json::from_str::<LenientMap<ResponsesSsePayload<'_>>>(trimmed)
+            .map_err(|err| ProviderError::StreamCorrupted {
                 message: format!("invalid OpenAI Responses SSE JSON on '{event_name}': {err}"),
             })?
-        else {
-            return Ok(());
-        };
+            .0
+            .unwrap_or_default();
 
         // 兼容省略 `event:` 行或统一使用 `event: message` 的网关/代理：回退读取 `payload["type"]`。
         let kind = if event_name.is_empty() || event_name == "message" {
@@ -866,4 +865,24 @@ fn parse_responses_error(payload: ResponsesSsePayload<'_>) -> ProviderError {
         .unwrap_or_else(|| "OpenAI Responses stream error".to_owned());
 
     classify_stream_error(err_type, code, status, message)
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn non_object_sse_payload_still_dispatches_failed_and_completed() {
+        let mut parser = OpenAiResponsesSseParser::default();
+        assert!(parser.feed("response.failed", "\"internal\"").is_err());
+        assert!(parser.feed("error", "null").is_err());
+
+        let events = parser.feed("response.completed", "null").unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [ModelStreamEvent::Done {
+                stop_reason: StopReason::EndTurn
+            }]
+        ));
+    }
 }

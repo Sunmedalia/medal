@@ -481,13 +481,10 @@ impl Hasher128 {
             self.mix_block(block);
             bytes = &bytes[need..];
         }
-        let mut chunks = bytes.chunks_exact(16);
-        for chunk in &mut chunks {
-            if let Ok(block) = <[u8; 16]>::try_from(chunk) {
-                self.mix_block(block);
-            }
+        let (chunks, rem) = bytes.as_chunks::<16>();
+        for &block in chunks {
+            self.mix_block(block);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.buf[..rem.len()].copy_from_slice(rem);
             self.buf_len = rem.len();

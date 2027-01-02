@@ -160,7 +160,7 @@ pub(super) fn record_tool_call_hints(
     }
 }
 
-fn tool_output_payload_bytes(blocks: &[ToolOutputBlock]) -> usize {
+pub(super) fn tool_output_payload_bytes(blocks: &[ToolOutputBlock]) -> usize {
     blocks
         .iter()
         .map(|b| match b {
