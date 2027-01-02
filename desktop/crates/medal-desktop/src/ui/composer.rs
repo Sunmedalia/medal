@@ -1,6 +1,7 @@
 //! Sleek multiline chat composer — single home for Model, Effort, Policy, attachments,
 //! `@path` autocomplete, clipboard image paste, and Finder drag-and-drop.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use crate::runtime::workspace_index::WorkspaceIndexHandle;
 use crate::state::SessionViewModel;
 use crate::theme::MedalTheme;
 use crate::ui::at_popup::{AtMentionSelection, AtPopupEvent, AtPopupView, detect_at_mention};
-use crate::ui::primitives::chrome::{ToolbarIcon, toolbar_icon};
+use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, TextEditorMode, chrome,
 };
@@ -306,6 +307,39 @@ pub fn format_byte_size(bytes: u64) -> String {
     }
 }
 
+/// Compact snapshot of [`SessionViewModel`] domains that affect [`ComposerView`] rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ComposerSessionSnapshot {
+    composer_rev: u64,
+    context_rev: u64,
+    header_rev: u64,
+    is_busy: bool,
+    policy_mode: PolicyMode,
+    provider_ready: bool,
+    attachments_len: usize,
+    has_prefill: bool,
+    git_branch: Option<String>,
+    workspace_root: PathBuf,
+}
+
+impl ComposerSessionSnapshot {
+    fn capture(vm: &SessionViewModel) -> Self {
+        let revs = vm.revisions();
+        Self {
+            composer_rev: revs.composer,
+            context_rev: revs.context,
+            header_rev: revs.header,
+            is_busy: vm.model.is_busy,
+            policy_mode: vm.model.policy_mode,
+            provider_ready: vm.model.provider_ready,
+            attachments_len: vm.attachments.len(),
+            has_prefill: vm.composer_prefill.is_some(),
+            git_branch: vm.model.git_branch.clone(),
+            workspace_root: vm.model.workspace_root.clone(),
+        }
+    }
+}
+
 /// Multiline composer card with embedded [`TextEditor`], `@path` popup, staged attachments strip,
 /// interactive Model · Effort & Policy controls, drag-and-drop, and Send / Steer / Stop actions.
 pub struct ComposerView {
@@ -318,6 +352,7 @@ pub struct ComposerView {
     _compact_subscription: Subscription,
     policy_cursor: Option<PolicyMode>,
     dismissed_mention: Option<(usize, String)>,
+    observed_snapshot: ComposerSessionSnapshot,
     session_subscription: Subscription,
     _editor_subscription: Subscription,
     _at_popup_subscription: Subscription,
@@ -375,6 +410,7 @@ impl ComposerView {
         );
 
         let session_subscription = Self::observe_session(&session, cx);
+        let observed_snapshot = ComposerSessionSnapshot::capture(session.read(cx));
 
         let compact_input =
             cx.new(|cx| TextEditor::single_line("Optional focus instructions…", cx));
@@ -395,6 +431,7 @@ impl ComposerView {
             at_popup,
             policy_cursor: None,
             dismissed_mention: None,
+            observed_snapshot,
             session_subscription,
             _editor_subscription: editor_subscription,
             _at_popup_subscription: at_popup_subscription,
@@ -417,6 +454,7 @@ impl ComposerView {
         self.workspace_index = workspace_index;
         self.policy_cursor = None;
         self.dismissed_mention = None;
+        self.observed_snapshot = ComposerSessionSnapshot::capture(self.session.read(cx));
         self.session_subscription = Self::observe_session(&self.session, cx);
         self.consume_session_prefill(cx);
         self.sync_placeholder(cx);
@@ -480,52 +518,102 @@ impl ComposerView {
         }
     }
 
-    /// Validate, classify, deduplicate, and stage one or more filesystem paths into `session`.
+    /// Validate, classify, deduplicate, and stage one or more filesystem paths into `session`
+    /// without blocking the UI thread on disk I/O.
     pub fn attach_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        let workspace_root = self.session.read(cx).model.workspace_root.clone();
+        if paths.is_empty() {
+            return;
+        }
+        let target_session = self.session.clone();
+        let (workspace_root, existing_paths) = {
+            let vm = self.session.read(cx);
+            let existing: Vec<PathBuf> = vm
+                .attachments
+                .iter()
+                .filter_map(|draft| match draft {
+                    AttachmentDraft::File { path, .. } => Some(path.clone()),
+                    AttachmentDraft::ClipboardImage(_) => None,
+                })
+                .collect();
+            (vm.model.workspace_root.clone(), existing)
+        };
+        let requested_paths = paths.to_vec();
 
-        for path in paths {
-            match classify_attachment_path(path, &workspace_root) {
-                Ok(classified) => {
-                    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-                    let already_staged =
-                        self.session
-                            .read(cx)
-                            .attachments
-                            .iter()
-                            .any(|existing| match existing {
-                                AttachmentDraft::File {
-                                    path: existing_path,
-                                    ..
-                                } => {
-                                    let existing_canon = std::fs::canonicalize(existing_path)
-                                        .unwrap_or_else(|_| existing_path.clone());
-                                    existing_canon == canonical
-                                }
-                                AttachmentDraft::ClipboardImage(_) => false,
-                            });
-                    if !already_staged {
-                        self.session.update(cx, |session, cx| {
-                            session.push_attachment(classified.draft, cx);
-                        });
+        let task = cx.background_executor().spawn(async move {
+            let mut seen_canonical: HashSet<PathBuf> = existing_paths
+                .into_iter()
+                .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+                .collect();
+            let mut results: Vec<Result<AttachmentDraft, String>> =
+                Vec::with_capacity(requested_paths.len());
+
+            for path in requested_paths {
+                match classify_attachment_path(&path, &workspace_root) {
+                    Ok(classified) => {
+                        let canonical =
+                            std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        if seen_canonical.insert(canonical) {
+                            results.push(Ok(classified.draft));
+                        }
                     }
-                }
-                Err(message) => {
-                    cx.emit(ComposerEvent::Notice {
-                        text: message,
-                        is_error: true,
-                    });
+                    Err(message) => results.push(Err(message)),
                 }
             }
-        }
-        cx.notify();
+            results
+        });
+
+        cx.spawn(async move |weak, cx| {
+            let results = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.session != target_session {
+                    return;
+                }
+                let mut staged_any = false;
+                for result in results {
+                    match result {
+                        Ok(draft) => {
+                            let duplicate =
+                                this.session.read(cx).attachments.iter().any(|existing| {
+                                    match (existing, &draft) {
+                                        (
+                                            AttachmentDraft::File { path: a, .. },
+                                            AttachmentDraft::File { path: b, .. },
+                                        ) => a == b,
+                                        _ => false,
+                                    }
+                                });
+                            if !duplicate {
+                                this.session.update(cx, |session, cx| {
+                                    session.push_attachment(draft, cx);
+                                });
+                                staged_any = true;
+                            }
+                        }
+                        Err(message) => {
+                            cx.emit(ComposerEvent::Notice {
+                                text: message,
+                                is_error: true,
+                            });
+                        }
+                    }
+                }
+                if staged_any {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
-        cx.observe(session, |this, _session, cx| {
-            this.consume_session_prefill(cx);
-            this.sync_placeholder(cx);
-            cx.notify();
+        cx.observe(session, |this, session, cx| {
+            let next = ComposerSessionSnapshot::capture(session.read(cx));
+            if next != this.observed_snapshot {
+                this.observed_snapshot = next;
+                this.consume_session_prefill(cx);
+                this.sync_placeholder(cx);
+                cx.notify();
+            }
         })
     }
 
@@ -584,6 +672,10 @@ impl ComposerView {
                 self.apply_at_selection(&selection, cx);
                 return;
             }
+        } else if self.at_popup.read(cx).is_open() {
+            // Popup is still indexing workspace files for an active `@` mention; avoid submitting
+            // an incomplete `@query` until matches arrive or the user presses Escape.
+            return;
         }
 
         self.submit_prompt_or_steer(cx);
@@ -602,8 +694,9 @@ impl ComposerView {
         self.policy_cursor = None;
         self.dismissed_mention = None;
         self.at_popup.update(cx, |popup, cx| {
-            popup.dismiss();
-            cx.notify();
+            if popup.dismiss_changed() {
+                cx.notify();
+            }
         });
         self.editor.update(cx, TextEditor::clear);
 
@@ -663,24 +756,28 @@ impl ComposerView {
 
     /// Recompute `@path` popup matches against the current workspace index.
     pub fn refresh_at_popup(&mut self, cx: &mut Context<Self>) {
-        if self.editor.read(cx).is_composing() {
+        let (is_composing, detected) = {
+            let ed = self.editor.read(cx);
+            if ed.is_composing() {
+                (true, None)
+            } else {
+                (false, detect_at_mention(ed.text(), ed.cursor_byte_offset()))
+            }
+        };
+
+        if is_composing {
             // Dismiss any open popup when IME composition starts so stale byte ranges cannot
             // overwrite preedit text out from under AppKit.
             if self.at_popup.read(cx).is_open() {
                 self.at_popup.update(cx, |popup, cx| {
-                    popup.dismiss();
-                    cx.notify();
+                    if popup.dismiss_changed() {
+                        cx.notify();
+                    }
                 });
             }
             return;
         }
 
-        let (text, cursor) = {
-            let ed = self.editor.read(cx);
-            (ed.text().to_owned(), ed.cursor_byte_offset())
-        };
-
-        let detected = detect_at_mention(&text, cursor);
         if let Some(span) = detected.as_ref() {
             if self
                 .dismissed_mention
@@ -694,12 +791,16 @@ impl ComposerView {
             self.dismissed_mention = None;
         } else {
             self.dismissed_mention = None;
+            if !self.at_popup.read(cx).is_open() {
+                return;
+            }
         }
 
         let index = self.workspace_index.clone();
         self.at_popup.update(cx, |popup, cx| {
-            popup.update_from_span(detected, index.as_ref());
-            cx.notify();
+            if popup.update_from_span_changed(detected, index.as_ref()) {
+                cx.notify();
+            }
         });
         if self.at_popup.read(cx).is_open() {
             self.policy_cursor = None;
@@ -723,8 +824,9 @@ impl ComposerView {
             editor.replace_byte_range(selection.replace_range.clone(), &replacement, cx);
         });
         self.at_popup.update(cx, |popup, cx| {
-            popup.dismiss();
-            cx.notify();
+            if popup.dismiss_changed() {
+                cx.notify();
+            }
         });
         cx.notify();
     }
@@ -769,7 +871,15 @@ impl ComposerView {
             cx.notify();
             return;
         }
-        if !self.at_popup.read(cx).has_selection() {
+        let popup_open = self.at_popup.read(cx).is_open();
+        let has_selection = self.at_popup.read(cx).has_selection();
+        if !popup_open {
+            return;
+        }
+        if !has_selection {
+            if matches!(event.keystroke.key.as_str(), "tab" | "enter") {
+                cx.stop_propagation();
+            }
             return;
         }
 
@@ -855,7 +965,6 @@ impl ComposerView {
 
             let remove_hover = theme.bg_surface_hover;
             let remove_text = theme.text_muted;
-            let remove_hover_text = theme.danger;
 
             chip = chip.child(
                 div()
@@ -865,17 +974,15 @@ impl ComposerView {
                     .justify_center()
                     .size(px(18.0))
                     .rounded(MedalTheme::radius_sm())
-                    .text_size(MedalTheme::text_xs())
-                    .text_color(remove_text)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(remove_hover).text_color(remove_hover_text))
+                    .hover(move |s| s.bg(remove_hover))
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.session.update(cx, |session, cx| {
                             let _ = session.remove_attachment(idx, cx);
                         });
                         cx.notify();
                     }))
-                    .child("×"),
+                    .child(icons::icon_xs(IconName::X, remove_text)),
             );
 
             strip = strip.child(chip);
@@ -929,10 +1036,7 @@ impl ComposerView {
                 cx.notify();
             }))
             .child(div().min_w_0().truncate().child(label))
-            .child(toolbar_icon(
-                ToolbarIcon::Chevron(false),
-                theme.text_secondary,
-            ))
+            .child(icons::icon_xs(IconName::ChevronDown, theme.text_secondary))
     }
 
     fn render_policy_control(
@@ -947,6 +1051,11 @@ impl ComposerView {
             theme.danger
         } else {
             theme.text_primary
+        };
+        let policy_icon = if mode == PolicyMode::Yolo {
+            icons::icon_sm(IconName::ShieldAlert, color).into_any_element()
+        } else {
+            chrome::toolbar_icon(chrome::ToolbarIcon::Permissions, color).into_any_element()
         };
         let trigger = div()
             .id("composer-policy-pill")
@@ -977,9 +1086,12 @@ impl ComposerView {
                     cx.notify();
                 }),
             )
-            .child(toolbar_icon(ToolbarIcon::Permissions, color))
+            .child(policy_icon)
             .child(policy_mode_label(mode))
-            .child(toolbar_icon(ToolbarIcon::Chevron(open), color));
+            .child(chrome::toolbar_icon(
+                chrome::ToolbarIcon::Chevron(open),
+                color,
+            ));
 
         div()
             .relative()
@@ -1083,7 +1195,10 @@ impl ComposerView {
                             ),
                     )
                     .when(selected, |row| {
-                        row.child(toolbar_icon(ToolbarIcon::Check, label_color))
+                        row.child(chrome::toolbar_icon(
+                            chrome::ToolbarIcon::Check,
+                            label_color,
+                        ))
                     }),
             );
         }
@@ -1176,6 +1291,7 @@ impl ComposerView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
                     this.toggle_context(was_open, window, cx);
                 }),
             )
@@ -1231,7 +1347,10 @@ impl ComposerView {
             .child(
                 item("composer-project")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::OpenProject)))
-                    .child(toolbar_icon(ToolbarIcon::Folder, theme.text_muted))
+                    .child(chrome::toolbar_icon(
+                        chrome::ToolbarIcon::Folder,
+                        theme.text_muted,
+                    ))
                     .child(div().min_w_0().truncate().child(project)),
             )
             .when_some(model.git_branch.as_ref(), |row, branch| {
@@ -1239,9 +1358,15 @@ impl ComposerView {
                     .child(
                         item("composer-branch")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::OpenGit)))
-                            .child(toolbar_icon(ToolbarIcon::Branch, theme.text_muted))
+                            .child(chrome::toolbar_icon(
+                                chrome::ToolbarIcon::Branch,
+                                theme.text_muted,
+                            ))
                             .child(div().min_w_0().truncate().child(branch.clone()))
-                            .child(toolbar_icon(ToolbarIcon::Chevron(false), theme.text_muted)),
+                            .child(chrome::toolbar_icon(
+                                chrome::ToolbarIcon::Chevron(false),
+                                theme.text_muted,
+                            )),
                     )
             })
             .child(div().flex_1().min_w_0())
@@ -1252,6 +1377,7 @@ impl ComposerView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
                             this.toggle_context(was_open, window, cx);
                         }),
                     )
@@ -1281,17 +1407,20 @@ impl ComposerView {
         theme: &MedalTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let attach_btn =
-            chrome::icon_button("composer-attach-btn", "+", ButtonVariant::Ghost, theme)
-                .debug_selector(|| "composer-attach".into())
-                .size(px(28.))
-                .text_size(px(19.))
-                .rounded(px(8.))
-                .text_color(theme.text_primary)
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.policy_cursor = None;
-                    cx.emit(ComposerEvent::OpenAttachPicker);
-                }));
+        let attach_btn = chrome::svg_icon_button_sized(
+            "composer-attach-btn",
+            IconName::Paperclip,
+            px(15.0),
+            ButtonVariant::Ghost,
+            theme,
+        )
+        .debug_selector(|| "composer-attach".into())
+        .size(px(28.))
+        .rounded(px(8.))
+        .on_click(cx.listener(|this, _ev, _window, cx| {
+            this.policy_cursor = None;
+            cx.emit(ComposerEvent::OpenAttachPicker);
+        }));
 
         let model_pill = Self::render_model_pill(model_id, thinking, provider_ready, theme, cx);
         let policy_control = self.render_policy_control(policy_mode, theme, cx);
@@ -1343,31 +1472,47 @@ impl ComposerView {
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    chrome::button(
-                        "composer-stop-btn",
-                        "Stop",
-                        ButtonVariant::Danger,
-                        ButtonSize::Sm,
-                        theme,
-                    )
-                    .on_click(cx.listener(|_this, _ev, _window, cx| {
-                        cx.emit(ComposerEvent::SendCommand(UiCommand::Cancel));
-                    })),
+                    div()
+                        .id("composer-stop-btn")
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(MedalTheme::radius_md())
+                        .bg(theme.danger)
+                        .text_color(theme.text_inverse)
+                        .text_size(MedalTheme::text_xs())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover({
+                            let hover = theme.danger.opacity(0.90);
+                            move |s| s.bg(hover)
+                        })
+                        .active({
+                            let active = theme.danger.opacity(0.80);
+                            move |s| s.bg(active)
+                        })
+                        .on_click(cx.listener(|_this, _ev, _window, cx| {
+                            cx.emit(ComposerEvent::SendCommand(UiCommand::Cancel));
+                        }))
+                        .child(icons::icon(IconName::Square, px(10.0), theme.text_inverse))
+                        .child("Stop"),
                 )
                 .child(steer_btn);
         }
 
-        let mut send_btn = chrome::button(
+        let mut send_btn = chrome::svg_icon_button_sized(
             "composer-send-btn",
-            "↑",
+            IconName::ArrowUp,
+            px(15.0),
             ButtonVariant::Primary,
-            ButtonSize::Sm,
             theme,
         )
         .size(px(30.))
         .rounded_full()
-        .text_size(px(18.))
-        .px(px(0.))
         .on_click(cx.listener(|this, _ev, _window, cx| {
             this.submit_prompt_or_steer(cx);
         }));
@@ -1376,6 +1521,26 @@ impl ComposerView {
         }
 
         div().flex().items_center().child(send_btn)
+    }
+
+    fn render_at_popup_overlay(&self, window: &Window) -> Div {
+        let popup_width = (window.viewport_size().width - px(32.0)).min(px(860.0));
+        div().absolute().top_0().left_0().child(
+            deferred(
+                anchored()
+                    .anchor(Corner::BottomLeft)
+                    .snap_to_window_with_margin(px(8.0))
+                    .offset(point(px(0.0), px(-6.0)))
+                    .child(
+                        div()
+                            .w(popup_width)
+                            .occlude()
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                            .child(self.at_popup.clone()),
+                    ),
+            )
+            .with_priority(2),
+        )
     }
 }
 
@@ -1438,9 +1603,9 @@ impl Render for ComposerView {
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_color(theme.accent)
-                            .font_weight(FontWeight::BOLD)
-                            .child("›"),
+                            .mt(px(3.0))
+                            .flex_shrink_0()
+                            .child(icons::icon_sm(IconName::ChevronRight, theme.accent)),
                     )
                     .child(div().flex_1().min_w_0().child(self.editor.clone())),
             )
@@ -1465,15 +1630,7 @@ impl Render for ComposerView {
             .capture_key_down(cx.listener(Self::on_capture_key_down));
 
         if popup_open {
-            anchor = anchor.child(
-                div()
-                    .absolute()
-                    .bottom_full()
-                    .left_0()
-                    .right_0()
-                    .mb(MedalTheme::space_2())
-                    .child(self.at_popup.clone()),
-            );
+            anchor = anchor.child(self.render_at_popup_overlay(window));
         }
 
         div()
@@ -1490,19 +1647,33 @@ impl Render for ComposerView {
 }
 
 fn context_ring(used: u8, track: gpui::Hsla, accent: gpui::Hsla) -> impl IntoElement {
+    const SEGMENTS: u8 = 36;
     gpui::canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
             let center = bounds.center();
-            for (percent, color) in [(100, track), (used.min(100), accent)] {
+            for (percent, color) in [(100_u8, track), (used.min(100), accent)] {
                 if percent == 0 {
                     continue;
                 }
                 let mut path = gpui::PathBuilder::stroke(px(2.));
                 path.move_to(center + point(px(0.), px(-6.)));
-                for step in 1..=percent {
-                    let angle = std::f32::consts::TAU * f32::from(step) / 100.;
-                    path.line_to(center + point(px(6. * angle.sin()), px(-6. * angle.cos())));
+                if percent >= 100 {
+                    for step in 1..SEGMENTS {
+                        let angle = std::f32::consts::TAU * f32::from(step) / f32::from(SEGMENTS);
+                        path.line_to(center + point(px(6. * angle.sin()), px(-6. * angle.cos())));
+                    }
+                    path.close();
+                } else {
+                    let steps = ((u16::from(percent) * u16::from(SEGMENTS)).div_ceil(100))
+                        .max(1)
+                        .min(u16::from(SEGMENTS));
+                    for step in 1..=steps {
+                        let frac =
+                            (f32::from(percent) / 100.0) * (f32::from(step) / f32::from(steps));
+                        let angle = std::f32::consts::TAU * frac;
+                        path.line_to(center + point(px(6. * angle.sin()), px(-6. * angle.cos())));
+                    }
                 }
                 if let Ok(path) = path.build() {
                     window.paint_path(path, color);
@@ -1957,5 +2128,64 @@ mod tests {
         });
 
         assert_eq!(emitted.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn enter_does_not_submit_while_at_popup_is_indexing_and_attach_paths_runs_async(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempdir().expect("create tempdir");
+        let note = dir.path().join("notes.rs");
+        std::fs::write(&note, "fn main() {}\n").expect("write note");
+
+        let ComposerTestFixture {
+            session,
+            composer,
+            events,
+            vcx,
+        } = setup_composer_fixture(dir.path(), Some("inspect @not"), None, cx);
+
+        // Simulate `@` popup open in indexing state (no matches yet).
+        composer.update(vcx, |view, cx| {
+            let span =
+                detect_at_mention("inspect @not", "inspect @not".len()).expect("detect @ mention");
+            view.at_popup.update(cx, |popup, cx| {
+                popup.set_matches(Some(span), Vec::new(), true);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+
+        assert!(composer.read_with(vcx, |v, cx| {
+            v.at_popup.read(cx).is_open() && !v.at_popup.read(cx).has_selection()
+        }));
+
+        // Pressing Enter while indexing must NOT submit the incomplete `@not` draft.
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(events.borrow().is_empty());
+        assert_eq!(
+            composer.read_with(vcx, |v, cx| v.editor().read(cx).text().to_owned()),
+            "inspect @not"
+        );
+
+        // Attaching paths runs classification on the background executor and deduplicates.
+        composer.update(vcx, |view, cx| {
+            view.attach_paths(std::slice::from_ref(&note), cx);
+        });
+        vcx.run_until_parked();
+        session.read_with(vcx, |vm, _| {
+            assert_eq!(vm.attachments.len(), 1);
+            assert_eq!(vm.attachments[0].display_label(), "notes.rs");
+        });
+
+        // Re-attaching the same path does not duplicate the staged attachment.
+        composer.update(vcx, |view, cx| {
+            view.attach_paths(std::slice::from_ref(&note), cx);
+        });
+        vcx.run_until_parked();
+        session.read_with(vcx, |vm, _| {
+            assert_eq!(vm.attachments.len(), 1);
+        });
     }
 }
