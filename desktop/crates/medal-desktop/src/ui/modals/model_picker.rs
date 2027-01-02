@@ -1,4 +1,4 @@
-//! `Cmd+P` fuzzy model switcher and segmented thinking effort selector modal.
+//! Fuzzy model switcher and segmented thinking effort selector modal.
 
 use std::fmt;
 
@@ -6,6 +6,7 @@ use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    relative,
 };
 use medal_protocol::{ModelPricing, ReasoningEffort, ThinkingConfig, WireProtocol};
 
@@ -86,7 +87,7 @@ impl ThinkingEffortChoice {
 /// Events emitted by [`ModelPickerModal`] toward [`super::ModalHostView`].
 #[derive(Debug, Clone)]
 pub enum ModelPickerEvent {
-    /// Forward a [`UiCommand`] (`SwitchModel` or `SetThinking`).
+    /// Forward a [`UiCommand`] (`SwitchModel`, `SetThinking`, or `RefreshCatalog`).
     SendCommand(UiCommand),
     /// Dismiss the model picker overlay.
     Close,
@@ -250,7 +251,7 @@ pub fn model_supports_prompt_cache(model: &CatalogModelChoice) -> bool {
         )
 }
 
-/// `Cmd+P` fuzzy model switcher and integrated thinking-effort modal GPUI view.
+/// Fuzzy model switcher and integrated thinking-effort modal GPUI view.
 pub struct ModelPickerModal {
     app_state: Entity<AppState>,
     session: Entity<SessionViewModel>,
@@ -290,8 +291,7 @@ impl ModelPickerModal {
         cx: &mut Context<Self>,
     ) -> Self {
         let selected_effort = ThinkingEffortChoice::from_config(&session.read(cx).model.thinking);
-        let filter_editor =
-            cx.new(|cx| TextEditor::single_line("Filter models by name or provider...", cx));
+        let filter_editor = cx.new(|cx| TextEditor::single_line("Search models...", cx));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&app_state, |_this, _state, cx| cx.notify()));
@@ -341,6 +341,11 @@ impl ModelPickerModal {
     /// Move keyboard focus immediately into the filter [`TextEditor`].
     pub fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_editor.update(cx, |ed, cx| ed.focus(window, cx));
+    }
+
+    /// Whether the filter editor currently has an active macOS CJK IME composition session.
+    pub fn has_composing_editor(&self, cx: &App) -> bool {
+        self.filter_editor.read(cx).is_composing()
     }
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
@@ -426,7 +431,7 @@ impl ModelPickerModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Never intercept arrows/enter/escape while macOS IME composition is active.
+        // Never intercept navigation or dismiss keys while macOS IME composition is active.
         if self.filter_editor.read(cx).is_composing() {
             return;
         }
@@ -501,7 +506,7 @@ impl ModelPickerModal {
                     .items_center()
                     .justify_center()
                     .px(px(9.0))
-                    .py(px(4.0))
+                    .py(px(3.0))
                     .rounded(MedalTheme::radius_sm())
                     .bg(bg)
                     .border_1()
@@ -562,15 +567,39 @@ impl ModelPickerModal {
         };
         let checkmark = if is_active {
             div()
-                .w(px(16.0))
+                .w(px(14.0))
                 .flex_shrink_0()
                 .text_size(MedalTheme::text_sm())
                 .font_weight(FontWeight::BOLD)
                 .text_color(theme.accent)
                 .child("✓")
         } else {
-            div().w(px(16.0)).flex_shrink_0()
+            div().w(px(14.0)).flex_shrink_0()
         };
+
+        let mut title_stack = div().flex().flex_col().min_w_0().flex_1().child(
+            div()
+                .font_family(MedalTheme::mono_font())
+                .text_size(MedalTheme::text_sm())
+                .font_weight(if is_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(theme.text_primary)
+                .truncate()
+                .child(choice.model_id.clone()),
+        );
+
+        if !choice.display_name.is_empty() && choice.display_name != choice.model_id {
+            title_stack = title_stack.child(
+                div()
+                    .text_size(MedalTheme::text_xs())
+                    .text_color(theme.text_muted)
+                    .truncate()
+                    .child(choice.display_name.clone()),
+            );
+        }
 
         div()
             .id(("model-picker-row", row_idx))
@@ -578,9 +607,9 @@ impl ModelPickerModal {
             .flex()
             .items_center()
             .justify_between()
-            .gap(MedalTheme::space_3())
+            .gap(MedalTheme::space_2())
             .px(MedalTheme::space_3())
-            .py(MedalTheme::space_2())
+            .py(px(7.0))
             .rounded(MedalTheme::radius_md())
             .bg(bg)
             .border_1()
@@ -604,33 +633,7 @@ impl ModelPickerModal {
                         provider_tone,
                         theme,
                     ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .font_family(MedalTheme::mono_font())
-                                    .text_size(MedalTheme::text_sm())
-                                    .font_weight(if is_active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(theme.text_primary)
-                                    .truncate()
-                                    .child(choice.model_id.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(MedalTheme::text_xs())
-                                    .text_color(theme.text_muted)
-                                    .truncate()
-                                    .child(choice.display_name.clone()),
-                            ),
-                    ),
+                    .child(title_stack),
             )
             .child(render_model_badges(choice, theme))
     }
@@ -643,8 +646,8 @@ impl ModelPickerModal {
         let trimmed = self.query.trim().to_owned();
         if trimmed.is_empty() {
             return chrome::empty_state(
-                "No catalog models loaded",
-                "Connect a provider or refresh the model catalog to pick a model.",
+                "No models available",
+                "Configure a provider or refresh the catalog.",
                 theme,
             )
             .into_any_element();
@@ -673,16 +676,17 @@ impl ModelPickerModal {
                     .flex()
                     .items_center()
                     .gap(MedalTheme::space_2())
+                    .min_w_0()
                     .child(chrome::badge("Custom", BadgeTone::Accent, theme))
                     .child(
                         div()
                             .font_family(MedalTheme::mono_font())
                             .text_size(MedalTheme::text_sm())
                             .text_color(theme.text_primary)
-                            .child(format!("Switch directly to '{trimmed}'")),
+                            .truncate()
+                            .child(format!("Switch to '{trimmed}'")),
                     ),
             )
-            .child(chrome::kbd_hint("↩", theme))
             .into_any_element()
     }
 }
@@ -704,7 +708,7 @@ impl Render for ModelPickerModal {
             .id("model-picker-list")
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
-            .max_h(px(340.0))
+            .max_h(px(360.0))
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -729,12 +733,21 @@ impl Render for ModelPickerModal {
             }
         }
 
+        let footer_summary = if filtered.is_empty() && !self.query.trim().is_empty() {
+            "Custom model ID".to_owned()
+        } else if filtered.len() == models.len() {
+            format!("{} models", models.len())
+        } else {
+            format!("{} of {} models", filtered.len(), models.len())
+        };
+
         chrome::card_shell(&theme)
             .id("model-picker-sheet")
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::on_capture_key_down))
-            .w(px(640.0))
-            .max_w(px(680.0))
+            .w(px(620.0))
+            .max_w(relative(0.92))
+            .max_h(relative(0.84))
             .rounded(MedalTheme::radius_xl())
             .overflow_hidden()
             .font_family(MedalTheme::ui_font())
@@ -746,11 +759,6 @@ impl Render for ModelPickerModal {
                     .px(MedalTheme::space_4())
                     .py(MedalTheme::space_3())
                     .child(div().flex_1().min_w_0().child(self.filter_editor.clone()))
-                    .child(chrome::badge(
-                        format!("{}/{}", filtered.len(), models.len()),
-                        BadgeTone::Neutral,
-                        &theme,
-                    ))
                     .child(
                         chrome::icon_button(
                             "model-picker-close-btn",
@@ -780,12 +788,9 @@ impl Render for ModelPickerModal {
                     .bg(theme.bg_sidebar)
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(MedalTheme::space_3())
-                            .child(shortcut_legend("↑↓", "navigate", &theme))
-                            .child(shortcut_legend("↩", "select model", &theme))
-                            .child(shortcut_legend("Esc", "close", &theme)),
+                            .text_size(MedalTheme::text_xs())
+                            .text_color(theme.text_muted)
+                            .child(footer_summary),
                     )
                     .child(
                         chrome::button(
@@ -835,20 +840,6 @@ fn render_model_badges(choice: &CatalogModelChoice, theme: &MedalTheme) -> gpui:
         badges = badges.child(chrome::badge(tag.clone(), tone, theme));
     }
     badges
-}
-
-fn shortcut_legend(keys: &'static str, label: &'static str, theme: &MedalTheme) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(MedalTheme::space_1())
-        .child(chrome::kbd_hint(keys, theme))
-        .child(
-            div()
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.text_muted)
-                .child(label),
-        )
 }
 
 #[cfg(test)]
@@ -910,19 +901,10 @@ mod tests {
     fn model_filtering_handles_empty_substring_multi_token_and_fuzzy_queries() {
         let models = sample_models();
 
-        // Empty query preserves full catalog order
         assert_eq!(filter_catalog_models(&models, ""), vec![0, 1, 2]);
-
-        // Provider substring match
         assert_eq!(filter_catalog_models(&models, "anthropic"), vec![0]);
-
-        // Multi-token match across provider + display name
         assert_eq!(filter_catalog_models(&models, "openai astra"), vec![1]);
-
-        // Fuzzy subsequence match ("dsfl" -> "deepseek-flash")
         assert_eq!(filter_catalog_models(&models, "dsfl"), vec![2]);
-
-        // Unmatched query yields empty vec
         assert!(filter_catalog_models(&models, "nonexistent-xyz").is_empty());
     }
 
@@ -1007,7 +989,11 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        // Down arrow moves from index 0 (claude-opus-5-6) to index 1 (gpt-6.3-astra), then Enter selects it
+        picker.read_with(vcx, |p, cx| {
+            assert!(!p.has_composing_editor(cx));
+        });
+
+        // Down arrow moves from index 0 (claude-opus-5-6) to index 1 (gpt-6.3-astra), then Enter selects it.
         vcx.simulate_keystrokes("down enter");
         vcx.run_until_parked();
 
@@ -1020,6 +1006,64 @@ mod tests {
             ev,
             ModelPickerEvent::SendCommand(UiCommand::SwitchModel { model })
                 if model == "openai/gpt-6.3-astra"
+        )));
+        assert!(
+            captured
+                .iter()
+                .any(|ev| matches!(ev, ModelPickerEvent::Close))
+        );
+    }
+
+    #[gpui::test]
+    fn model_picker_escape_dismisses_and_effort_change_emits_set_thinking(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+
+        use crate::state::types::{DesktopPreferences, TabId};
+
+        let events: Rc<RefCell<Vec<ModelPickerEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let events_clone = Rc::clone(&events);
+
+        let app_state = cx.update(|cx| {
+            cx.set_global(MedalTheme::light());
+            AppState::create(DesktopPreferences::default(), cx)
+        });
+        let session = cx.update(|cx| {
+            SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/medal-picker-esc"), cx)
+        });
+
+        let app_clone = app_state.clone();
+        let session_clone = session.clone();
+        let (picker, vcx) = cx.add_window_view(|window, cx| {
+            let modal = ModelPickerModal::new(app_clone, session_clone, cx);
+            let entity = cx.entity();
+            cx.subscribe(
+                &entity,
+                move |_this, _emitter, ev: &ModelPickerEvent, _cx| {
+                    events_clone.borrow_mut().push(ev.clone());
+                },
+            )
+            .detach();
+            window.activate_window();
+            modal.focus_filter(window, cx);
+            modal
+        });
+        vcx.run_until_parked();
+
+        picker.update(vcx, |p, cx| {
+            p.apply_thinking_effort(ThinkingEffortChoice::High, cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+
+        let captured = events.borrow();
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            ModelPickerEvent::SendCommand(UiCommand::SetThinking { thinking })
+                if *thinking == ThinkingEffortChoice::High.to_config()
         )));
         assert!(
             captured

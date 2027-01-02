@@ -1,5 +1,8 @@
-//! Modal overlay router hosting [`AuthModal`], [`ModelPickerModal`], [`SettingsModal`], and
-//! [`ConfirmModal`] atop a dimmed backdrop.
+//! Modal overlay router hosting [`SettingsModal`], [`ModelPickerModal`], and [`ConfirmModal`]
+//! atop a dimmed backdrop.
+//!
+//! [`ActiveModal::Auth`] routes directly into [`SettingsModal`] opened on
+//! [`SettingsSection::Models`] so provider credentials and gateway setup share one unified UI.
 
 pub mod auth;
 pub mod confirm;
@@ -16,14 +19,14 @@ use gpui::{
 use medal_protocol::SessionId;
 
 use crate::runtime::protocol::UiCommand;
-use crate::state::types::{ActiveModal, ThemePreference};
+use crate::state::types::{ActiveModal, SettingsSection, ThemePreference};
 use crate::state::{AppState, SessionViewModel};
 use crate::theme::MedalTheme;
 use crate::ui::primitives::chrome;
 
 pub use auth::{
-    AuthFormDraft, AuthModal, AuthModalEvent, PROVIDER_PRESETS, ProbeUiState, ProviderPreset,
-    build_probe_provider_command, build_provider_auth_update, find_provider_preset,
+    AuthFormDraft, AuthModal, AuthModalEvent, PROVIDER_PRESETS, ProbeUiState, ProviderAuthPanel,
+    ProviderPreset, build_probe_provider_command, build_provider_auth_update, find_provider_preset,
 };
 pub use confirm::{
     ConfirmCopy, ConfirmModal, ConfirmModalEvent, ConfirmTone, confirm_copy_for_action,
@@ -33,7 +36,13 @@ pub use model_picker::{
     ModelPickerEvent, ModelPickerModal, ThinkingEffortChoice, filter_catalog_models,
     format_context_window, format_model_pricing, model_supports_prompt_cache,
 };
-pub use settings::{SettingsModal, SettingsModalEvent, SettingsTab, build_permission_rule};
+pub use settings::{
+    ApprovalPolicyDraft, ApproverKind, ApproverProfileForm, CustomModelDraft,
+    RuntimePreferencesDraft, SandboxDefaultsDraft, SettingsModal, SettingsModalEvent, SettingsTab,
+    build_approval_config_update, build_approver_profile_draft, build_custom_model_config,
+    build_default_settings_patch, build_permission_rule, build_runtime_preferences_patch,
+    build_sandbox_policy_config, parse_cli_args, parse_env_list,
+};
 
 /// High-level actions emitted by [`ModalHostView`] for the root workbench shell.
 #[derive(Debug, Clone)]
@@ -49,7 +58,6 @@ pub enum ModalEvent {
 }
 
 enum ActiveDialog {
-    Auth(Entity<AuthModal>),
     ModelPicker(Entity<ModelPickerModal>),
     Settings(Entity<SettingsModal>),
     Confirm(Entity<ConfirmModal>),
@@ -112,15 +120,12 @@ impl ModalHostView {
         host
     }
 
-    /// Rebind the modal host and any currently open dialog to the newly active tab's session.
+    /// Rebind the modal host and any currently open dialog to the newly active session.
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
         self.session_subscription = cx.observe(&session, |_this, _session, cx| cx.notify());
         self.session = session.clone();
 
         match &self.active_dialog {
-            Some(ActiveDialog::Auth(modal)) => {
-                modal.update(cx, |m, cx| m.set_session(session, cx));
-            }
             Some(ActiveDialog::ModelPicker(modal)) => {
                 modal.update(cx, |m, cx| m.set_session(session, cx));
             }
@@ -132,12 +137,21 @@ impl ModalHostView {
         cx.notify();
     }
 
-    /// Whether the currently displayed modal allows `Escape` / backdrop-click dismissal.
+    /// Whether the currently displayed modal allows backdrop-click / `Escape` dismissal.
     pub fn can_dismiss(&self, cx: &App) -> bool {
         let Some(modal) = &self.synced_modal else {
             return false;
         };
         is_modal_dismissible(modal, self.session.read(cx).model.provider_ready)
+    }
+
+    /// Whether any active modal text editor currently has an in-progress macOS CJK IME composition.
+    pub fn has_composing_editor(&self, cx: &App) -> bool {
+        match &self.active_dialog {
+            Some(ActiveDialog::ModelPicker(modal)) => modal.read(cx).has_composing_editor(cx),
+            Some(ActiveDialog::Settings(modal)) => modal.read(cx).has_composing_editor(cx),
+            Some(ActiveDialog::Confirm(_)) | None => false,
+        }
     }
 
     fn dismiss(&mut self, cx: &mut Context<Self>) {
@@ -147,6 +161,45 @@ impl ModalHostView {
         self.sync_active_modal(cx);
         cx.emit(ModalEvent::Close);
         cx.notify();
+    }
+
+    fn open_settings_dialog(
+        &mut self,
+        initial_section: SettingsSection,
+        initial_provider: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let app_state = self.app_state.clone();
+        let session = self.session.clone();
+        let entity = cx.new(|cx| {
+            SettingsModal::new_for_section(
+                app_state,
+                session,
+                initial_section,
+                initial_provider,
+                cx,
+            )
+        });
+        let sub = cx.subscribe(
+            &entity,
+            |this, _modal, event: &SettingsModalEvent, cx| match event {
+                SettingsModalEvent::SendCommand(cmd) => {
+                    cx.emit(ModalEvent::SendCommand(cmd.clone()));
+                }
+                SettingsModalEvent::SetThemePreference(pref) => {
+                    cx.emit(ModalEvent::SetThemePreference(*pref));
+                }
+                SettingsModalEvent::RequestConfirm(action) => {
+                    this.app_state.update(cx, |state, cx| {
+                        state.open_modal(ActiveModal::Confirm(action.clone()), cx);
+                    });
+                    this.sync_active_modal(cx);
+                }
+                SettingsModalEvent::Close => this.dismiss(cx),
+            },
+        );
+        self.active_dialog = Some(ActiveDialog::Settings(entity));
+        self.dialog_subscription = Some(sub);
     }
 
     fn sync_active_modal(&mut self, cx: &mut Context<Self>) {
@@ -168,30 +221,10 @@ impl ModalHostView {
 
         match modal {
             ActiveModal::Auth {
-                initial_provider,
-                required,
+                initial_provider, ..
             } => {
-                let entity = cx.new(|cx| {
-                    AuthModal::new(
-                        app_state,
-                        session,
-                        initial_provider.as_deref(),
-                        required,
-                        cx,
-                    )
-                });
-                let sub =
-                    cx.subscribe(
-                        &entity,
-                        |this, _modal, event: &AuthModalEvent, cx| match event {
-                            AuthModalEvent::SendCommand(cmd) => {
-                                cx.emit(ModalEvent::SendCommand(cmd.clone()));
-                            }
-                            AuthModalEvent::Close => this.dismiss(cx),
-                        },
-                    );
-                self.active_dialog = Some(ActiveDialog::Auth(entity));
-                self.dialog_subscription = Some(sub);
+                // Route Auth directly into Settings -> Models & Providers so users have one unified UI.
+                self.open_settings_dialog(SettingsSection::Models, initial_provider.as_deref(), cx);
             }
             ActiveModal::ModelPicker => {
                 let entity = cx.new(|cx| ModelPickerModal::new(app_state, session, cx));
@@ -209,25 +242,8 @@ impl ModalHostView {
                 self.dialog_subscription = Some(sub);
             }
             ActiveModal::Settings => {
-                let entity = cx.new(|cx| SettingsModal::new(app_state, session, cx));
-                let sub =
-                    cx.subscribe(
-                        &entity,
-                        |this, _modal, event: &SettingsModalEvent, cx| match event {
-                            SettingsModalEvent::SendCommand(cmd) => {
-                                cx.emit(ModalEvent::SendCommand(cmd.clone()));
-                            }
-                            SettingsModalEvent::SetThemePreference(pref) => {
-                                cx.emit(ModalEvent::SetThemePreference(*pref));
-                            }
-                            SettingsModalEvent::OpenAuthModal => {
-                                this.sync_active_modal(cx);
-                            }
-                            SettingsModalEvent::Close => this.dismiss(cx),
-                        },
-                    );
-                self.active_dialog = Some(ActiveDialog::Settings(entity));
-                self.dialog_subscription = Some(sub);
+                let initial_section = self.app_state.read(cx).settings_section;
+                self.open_settings_dialog(initial_section, None, cx);
             }
             ActiveModal::Confirm(action) => {
                 let entity = cx.new(|cx| ConfirmModal::new(action, cx));
@@ -259,9 +275,6 @@ impl ModalHostView {
         }
         self.needs_initial_focus = false;
         match &self.active_dialog {
-            Some(ActiveDialog::Auth(modal)) => {
-                modal.update(cx, |m, cx| m.focus_primary_input(window, cx));
-            }
             Some(ActiveDialog::ModelPicker(modal)) => {
                 modal.update(cx, |m, cx| m.focus_filter(window, cx));
             }
@@ -281,6 +294,9 @@ impl ModalHostView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_composing_editor(cx) {
+            return;
+        }
         let mods = event.keystroke.modifiers;
         if event.keystroke.key == "escape"
             && !mods.platform
@@ -319,7 +335,6 @@ impl Render for ModalHostView {
 
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
         let dialog_el = match dialog {
-            ActiveDialog::Auth(entity) => entity.clone().into_any_element(),
             ActiveDialog::ModelPicker(entity) => entity.clone().into_any_element(),
             ActiveDialog::Settings(entity) => entity.clone().into_any_element(),
             ActiveDialog::Confirm(entity) => entity.clone().into_any_element(),
@@ -360,7 +375,7 @@ mod tests {
     use crate::state::types::{ConfirmAction, DesktopPreferences, TabId};
 
     #[test]
-    fn blocking_onboarding_disallows_backdrop_dismiss_until_provider_ready() {
+    fn dismissibility_allows_settings_model_picker_confirm_and_optional_auth() {
         let blocking = ActiveModal::Auth {
             initial_provider: Some("anthropic".to_owned()),
             required: true,
@@ -382,7 +397,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn modal_host_routes_modals_and_dismisses_on_escape(cx: &mut TestAppContext) {
+    fn modal_host_routes_auth_into_settings_models_and_dismisses_cleanly(cx: &mut TestAppContext) {
         let events: Rc<RefCell<Vec<ModalEvent>>> = Rc::new(RefCell::new(Vec::new()));
         let events_clone = Rc::clone(&events);
 
@@ -396,7 +411,7 @@ mod tests {
 
         let app_for_view = app_state.clone();
         let session_for_view = session.clone();
-        let (_host, vcx) = cx.add_window_view(|window, cx| {
+        let (host, vcx) = cx.add_window_view(|window, cx| {
             let host = ModalHostView::new(app_for_view, session_for_view, cx);
             let entity = cx.entity();
             cx.subscribe(&entity, move |_this, _emitter, ev: &ModalEvent, _cx| {
@@ -407,11 +422,15 @@ mod tests {
             host
         });
 
-        // Open ModelPicker -> Escape dismisses cleanly and emits ModalEvent::Close
+        // Open ModelPicker -> Escape dismisses cleanly and emits ModalEvent::Close.
         app_state.update(vcx, |state, cx| {
             state.open_modal(ActiveModal::ModelPicker, cx);
         });
         vcx.run_until_parked();
+
+        host.read_with(vcx, |h, cx| {
+            assert!(!h.has_composing_editor(cx));
+        });
 
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
@@ -426,7 +445,7 @@ mod tests {
                 .any(|ev| matches!(ev, ModalEvent::Close))
         );
 
-        // Blocking Auth onboarding ignores Escape while provider_ready == false
+        // ActiveModal::Auth routes into SettingsModal on SettingsSection::Models with initial_provider.
         events.borrow_mut().clear();
         session.update(vcx, |s, cx| {
             s.model.provider_ready = false;
@@ -435,22 +454,91 @@ mod tests {
         app_state.update(vcx, |state, cx| {
             state.open_modal(
                 ActiveModal::Auth {
-                    initial_provider: Some("anthropic".to_owned()),
-                    required: true,
+                    initial_provider: Some("openai".to_owned()),
+                    required: false,
                 },
                 cx,
             );
         });
         vcx.run_until_parked();
 
+        host.read_with(vcx, |h, cx| {
+            assert!(h.can_dismiss(cx));
+            assert!(!h.has_composing_editor(cx));
+            match &h.active_dialog {
+                Some(ActiveDialog::Settings(settings)) => {
+                    assert_eq!(settings.read(cx).active_section(), SettingsSection::Models);
+                    assert_eq!(
+                        settings.read(cx).auth_panel().read(cx).selected_preset(),
+                        "openai"
+                    );
+                }
+                _ => panic!("ActiveModal::Auth must route into SettingsModal"),
+            }
+        });
+
+        // Escape dismisses Settings cleanly even when provider_ready == false.
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
 
         app_state.read_with(vcx, |state, _| {
-            assert!(matches!(
-                state.active_modal,
-                Some(ActiveModal::Auth { required: true, .. })
-            ));
+            assert_eq!(state.active_modal, None);
         });
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|ev| matches!(ev, ModalEvent::Close))
+        );
+
+        // open_settings(SettingsSection::Approver) opens Settings directly on Approver.
+        app_state.update(vcx, |state, cx| {
+            state.open_settings(SettingsSection::Approver, cx);
+        });
+        vcx.run_until_parked();
+
+        host.read_with(vcx, |h, cx| {
+            assert!(h.can_dismiss(cx));
+            match &h.active_dialog {
+                Some(ActiveDialog::Settings(settings)) => {
+                    assert_eq!(
+                        settings.read(cx).active_section(),
+                        SettingsSection::Approver
+                    );
+                }
+                _ => panic!("ActiveModal::Settings must render SettingsModal"),
+            }
+        });
+    }
+
+    #[test]
+    fn no_modal_source_renders_visible_keyboard_shortcut_hints() {
+        let sources = [
+            include_str!("mod.rs"),
+            include_str!("settings.rs"),
+            include_str!("auth.rs"),
+            include_str!("model_picker.rs"),
+            include_str!("confirm.rs"),
+        ];
+        // Strip test modules so this assertion itself does not trip on literals.
+        for src in sources {
+            let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+            assert!(
+                !prod.contains("kbd_hint("),
+                "modal production code must not call kbd_hint()"
+            );
+            assert!(
+                !prod.contains("shortcut_legend"),
+                "modal production code must not render shortcut legends"
+            );
+            assert!(
+                !prod.contains("to close"),
+                "modal production code must not render 'to close' shortcut hint"
+            );
+            assert!(
+                !prod.contains("to cancel"),
+                "modal production code must not render 'to cancel' shortcut hint"
+            );
+        }
     }
 }

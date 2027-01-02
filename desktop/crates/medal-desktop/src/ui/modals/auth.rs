@@ -1,18 +1,23 @@
-//! Provider authentication, custom gateway configuration, and live connection probe modal.
+//! Provider authentication, custom gateway configuration, and live connection probe sub-panel.
+//!
+//! Embedded directly inside Settings -> Models & Providers so credentials and gateway setup
+//! live in one unified configuration view.
 
 use std::fmt;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use medal_app::auth::{ProviderAuthUpdate, normalize_provider_id, validate_http_url};
 use medal_protocol::WireProtocol;
 
 use crate::runtime::protocol::{ProviderAuthSummary, UiCommand};
+use crate::state::types::ConfirmAction;
 use crate::state::{AppState, SessionViewModel};
-use crate::theme::{MedalTheme, metrics};
+use crate::theme::MedalTheme;
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome,
 };
@@ -95,7 +100,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         label: "Ollama",
         default_base_url: "http://127.0.0.1:11434",
         default_protocol: WireProtocol::OllamaNative,
-        api_key_placeholder: "Optional (keyless local Ollama)",
+        api_key_placeholder: "Optional (local Ollama)",
         env_var_hint: "OLLAMA_API_KEY",
         keyless_allowed: true,
         is_official_direct: false,
@@ -116,7 +121,9 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
 const CUSTOM_PROTOCOLS: &[(WireProtocol, &str)] = &[
     (WireProtocol::OpenAiChat, "OpenAI Chat"),
     (WireProtocol::OpenAiResponses, "OpenAI Responses"),
-    (WireProtocol::AnthropicMessages, "Anthropic Messages"),
+    (WireProtocol::AnthropicMessages, "Anthropic"),
+    (WireProtocol::GoogleGemini, "Gemini"),
+    (WireProtocol::OllamaNative, "Ollama"),
 ];
 
 /// Live status of a provider connectivity probe inside [`AuthModal`].
@@ -152,12 +159,14 @@ pub struct AuthFormDraft {
     pub has_existing_credential: bool,
 }
 
-/// Events emitted by [`AuthModal`] toward [`super::ModalHostView`].
+/// Events emitted by [`AuthModal`] toward its hosting Settings view.
 #[derive(Debug, Clone)]
 pub enum AuthModalEvent {
     /// Forward a [`UiCommand`] (`ProbeProvider`, `SaveProviderAuth`, `RemoveProviderAuth`).
     SendCommand(UiCommand),
-    /// Dismiss the authentication modal.
+    /// Request explicit confirmation for a destructive credential action.
+    RequestConfirm(ConfirmAction),
+    /// Dismiss the containing Settings modal.
     Close,
 }
 
@@ -249,9 +258,7 @@ pub fn build_probe_provider_command(draft: &AuthFormDraft) -> Result<UiCommand, 
     });
 
     if effective_url.is_none() {
-        return Err(
-            "Enter a valid http:// or https:// Base URL before testing the connection.".to_owned(),
-        );
+        return Err("Enter an http:// or https:// Base URL before testing.".to_owned());
     }
 
     let protocol = if is_custom_preset {
@@ -316,7 +323,10 @@ fn trimmed_non_empty(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Provider onboarding, API key, custom gateway, and connectivity probe modal GPUI view.
+/// Alias emphasizing [`AuthModal`]'s role as the embedded Providers & Credentials Settings panel.
+pub type ProviderAuthPanel = AuthModal;
+
+/// Embeddable provider credential, custom gateway, and connectivity probe sub-panel.
 pub struct AuthModal {
     app_state: Entity<AppState>,
     session: Entity<SessionViewModel>,
@@ -331,7 +341,6 @@ pub struct AuthModal {
     validation_error: Option<String>,
     save_feedback: Option<String>,
     waiting_for_save: bool,
-    scroll_handle: ScrollHandle,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
     session_subscription: Subscription,
@@ -357,7 +366,7 @@ impl Focusable for AuthModal {
 }
 
 impl AuthModal {
-    /// Construct an [`AuthModal`] bound to `app_state` and the active `session`.
+    /// Construct a provider credentials sub-panel bound to `app_state` and `session`.
     pub fn new(
         app_state: Entity<AppState>,
         session: Entity<SessionViewModel>,
@@ -433,7 +442,7 @@ impl AuthModal {
                         TextEditorEvent::Submit => {
                             this.save_and_connect(cx);
                         }
-                        TextEditorEvent::Cancel if this.is_dismissible(cx) => {
+                        TextEditorEvent::Cancel => {
                             cx.emit(AuthModalEvent::Close);
                         }
                         _ => {}
@@ -458,14 +467,13 @@ impl AuthModal {
             validation_error: None,
             save_feedback: None,
             waiting_for_save: false,
-            scroll_handle: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
             session_subscription,
         }
     }
 
-    /// Rebind the modal to a newly active tab's [`SessionViewModel`].
+    /// Rebind the panel to a newly active session's [`SessionViewModel`].
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
         self.session_subscription = Self::observe_session(&session, cx);
         self.session = session;
@@ -482,6 +490,32 @@ impl AuthModal {
             self.api_key_editor
                 .update(cx, |ed, cx| ed.focus(window, cx));
         }
+    }
+
+    /// Pre-select a provider by ID (maps aliases like `"google"` -> `"gemini"`, or `"custom"`).
+    pub fn select_initial_provider(&mut self, provider_id: &str, cx: &mut Context<Self>) {
+        let norm = normalize_provider_id(provider_id);
+        if norm.is_empty() {
+            return;
+        }
+        if let Some(preset) = find_provider_preset(&norm) {
+            self.select_provider(preset.id, None, cx);
+        } else {
+            self.select_provider("custom", Some(&norm), cx);
+        }
+    }
+
+    /// Currently selected provider preset identifier.
+    pub fn selected_preset(&self) -> &str {
+        &self.selected_preset
+    }
+
+    /// Whether any text editor inside this panel is actively composing IME preedit text.
+    pub fn has_composing_editor(&self, cx: &App) -> bool {
+        self.custom_id_editor.read(cx).is_composing()
+            || self.base_url_editor.read(cx).is_composing()
+            || self.api_key_editor.read(cx).is_composing()
+            || self.default_model_editor.read(cx).is_composing()
     }
 
     /// Whether Escape / backdrop dismissal is currently allowed.
@@ -658,16 +692,11 @@ impl AuthModal {
         }
     }
 
-    fn remove_provider(&mut self, provider_id: String, cx: &mut Context<Self>) {
+    fn request_remove_provider(&mut self, provider_id: String, cx: &mut Context<Self>) {
         self.validation_error = None;
-        self.waiting_for_save = true;
-        self.session.update(cx, |session, _cx| {
-            session.model.auth_status_message = None;
-        });
-        cx.emit(AuthModalEvent::SendCommand(UiCommand::RemoveProviderAuth {
-            provider_id,
-        }));
-        cx.notify();
+        cx.emit(AuthModalEvent::RequestConfirm(
+            ConfirmAction::RemoveProviderAuth { provider_id },
+        ));
     }
 
     fn show_wire_protocol_selector(&self, cx: &App) -> bool {
@@ -682,26 +711,12 @@ impl AuthModal {
             && typed.trim_end_matches('/') != preset.default_base_url.trim_end_matches('/')
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let mods = event.keystroke.modifiers;
-        if event.keystroke.key == "escape"
-            && !mods.platform
-            && !mods.control
-            && !mods.alt
-            && !mods.shift
-            && self.is_dismissible(cx)
-        {
-            cx.stop_propagation();
-            cx.emit(AuthModalEvent::Close);
-        }
-    }
-
     fn render_provider_pills(
         &self,
         theme: &MedalTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut row = div().flex().flex_wrap().gap(MedalTheme::space_2());
+        let mut row = div().flex().flex_wrap().gap(MedalTheme::space_1());
         for preset in PROVIDER_PRESETS {
             let is_active = self.selected_preset == preset.id;
             let preset_id = preset.id;
@@ -726,7 +741,7 @@ impl AuthModal {
         theme: &MedalTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut pills = div().flex().flex_wrap().gap(MedalTheme::space_2());
+        let mut pills = div().flex().flex_wrap().gap(MedalTheme::space_1());
         for &(protocol, label) in CUSTOM_PROTOCOLS {
             let is_active = self.selected_protocol == protocol;
             pills = pills.child(
@@ -757,8 +772,8 @@ impl AuthModal {
         match &self.probe_state {
             ProbeUiState::Idle => None,
             ProbeUiState::Testing => Some(status_banner(
-                "Testing...",
-                "Probing endpoint connectivity and authentication...",
+                "Testing",
+                "Checking endpoint connectivity...",
                 BadgeTone::Info,
                 theme,
             )),
@@ -788,7 +803,7 @@ impl AuthModal {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(field_label("Configured Credentials", theme))
+                .child(field_label("Saved Credentials", theme))
                 .child(chrome::badge(
                     format!("{}", summaries.len()),
                     BadgeTone::Neutral,
@@ -803,12 +818,12 @@ impl AuthModal {
                     .px(MedalTheme::space_3())
                     .py(MedalTheme::space_2())
                     .rounded(MedalTheme::radius_md())
-                    .bg(theme.bg_input)
+                    .bg(theme.bg_canvas)
                     .border_1()
                     .border_color(theme.border_subtle)
-                    .text_size(MedalTheme::text_sm())
+                    .text_size(MedalTheme::text_xs())
                     .text_color(theme.text_muted)
-                    .child("No credentials saved in ~/.medal/auth.json yet."),
+                    .child("No saved credentials yet."),
             );
         }
 
@@ -884,7 +899,7 @@ impl AuthModal {
             .px(MedalTheme::space_3())
             .py(MedalTheme::space_2())
             .rounded(MedalTheme::radius_md())
-            .bg(theme.bg_input)
+            .bg(theme.bg_canvas)
             .border_1()
             .border_color(theme.border_subtle)
             .cursor_pointer()
@@ -907,7 +922,7 @@ impl AuthModal {
                 )
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     cx.stop_propagation();
-                    this.remove_provider(pid_for_remove.clone(), cx);
+                    this.request_remove_provider(pid_for_remove.clone(), cx);
                 })),
             )
     }
@@ -917,7 +932,6 @@ impl Render for AuthModal {
     #[allow(clippy::too_many_lines)]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
-        let dismissible = self.is_dismissible(cx);
         let provider_ready = self.session.read(cx).model.provider_ready;
         let is_custom = self.selected_preset == "custom";
         let show_protocol = self.show_wire_protocol_selector(cx);
@@ -926,48 +940,64 @@ impl Render for AuthModal {
             .map_or("CUSTOM_API_KEY", |p| p.env_var_hint);
         let is_testing = matches!(self.probe_state, ProbeUiState::Testing);
 
-        let heading = if self.required && !provider_ready {
-            "Connect an AI Provider"
-        } else {
-            "Provider Credentials & Gateways"
-        };
-        let subtitle = if self.required && !provider_ready {
-            "Configure an API key or local Ollama / custom gateway to start chatting."
-        } else {
-            "Saved securely to ~/.medal/auth.json (0600) and applied live to your session."
-        };
-
-        let mut form = div()
-            .id("auth-modal-scroll-body")
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle)
-            .max_h(px(480.0))
+        let mut card = div()
+            .id("auth-panel-card")
+            .track_focus(&self.focus_handle)
             .flex()
             .flex_col()
-            .gap(MedalTheme::space_4())
-            .px(px(metrics::SPACE_5))
-            .py(MedalTheme::space_4())
+            .gap(MedalTheme::space_3())
+            .p(MedalTheme::space_3())
+            .rounded(MedalTheme::radius_lg())
+            .bg(theme.bg_input)
+            .border_1()
+            .border_color(theme.border_subtle)
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_between()
                     .gap(MedalTheme::space_2())
-                    .child(field_label("Provider", &theme))
-                    .child(self.render_provider_pills(&theme, cx)),
-            );
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(MedalTheme::space_2())
+                            .child(
+                                div()
+                                    .text_size(MedalTheme::text_sm())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("Providers & Credentials"),
+                            )
+                            .when(!provider_ready, |el| {
+                                el.child(chrome::badge(
+                                    "Setup Required",
+                                    BadgeTone::Warning,
+                                    &theme,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(MedalTheme::text_xs())
+                            .text_color(theme.text_muted)
+                            .child("Stored in ~/.medal/auth.json"),
+                    ),
+            )
+            .child(self.render_provider_pills(&theme, cx));
 
         if is_custom {
-            form = form.child(
+            card = card.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(MedalTheme::space_1())
-                    .child(field_label("Gateway Provider ID", &theme))
+                    .child(field_label("Provider ID", &theme))
                     .child(self.custom_id_editor.clone()),
             );
         }
 
-        form = form.child(
+        card = card.child(
             div()
                 .flex()
                 .flex_col()
@@ -976,7 +1006,7 @@ impl Render for AuthModal {
                 .child(self.base_url_editor.clone()),
         );
 
-        form = form.child(
+        card = card.child(
             div()
                 .flex()
                 .flex_col()
@@ -992,7 +1022,7 @@ impl Render for AuthModal {
                                 .font_family(MedalTheme::mono_font())
                                 .text_size(MedalTheme::text_xs())
                                 .text_color(theme.text_muted)
-                                .child(format!("env: {preset_env_hint}")),
+                                .child(preset_env_hint),
                         ),
                 )
                 .child(
@@ -1022,35 +1052,65 @@ impl Render for AuthModal {
         );
 
         if show_protocol {
-            form = form.child(self.render_protocol_selector(&theme, cx));
+            card = card.child(self.render_protocol_selector(&theme, cx));
         }
 
         if is_custom {
-            form = form.child(
+            card = card.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(MedalTheme::space_1())
-                    .child(field_label("Default Model ID (Optional)", &theme))
+                    .child(field_label("Default Model (Optional)", &theme))
                     .child(self.default_model_editor.clone()),
             );
         }
 
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(MedalTheme::space_2())
+                .child(
+                    chrome::button(
+                        "auth-test-connection-btn",
+                        if is_testing { "Testing..." } else { "Test" },
+                        ButtonVariant::Secondary,
+                        ButtonSize::Md,
+                        &theme,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        if !matches!(this.probe_state, ProbeUiState::Testing) {
+                            this.test_connection(cx);
+                        }
+                    })),
+                )
+                .child(
+                    chrome::button(
+                        "auth-save-connect-btn",
+                        "Save",
+                        ButtonVariant::Primary,
+                        ButtonSize::Md,
+                        &theme,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| this.save_and_connect(cx))),
+                ),
+        );
+
         if let Some(err) = &self.validation_error {
-            form = form.child(status_banner(
-                "Validation",
+            card = card.child(status_banner(
+                "Error",
                 err.clone(),
                 BadgeTone::Danger,
                 &theme,
             ));
         }
-
         if let Some(banner) = self.render_probe_banner(&theme) {
-            form = form.child(banner);
+            card = card.child(banner);
         }
-
         if let Some(msg) = &self.save_feedback {
-            form = form.child(status_banner(
+            card = card.child(status_banner(
                 "Saved",
                 msg.clone(),
                 BadgeTone::Success,
@@ -1058,149 +1118,11 @@ impl Render for AuthModal {
             ));
         }
 
-        form = form
+        card = card
             .child(chrome::divider(&theme))
             .child(self.render_credentials_section(&theme, cx));
 
-        let mut header = div()
-            .flex()
-            .items_start()
-            .justify_between()
-            .gap(MedalTheme::space_3())
-            .px(px(metrics::SPACE_5))
-            .py(MedalTheme::space_4())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(MedalTheme::space_2())
-                            .child(
-                                div()
-                                    .text_size(MedalTheme::text_lg())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(heading),
-                            )
-                            .when(self.required && !provider_ready, |el| {
-                                el.child(chrome::badge(
-                                    "Setup Required",
-                                    BadgeTone::Warning,
-                                    &theme,
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(MedalTheme::text_sm())
-                            .text_color(theme.text_secondary)
-                            .child(subtitle),
-                    ),
-            );
-
-        if dismissible {
-            header = header.child(
-                chrome::icon_button("auth-close-btn", "×", ButtonVariant::Ghost, &theme).on_click(
-                    cx.listener(|_this, _ev, _window, cx| {
-                        cx.emit(AuthModalEvent::Close);
-                    }),
-                ),
-            );
-        }
-
-        let mut footer_left = div()
-            .flex()
-            .items_center()
-            .gap(MedalTheme::space_2())
-            .child(
-                chrome::button(
-                    "auth-test-connection-btn",
-                    if is_testing {
-                        "Testing..."
-                    } else {
-                        "Test Connection"
-                    },
-                    ButtonVariant::Secondary,
-                    ButtonSize::Md,
-                    &theme,
-                )
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    if !matches!(this.probe_state, ProbeUiState::Testing) {
-                        this.test_connection(cx);
-                    }
-                })),
-            );
-
-        if self.required && !provider_ready {
-            footer_left = footer_left.child(
-                chrome::button(
-                    "auth-skip-btn",
-                    "Later",
-                    ButtonVariant::Ghost,
-                    ButtonSize::Md,
-                    &theme,
-                )
-                .on_click(cx.listener(|_this, _ev, _window, cx| {
-                    cx.emit(AuthModalEvent::Close);
-                })),
-            );
-        }
-
-        let mut footer_right = div().flex().items_center().gap(MedalTheme::space_2());
-        if dismissible {
-            footer_right = footer_right.child(
-                chrome::button(
-                    "auth-done-btn",
-                    "Close",
-                    ButtonVariant::Ghost,
-                    ButtonSize::Md,
-                    &theme,
-                )
-                .on_click(cx.listener(|_this, _ev, _window, cx| {
-                    cx.emit(AuthModalEvent::Close);
-                })),
-            );
-        }
-        footer_right = footer_right.child(
-            chrome::button(
-                "auth-save-connect-btn",
-                "Save & Connect",
-                ButtonVariant::Primary,
-                ButtonSize::Md,
-                &theme,
-            )
-            .on_click(cx.listener(|this, _ev, _window, cx| this.save_and_connect(cx))),
-        );
-
-        chrome::card_shell(&theme)
-            .id("auth-modal-sheet")
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .w(px(580.0))
-            .max_w(px(620.0))
-            .rounded(MedalTheme::radius_xl())
-            .overflow_hidden()
-            .font_family(MedalTheme::ui_font())
-            .child(header)
-            .child(chrome::divider(&theme))
-            .child(form)
-            .child(chrome::divider(&theme))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(MedalTheme::space_2())
-                    .px(px(metrics::SPACE_5))
-                    .py(MedalTheme::space_3())
-                    .bg(theme.bg_sidebar)
-                    .child(footer_left)
-                    .child(footer_right),
-            )
+        card
     }
 }
 
@@ -1214,7 +1136,7 @@ fn field_label(label: &'static str, theme: &MedalTheme) -> gpui::Div {
 
 fn status_banner(
     tag: &'static str,
-    message: impl Into<gpui::SharedString>,
+    message: impl Into<SharedString>,
     tone: BadgeTone,
     theme: &MedalTheme,
 ) -> gpui::Div {
@@ -1251,19 +1173,11 @@ fn status_banner(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(MedalTheme::text_sm())
+                .text_size(MedalTheme::text_xs())
                 .text_color(text_color)
                 .child(message.into()),
         )
 }
-
-trait WhenExt: Sized {
-    fn when(self, condition: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if condition { f(self) } else { self }
-    }
-}
-
-impl WhenExt for gpui::Div {}
 
 #[cfg(test)]
 mod tests {
@@ -1271,7 +1185,6 @@ mod tests {
 
     #[test]
     fn provider_auth_update_construction_for_official_ollama_and_custom_gateways() {
-        // Official Anthropic with default URL omits base_url & protocol so catalog defaults apply
         let anthropic = build_provider_auth_update(&AuthFormDraft {
             preset_id: "anthropic".to_owned(),
             custom_provider_id: String::new(),
@@ -1288,7 +1201,6 @@ mod tests {
         assert_eq!(anthropic.protocol, None);
         assert!(!anthropic.is_custom);
 
-        // Missing key for official provider without existing credential fails cleanly
         let missing_key = build_provider_auth_update(&AuthFormDraft {
             preset_id: "openai".to_owned(),
             custom_provider_id: String::new(),
@@ -1300,7 +1212,6 @@ mod tests {
         });
         assert!(missing_key.is_err());
 
-        // Keyless local Ollama sets is_custom = true so AuthStore allows empty secret
         let ollama = build_provider_auth_update(&AuthFormDraft {
             preset_id: "ollama".to_owned(),
             custom_provider_id: String::new(),
@@ -1317,7 +1228,6 @@ mod tests {
         assert_eq!(ollama.protocol, Some(WireProtocol::OllamaNative));
         assert!(ollama.is_custom);
 
-        // Custom gateway requires valid http(s) URL and preserves selected protocol & default model
         let bad_url = build_provider_auth_update(&AuthFormDraft {
             preset_id: "custom".to_owned(),
             custom_provider_id: "my-proxy".to_owned(),
@@ -1349,7 +1259,6 @@ mod tests {
         assert_eq!(custom.default_model.as_deref(), Some("gpt-custom"));
         assert!(custom.is_custom);
 
-        // Probe command validation succeeds for custom gateway and preserves WireProtocol
         let probe = build_probe_provider_command(&AuthFormDraft {
             preset_id: "custom".to_owned(),
             custom_provider_id: "local-vllm".to_owned(),
@@ -1412,16 +1321,15 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        // API key editor starts masked and default Anthropic URL is pre-populated
         modal.read_with(vcx, |m, cx| {
             assert!(m.api_key_editor.read(cx).is_masked());
             assert_eq!(
                 m.base_url_editor.read(cx).text(),
                 "https://api.anthropic.com"
             );
+            assert!(!m.has_composing_editor(cx));
         });
 
-        // Enter API key and run Test Connection -> transitions to Testing, then Ok on ProbeFinished
         modal.update(vcx, |m, cx| {
             m.api_key_editor
                 .update(cx, |ed, cx| ed.set_text("sk-ant-valid-123456", cx));
@@ -1442,8 +1350,12 @@ mod tests {
             assert_eq!(m.probe_state, ProbeUiState::Ok("200 OK (42ms)".to_owned()));
         });
 
-        // Save & Connect emits SaveProviderAuth with normalized payload
         modal.update(vcx, AuthModal::save_and_connect);
+        vcx.run_until_parked();
+
+        modal.update(vcx, |m, cx| {
+            m.request_remove_provider("anthropic".to_owned(), cx);
+        });
         vcx.run_until_parked();
 
         let captured = events.borrow();
@@ -1458,6 +1370,11 @@ mod tests {
                 if update.provider_id == "anthropic"
                     && update.api_key.as_deref() == Some("sk-ant-valid-123456")
                     && update.base_url.is_none()
+        )));
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            AuthModalEvent::RequestConfirm(ConfirmAction::RemoveProviderAuth { provider_id })
+                if provider_id == "anthropic"
         )));
     }
 }

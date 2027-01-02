@@ -1,50 +1,39 @@
-//! Application settings modal: Appearance, Sandbox Policy, and Permissions.
+//! macOS split-sheet Settings modal: Appearance, Models & Providers, Approver, Sandbox,
+//! Permissions, and Skills & Runtime.
 
 use std::fmt;
 use std::path::PathBuf;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    relative,
 };
-use medal_app::sandbox::SandboxPolicyUpdate;
-use medal_core::{PolicyAction, PolicyRule};
-use medal_protocol::CapabilityKind;
+use medal_app::auth::{normalize_provider_id, validate_http_url};
+use medal_app::resume::{ResumeConfig, ResumeFileConfig};
+use medal_app::sandbox::{SandboxPolicyConfig, SandboxPolicyUpdate, SandboxPreferences};
+use medal_bootstrap::config::CustomModelConfig;
+use medal_bootstrap::reviewer::{ApprovalConfig, Fallback, Reviewer, validate_profile_name};
+use medal_core::{CacheTtl, PolicyAction, PolicyRule};
+use medal_protocol::{CapabilityKind, PolicyMode, WireProtocol};
 
-use crate::runtime::protocol::UiCommand;
-use crate::state::types::{ActiveModal, ThemePreference};
+use crate::runtime::protocol::{
+    ApproverProfileDraft, ApproverTestTarget, ConfigSnapshot, DefaultSettingsPatch,
+    MemoryFileSummary, RuntimePreferencesPatch, RuntimePrefsView, SkillSummary, UiCommand,
+};
+use crate::state::types::{ConfirmAction, SettingsSection, ThemePreference};
 use crate::state::{AppState, SessionViewModel};
 use crate::theme::{MedalTheme, metrics};
+use crate::ui::modals::auth::{AuthModal, AuthModalEvent};
+use crate::ui::modals::model_picker::format_context_window;
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome,
 };
 
-/// Active section tab displayed inside [`SettingsModal`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum SettingsTab {
-    /// Theme preference (`System` / `Dark` / `Light`) and session overview.
-    #[default]
-    Appearance,
-    /// Session-scoped OS process sandbox controls (`SandboxPolicyUpdate`).
-    Sandbox,
-    /// Static permission rules (`PolicyRule`), disk config reload, and credentials link.
-    Permissions,
-}
-
-impl SettingsTab {
-    /// All settings tabs in display order.
-    pub const ALL: [Self; 3] = [Self::Appearance, Self::Sandbox, Self::Permissions];
-
-    /// Display label for the tab strip.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Appearance => "Appearance",
-            Self::Sandbox => "Sandbox Policy",
-            Self::Permissions => "Permissions",
-        }
-    }
-}
+/// Backwards-compatible alias for [`SettingsSection`].
+pub type SettingsTab = SettingsSection;
 
 /// Selectable permission capability option in the Quick Add Rule form.
 const CAPABILITY_OPTIONS: &[(Option<CapabilityKind>, &str, &str)] = &[
@@ -62,15 +51,172 @@ const CAPABILITY_OPTIONS: &[(Option<CapabilityKind>, &str, &str)] = &[
     (Some(CapabilityKind::Subagent), "Subagent", "subagent"),
 ];
 
+/// Default reasoning effort options in Models -> Defaults & Catalog.
+const EFFORT_OPTIONS: &[(&str, &str)] = &[
+    ("", "Auto"),
+    ("off", "Off"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("xhigh", "XHigh"),
+    ("max", "Max"),
+];
+
+/// Selectable wire protocols for custom models (`[models.<id>]`).
+const CUSTOM_MODEL_PROTOCOLS: &[(Option<WireProtocol>, &str, &str)] = &[
+    (None, "Auto", "auto"),
+    (Some(WireProtocol::OpenAiChat), "OpenAI Chat", "openai-chat"),
+    (
+        Some(WireProtocol::OpenAiResponses),
+        "OpenAI Responses",
+        "openai-responses",
+    ),
+    (
+        Some(WireProtocol::AnthropicMessages),
+        "Anthropic",
+        "anthropic",
+    ),
+    (Some(WireProtocol::GoogleGemini), "Gemini", "gemini"),
+    (Some(WireProtocol::OllamaNative), "Ollama", "ollama"),
+];
+
+/// Kind of delegated reviewer profile in Settings -> Approver.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ApproverKind {
+    /// Universal CLI reviewer (`type = "cli"`).
+    #[default]
+    Cli,
+    /// Medal model reviewer (`type = "agent"`).
+    Agent,
+    /// Raw JSON stdin/stdout hook (`type = "command"`).
+    Command,
+}
+
+impl ApproverKind {
+    /// All reviewer kinds in display order.
+    pub const ALL: [Self; 3] = [Self::Cli, Self::Agent, Self::Command];
+
+    /// Short pill label for the profile form.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cli => "CLI",
+            Self::Agent => "Agent",
+            Self::Command => "Command",
+        }
+    }
+}
+
+/// Pure form input for creating or updating a `[models.<id>]` entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomModelDraft {
+    /// Model identifier key under `[models.<id>]`.
+    pub model_id: String,
+    /// Optional provider ID override.
+    pub provider: String,
+    /// Optional wire protocol override.
+    pub protocol: Option<WireProtocol>,
+    /// Optional base URL override.
+    pub base_url: String,
+    /// Optional context window size in tokens.
+    pub context_window: String,
+    /// Optional max output tokens per step.
+    pub max_output_tokens: String,
+    /// Whether the model supports extended thinking.
+    pub supports_thinking: bool,
+    /// Whether multi-turn history should preserve `reasoning_content`.
+    pub preserve_reasoning_content: bool,
+}
+
+/// Pure form input for creating a delegated reviewer profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApproverProfileForm {
+    /// Reviewer adapter kind (`Cli`, `Agent`, or `Command`).
+    pub kind: ApproverKind,
+    /// Profile name under `[approval.providers.<name>]`.
+    pub name: String,
+    /// Executable name or path (`Cli` / `Command`).
+    pub command: String,
+    /// Space-separated / quoted argument string (`Cli` / `Command`).
+    pub args: String,
+    /// Comma- or whitespace-separated environment variable names (`Cli` / `Command`).
+    pub pass_env: String,
+    /// Optional path to extra instructions markdown (`Cli` / `Agent`).
+    pub instructions_file: String,
+    /// Provider ID (`Agent`).
+    pub provider: String,
+    /// Model ID (`Agent`).
+    pub model: String,
+}
+
+/// Pure form input for top-level `[approval]` policy fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalPolicyDraft {
+    /// Active approver name (`"human"` or saved profile name).
+    pub active_provider: String,
+    /// Timeout string in seconds (`1..=300`).
+    pub timeout_secs: String,
+    /// Fallback action on reviewer timeout.
+    pub on_timeout: Fallback,
+    /// Fallback action on reviewer error.
+    pub on_error: Fallback,
+    /// Fallback action when reviewer escalates.
+    pub on_escalate: Fallback,
+    /// Fallback action on restricted tool calls.
+    pub on_restricted: Fallback,
+}
+
+/// Pure form input for Skills & Runtime preferences.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RuntimePreferencesDraft {
+    /// Enable Agent Skills discovery.
+    pub load_skills: bool,
+    /// Enable project memory discovery (`MEDAL.md` / `AGENTS.md` / `CLAUDE.md`).
+    pub load_project_memory: bool,
+    /// Require `read_file` before mutating existing files.
+    pub strict_read_before_edit: bool,
+    /// Run a synthesis step when hitting step/duration limits.
+    pub synthesize_on_max_steps: bool,
+    /// Max output tokens per step (empty clears override).
+    pub max_tokens: String,
+    /// Max steps per turn (empty or `0` = unlimited).
+    pub max_turn_steps: String,
+    /// Max steps per subagent (empty or `0` = unlimited).
+    pub max_subagent_steps: String,
+    /// Max provider retry attempts.
+    pub max_provider_retries: String,
+    /// Subagent timeout in seconds (empty or `0` = unlimited).
+    pub subagent_timeout_secs: String,
+    /// Session resume restoration flags.
+    pub resume: ResumeConfig,
+}
+
+/// Pure form input for persisting `[sandbox_policy]` defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxDefaultsDraft {
+    /// Allow writes inside `.git` (`.git/hooks` and `.git/config` stay locked).
+    pub allow_git_write: bool,
+    /// Include common developer build caches as writable.
+    pub include_dev_caches: bool,
+    /// Scrub sensitive secret env vars in sandboxed child processes.
+    pub scrub_secrets: bool,
+    /// Extra writable host directories.
+    pub extra_writable_paths: Vec<String>,
+    /// Host paths exempted from sensitive read denial.
+    pub allow_read_paths: Vec<String>,
+    /// Explicitly allowed Unix domain socket paths.
+    pub allow_unix_sockets: Vec<String>,
+}
+
 /// Events emitted by [`SettingsModal`] toward [`super::ModalHostView`].
 #[derive(Debug, Clone)]
 pub enum SettingsModalEvent {
-    /// Forward a [`UiCommand`] (`UpdateSandboxPolicy`, `AddPermissionRule`, `RemovePermissionRule`, `ReloadConfig`).
+    /// Forward a [`UiCommand`] to the active tab's background `SessionBridge`.
     SendCommand(UiCommand),
     /// Persist and apply a new [`ThemePreference`].
     SetThemePreference(ThemePreference),
-    /// Switch directly to the provider authentication modal.
-    OpenAuthModal,
+    /// Open a confirmation dialog for a destructive action (e.g. removing credentials).
+    RequestConfirm(ConfirmAction),
     /// Dismiss the settings modal.
     Close,
 }
@@ -127,6 +273,357 @@ pub fn build_permission_rule(
     })
 }
 
+/// Validate a [`CustomModelDraft`] and construct `(model_id, CustomModelConfig)`.
+///
+/// When `existing` is provided, preserves untouched advanced TOML fields (headers, proxy, timeouts).
+pub fn build_custom_model_config(
+    draft: &CustomModelDraft,
+    existing: Option<&CustomModelConfig>,
+) -> Result<(String, CustomModelConfig), String> {
+    let model_id = draft.model_id.trim().to_owned();
+    if model_id.is_empty() {
+        return Err("Model ID is required.".to_owned());
+    }
+
+    let provider = {
+        let norm = normalize_provider_id(&draft.provider);
+        (!norm.is_empty()).then_some(norm)
+    };
+    let base_url = validate_http_url(Some(&draft.base_url)).map_err(|err| err.to_string())?;
+    let context_window = parse_optional_positive_u64(&draft.context_window, "Context Window")?;
+    let max_output_tokens =
+        parse_optional_positive_u64(&draft.max_output_tokens, "Max Output Tokens")?;
+
+    let mut cfg = existing.cloned().unwrap_or_default();
+    cfg.provider = provider;
+    cfg.protocol = draft.protocol;
+    cfg.base_url = base_url;
+    cfg.context_window = context_window;
+    cfg.max_output_tokens = max_output_tokens;
+    cfg.supports_thinking = Some(draft.supports_thinking);
+    cfg.preserve_reasoning_content = Some(draft.preserve_reasoning_content);
+
+    Ok((model_id, cfg))
+}
+
+/// Parse a CLI argument string supporting single quotes, double quotes, and backslash escapes.
+pub fn parse_cli_args(raw: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if q == '"' && ch == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    } else {
+                        return Err("Trailing backslash inside double-quoted argument.".to_owned());
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                        in_token = true;
+                    } else {
+                        return Err("Trailing backslash in arguments.".to_owned());
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        args.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                c => {
+                    current.push(c);
+                    in_token = true;
+                }
+            },
+        }
+    }
+
+    if quote.is_some() {
+        return Err("Unclosed quote in CLI arguments.".to_owned());
+    }
+    if in_token {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+/// Parse a comma- or whitespace-separated list of environment variable names.
+pub fn parse_env_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Validate an [`ApproverProfileForm`] and build an [`ApproverProfileDraft`].
+pub fn build_approver_profile_draft(
+    form: &ApproverProfileForm,
+) -> Result<ApproverProfileDraft, String> {
+    let name = form.name.trim().to_owned();
+    validate_profile_name(&name).map_err(|err| err.to_string())?;
+
+    let instructions_file = trimmed_non_empty(&form.instructions_file).map(PathBuf::from);
+    match form.kind {
+        ApproverKind::Cli => {
+            let command = trimmed_non_empty(&form.command)
+                .ok_or_else(|| "Command is required for a CLI reviewer.".to_owned())?;
+            let args = parse_cli_args(&form.args)?;
+            let pass_env = parse_env_list(&form.pass_env);
+            Ok(ApproverProfileDraft::Cli {
+                name,
+                command: PathBuf::from(command),
+                args,
+                pass_env,
+                instructions_file,
+            })
+        }
+        ApproverKind::Agent => {
+            let provider = normalize_provider_id(&form.provider);
+            if provider.is_empty() {
+                return Err("Provider is required for an Agent reviewer.".to_owned());
+            }
+            let model = trimmed_non_empty(&form.model)
+                .ok_or_else(|| "Model ID is required for an Agent reviewer.".to_owned())?;
+            Ok(ApproverProfileDraft::Agent {
+                name,
+                provider,
+                model,
+                instructions_file,
+            })
+        }
+        ApproverKind::Command => {
+            let command = trimmed_non_empty(&form.command)
+                .ok_or_else(|| "Command path is required for a Command reviewer.".to_owned())?;
+            let args = parse_cli_args(&form.args)?;
+            let pass_env = parse_env_list(&form.pass_env);
+            Ok(ApproverProfileDraft::Command {
+                name,
+                command: PathBuf::from(command),
+                args,
+                pass_env,
+            })
+        }
+    }
+}
+
+/// Validate top-level [`ApprovalPolicyDraft`] fields against `base` and construct an [`ApprovalConfig`].
+pub fn build_approval_config_update(
+    base: &ApprovalConfig,
+    draft: &ApprovalPolicyDraft,
+) -> Result<ApprovalConfig, String> {
+    let timeout_secs: u64 = draft
+        .timeout_secs
+        .trim()
+        .parse()
+        .map_err(|_| "Timeout must be an integer between 1 and 300 seconds.".to_owned())?;
+    if !(1..=300).contains(&timeout_secs) {
+        return Err("Timeout must be between 1 and 300 seconds.".to_owned());
+    }
+
+    let active = draft.active_provider.trim().to_owned();
+    let provider = if active.is_empty() {
+        "human".to_owned()
+    } else {
+        active
+    };
+    if provider != "human" && !base.providers.contains_key(&provider) {
+        return Err(format!("Unknown approver profile '{provider}'."));
+    }
+
+    let mut next = base.clone();
+    next.provider = provider;
+    next.timeout_secs = timeout_secs;
+    next.on_timeout = draft.on_timeout;
+    next.on_error = draft.on_error;
+    next.on_escalate = draft.on_escalate;
+    next.on_restricted = draft.on_restricted;
+    Ok(next)
+}
+
+/// Build a [`DefaultSettingsPatch`] from Models -> Defaults form values.
+pub fn build_default_settings_patch(
+    raw_provider: &str,
+    raw_model: &str,
+    effort: &str,
+    cache_ttl: CacheTtl,
+) -> DefaultSettingsPatch {
+    DefaultSettingsPatch {
+        provider: Some(normalize_provider_id(raw_provider)),
+        model: Some(raw_model.trim().to_owned()),
+        effort: Some(effort.trim().to_owned()),
+        policy_mode: None,
+        cache_ttl: Some(cache_ttl),
+    }
+}
+
+/// Validate and build a [`RuntimePreferencesPatch`] from Skills & Runtime form values.
+pub fn build_runtime_preferences_patch(
+    draft: &RuntimePreferencesDraft,
+) -> Result<RuntimePreferencesPatch, String> {
+    let max_tokens = parse_optional_positive_u32(&draft.max_tokens, "Max Tokens")?;
+    let max_turn_steps = parse_optional_limit_usize(&draft.max_turn_steps, "Max Turn Steps")?;
+    let max_subagent_steps =
+        parse_optional_limit_usize(&draft.max_subagent_steps, "Max Subagent Steps")?;
+    let max_provider_retries = parse_u32_in_range(
+        &draft.max_provider_retries,
+        "Max Provider Retries",
+        0,
+        20,
+        5,
+    )?;
+    let subagent_timeout_secs =
+        parse_optional_limit_u64(&draft.subagent_timeout_secs, "Subagent Timeout")?;
+
+    Ok(RuntimePreferencesPatch {
+        load_skills: Some(draft.load_skills),
+        load_project_memory: Some(draft.load_project_memory),
+        strict_read_before_edit: Some(draft.strict_read_before_edit),
+        synthesize_on_max_steps: Some(draft.synthesize_on_max_steps),
+        max_tokens: Some(max_tokens),
+        max_turn_steps: Some(max_turn_steps),
+        max_subagent_steps: Some(max_subagent_steps),
+        max_provider_retries: Some(max_provider_retries),
+        subagent_timeout_secs: Some(subagent_timeout_secs),
+        resume: Some(ResumeFileConfig {
+            restore_model: Some(draft.resume.restore_model),
+            restore_effort: Some(draft.resume.restore_effort),
+            restore_mode: Some(draft.resume.restore_mode),
+            restore_bypass_modes: Some(draft.resume.restore_bypass_modes),
+        }),
+        sandbox_policy: None,
+    })
+}
+
+/// Build a persistent [`SandboxPolicyConfig`] preserving untouched TOML-only lists from `base`.
+pub fn build_sandbox_policy_config(
+    base: Option<&SandboxPreferences>,
+    draft: &SandboxDefaultsDraft,
+) -> SandboxPolicyConfig {
+    let to_paths = |items: &[String]| -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for item in items {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                let pb = PathBuf::from(trimmed);
+                if !out.contains(&pb) {
+                    out.push(pb);
+                }
+            }
+        }
+        out
+    };
+
+    SandboxPolicyConfig {
+        allow_git_write: Some(draft.allow_git_write),
+        allow_loopback: Some(base.is_none_or(|b| b.allow_loopback)),
+        include_dev_caches: Some(draft.include_dev_caches),
+        scrub_secrets: Some(draft.scrub_secrets),
+        extra_writable_paths: to_paths(&draft.extra_writable_paths),
+        allow_read_paths: to_paths(&draft.allow_read_paths),
+        allow_unix_sockets: to_paths(&draft.allow_unix_sockets),
+        pass_env: base.map_or_else(Vec::new, |b| b.pass_env.clone()),
+        extra_scrub_env: base.map_or_else(Vec::new, |b| b.extra_scrub_env.clone()),
+        allowed_domains: base.map_or_else(Vec::new, |b| b.allowed_domains.clone()),
+    }
+}
+
+fn trimmed_non_empty(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn parse_optional_positive_u64(raw: &str, label: &str) -> Result<Option<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val: u64 = trimmed
+        .parse()
+        .map_err(|_| format!("{label} must be a positive integer."))?;
+    if val == 0 {
+        return Err(format!("{label} must be greater than 0."));
+    }
+    Ok(Some(val))
+}
+
+fn parse_optional_positive_u32(raw: &str, label: &str) -> Result<Option<u32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val: u32 = trimmed
+        .parse()
+        .map_err(|_| format!("{label} must be a positive integer."))?;
+    if val == 0 {
+        return Err(format!("{label} must be greater than 0."));
+    }
+    Ok(Some(val))
+}
+
+fn parse_optional_limit_usize(raw: &str, label: &str) -> Result<Option<usize>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val: usize = trimmed
+        .parse()
+        .map_err(|_| format!("{label} must be a non-negative integer (0 = unlimited)."))?;
+    Ok((val > 0).then_some(val))
+}
+
+fn parse_optional_limit_u64(raw: &str, label: &str) -> Result<Option<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val: u64 = trimmed
+        .parse()
+        .map_err(|_| format!("{label} must be a non-negative integer (0 = unlimited)."))?;
+    Ok((val > 0).then_some(val))
+}
+
+fn parse_u32_in_range(
+    raw: &str,
+    label: &str,
+    min: u32,
+    max: u32,
+    default: u32,
+) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(default);
+    }
+    let val: u32 = trimmed
+        .parse()
+        .map_err(|_| format!("{label} must be an integer between {min} and {max}."))?;
+    if !(min..=max).contains(&val) {
+        return Err(format!("{label} must be between {min} and {max}."));
+    }
+    Ok(val)
+}
+
 const fn capability_slug(capability: Option<CapabilityKind>) -> &'static str {
     match capability {
         None => "any",
@@ -155,14 +652,124 @@ const fn capability_display_label(capability: Option<CapabilityKind>) -> &'stati
     }
 }
 
-/// Three-tab desktop settings modal (Appearance, Sandbox Policy, Permissions).
+const fn wire_protocol_label(protocol: WireProtocol) -> &'static str {
+    match protocol {
+        WireProtocol::AnthropicMessages => "Anthropic",
+        WireProtocol::OpenAiResponses => "OpenAI Responses",
+        WireProtocol::OpenAiChat => "OpenAI Chat",
+        WireProtocol::GoogleGemini => "Gemini",
+        WireProtocol::OllamaNative => "Ollama",
+        _ => "Custom",
+    }
+}
+
+const fn section_heading(section: SettingsSection) -> &'static str {
+    match section {
+        SettingsSection::Appearance => "Appearance",
+        SettingsSection::Models => "Models & Providers",
+        SettingsSection::Approver => "Approver",
+        SettingsSection::Sandbox => "Sandbox",
+        SettingsSection::Permissions => "Permissions",
+        SettingsSection::Runtime => "Skills & Runtime",
+    }
+}
+
+const fn section_rail_label(section: SettingsSection) -> &'static str {
+    match section {
+        SettingsSection::Appearance => "Appearance",
+        SettingsSection::Models => "Models",
+        SettingsSection::Approver => "Approver",
+        SettingsSection::Sandbox => "Sandbox",
+        SettingsSection::Permissions => "Permissions",
+        SettingsSection::Runtime => "Skills & Runtime",
+    }
+}
+
+const fn section_rail_glyph(section: SettingsSection) -> &'static str {
+    match section {
+        SettingsSection::Appearance => "◐",
+        SettingsSection::Models => "◈",
+        SettingsSection::Approver => "✓",
+        SettingsSection::Sandbox => "⬡",
+        SettingsSection::Permissions => "⊘",
+        SettingsSection::Runtime => "⚙",
+    }
+}
+
+/// Snapshot fingerprint used to detect external [`ConfigSnapshot`] changes without clobbering
+/// active in-progress user edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotSyncKey {
+    approval: ApprovalConfig,
+    sandbox_prefs: SandboxPreferences,
+    runtime: RuntimePrefsView,
+    trust_project_config: bool,
+    has_project_config: bool,
+}
+
+impl SnapshotSyncKey {
+    fn from_snapshot(snap: &ConfigSnapshot) -> Self {
+        Self {
+            approval: snap.approval.clone(),
+            sandbox_prefs: snap.sandbox_prefs.clone(),
+            runtime: snap.runtime.clone(),
+            trust_project_config: snap.trust_project_config,
+            has_project_config: snap.has_project_config,
+        }
+    }
+}
+
+/// Native macOS split-sheet Settings configuration center.
+#[allow(clippy::struct_excessive_bools)]
 pub struct SettingsModal {
     app_state: Entity<AppState>,
     session: Entity<SessionViewModel>,
-    active_tab: SettingsTab,
+    active_section: SettingsSection,
+    last_app_section: SettingsSection,
+    hydrated_snapshot_key: Option<SnapshotSyncKey>,
 
-    // Sandbox Policy controls
+    // Embedded Providers & Credentials panel (Models section)
+    auth_panel: Entity<AuthModal>,
+
+    // Models -> Defaults & Catalog
+    default_provider_editor: Entity<TextEditor>,
+    default_model_editor: Entity<TextEditor>,
+    default_effort: String,
+    default_cache_ttl: CacheTtl,
+    models_syncing: bool,
+
+    // Models -> Custom Models ([models.<id>])
+    editing_custom_model_id: Option<String>,
+    custom_model_id_editor: Entity<TextEditor>,
+    custom_model_provider_editor: Entity<TextEditor>,
+    custom_model_protocol: Option<WireProtocol>,
+    custom_model_base_url_editor: Entity<TextEditor>,
+    custom_model_context_editor: Entity<TextEditor>,
+    custom_model_max_out_editor: Entity<TextEditor>,
+    custom_model_thinking: bool,
+    custom_model_preserve_reasoning: bool,
+
+    // Approver -> Top-level policy & Add Profile form
+    approver_active: String,
+    approver_timeout_editor: Entity<TextEditor>,
+    approver_on_timeout: Fallback,
+    approver_on_error: Fallback,
+    approver_on_escalate: Fallback,
+    approver_on_restricted: Fallback,
+    approver_form_kind: ApproverKind,
+    approver_name_editor: Entity<TextEditor>,
+    approver_command_editor: Entity<TextEditor>,
+    approver_args_editor: Entity<TextEditor>,
+    approver_pass_env_editor: Entity<TextEditor>,
+    approver_instructions_editor: Entity<TextEditor>,
+    approver_agent_provider_editor: Entity<TextEditor>,
+    approver_agent_model_editor: Entity<TextEditor>,
+    approver_testing: bool,
+
+    // Sandbox Policy controls (hydrated from ConfigSnapshot::sandbox_prefs)
     git_write_enabled: bool,
+    include_dev_caches: bool,
+    scrub_secrets: bool,
     writable_path_editor: Entity<TextEditor>,
     read_path_editor: Entity<TextEditor>,
     socket_path_editor: Entity<TextEditor>,
@@ -177,6 +784,18 @@ pub struct SettingsModal {
     rule_pattern_editor: Entity<TextEditor>,
     remove_selector_editor: Entity<TextEditor>,
 
+    // Skills & Runtime controls (hydrated from ConfigSnapshot::runtime)
+    runtime_load_skills: bool,
+    runtime_load_project_memory: bool,
+    runtime_strict_read_before_edit: bool,
+    runtime_synthesize_on_max_steps: bool,
+    runtime_max_tokens_editor: Entity<TextEditor>,
+    runtime_max_turn_steps_editor: Entity<TextEditor>,
+    runtime_max_subagent_steps_editor: Entity<TextEditor>,
+    runtime_max_provider_retries_editor: Entity<TextEditor>,
+    runtime_subagent_timeout_editor: Entity<TextEditor>,
+    runtime_resume: ResumeConfig,
+
     feedback: Option<(String, bool)>,
     scroll_handle: ScrollHandle,
     focus_handle: FocusHandle,
@@ -187,10 +806,12 @@ pub struct SettingsModal {
 impl fmt::Debug for SettingsModal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SettingsModal")
-            .field("active_tab", &self.active_tab)
+            .field("active_section", &self.active_section)
             .field("git_write_enabled", &self.git_write_enabled)
             .field("rule_action", &self.rule_action)
             .field("rule_capability", &self.rule_capability)
+            .field("approver_active", &self.approver_active)
+            .field("approver_form_kind", &self.approver_form_kind)
             .finish_non_exhaustive()
     }
 }
@@ -204,24 +825,144 @@ impl Focusable for SettingsModal {
 }
 
 impl SettingsModal {
-    /// Construct a new [`SettingsModal`] bound to `app_state` and the active `session`.
+    /// Construct a new [`SettingsModal`] opened on `app_state.settings_section`.
     pub fn new(
         app_state: Entity<AppState>,
         session: Entity<SessionViewModel>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let writable_path_editor =
-            cx.new(|cx| TextEditor::single_line("/path/to/writable/directory", cx));
+        let initial_section = app_state.read(cx).settings_section;
+        Self::new_for_section(app_state, session, initial_section, None, cx)
+    }
+
+    /// Construct a new [`SettingsModal`] opened on `initial_section` with an optional pre-selected
+    /// provider inside the embedded Providers & Credentials sub-panel.
+    #[allow(clippy::too_many_lines)]
+    pub fn new_for_section(
+        app_state: Entity<AppState>,
+        session: Entity<SessionViewModel>,
+        initial_section: SettingsSection,
+        initial_provider: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let app_for_auth = app_state.clone();
+        let session_for_auth = session.clone();
+        let auth_panel = cx
+            .new(|cx| AuthModal::new(app_for_auth, session_for_auth, initial_provider, false, cx));
+
+        let default_provider_editor =
+            cx.new(|cx| TextEditor::single_line("Auto (e.g. anthropic)", cx));
+        let default_model_editor =
+            cx.new(|cx| TextEditor::single_line("Auto (e.g. claude-sonnet-5-6)", cx));
+
+        let custom_model_id_editor =
+            cx.new(|cx| TextEditor::single_line("e.g. qwen3-coder-local", cx));
+        let custom_model_provider_editor =
+            cx.new(|cx| TextEditor::single_line("Optional (e.g. ollama)", cx));
+        let custom_model_base_url_editor =
+            cx.new(|cx| TextEditor::single_line("Optional (https://...)", cx));
+        let custom_model_context_editor = cx.new(|cx| TextEditor::single_line("e.g. 128000", cx));
+        let custom_model_max_out_editor = cx.new(|cx| TextEditor::single_line("e.g. 8192", cx));
+
+        let approver_timeout_editor = cx.new(|cx| {
+            let mut ed = TextEditor::single_line("1..300", cx);
+            ed.set_text("15", cx);
+            ed
+        });
+        let approver_name_editor = cx.new(|cx| TextEditor::single_line("e.g. claude-review", cx));
+        let approver_command_editor =
+            cx.new(|cx| TextEditor::single_line("e.g. claude or /usr/local/bin/reviewer", cx));
+        let approver_args_editor =
+            cx.new(|cx| TextEditor::single_line("--print --system-prompt {system_prompt}", cx));
+        let approver_pass_env_editor =
+            cx.new(|cx| TextEditor::single_line("Optional env vars (comma/space)", cx));
+        let approver_instructions_editor =
+            cx.new(|cx| TextEditor::single_line("Optional path (e.g. ~/.medal/rules.md)", cx));
+        let approver_agent_provider_editor =
+            cx.new(|cx| TextEditor::single_line("e.g. anthropic", cx));
+        let approver_agent_model_editor =
+            cx.new(|cx| TextEditor::single_line("e.g. claude-sonnet-5-6", cx));
+
+        let writable_path_editor = cx.new(|cx| TextEditor::single_line("/path/to/directory", cx));
         let read_path_editor =
             cx.new(|cx| TextEditor::single_line("~/.kube or ~/.docker/config.json", cx));
         let socket_path_editor = cx.new(|cx| TextEditor::single_line("/var/run/docker.sock", cx));
+
         let rule_pattern_editor =
             cx.new(|cx| TextEditor::single_line("Optional tool glob, e.g. shell_*", cx));
         let remove_selector_editor =
             cx.new(|cx| TextEditor::single_line("Rule ID or 1-based #index", cx));
 
+        let runtime_max_tokens_editor = cx.new(|cx| TextEditor::single_line("e.g. 16384", cx));
+        let runtime_max_turn_steps_editor =
+            cx.new(|cx| TextEditor::single_line("Unlimited (0)", cx));
+        let runtime_max_subagent_steps_editor =
+            cx.new(|cx| TextEditor::single_line("Unlimited (0)", cx));
+        let runtime_max_provider_retries_editor = cx.new(|cx| {
+            let mut ed = TextEditor::single_line("5", cx);
+            ed.set_text("5", cx);
+            ed
+        });
+        let runtime_subagent_timeout_editor =
+            cx.new(|cx| TextEditor::single_line("600 (0 = unlimited)", cx));
+
         let mut subscriptions = Vec::new();
-        subscriptions.push(cx.observe(&app_state, |_this, _state, cx| cx.notify()));
+        subscriptions.push(cx.observe(&app_state, |this, state, cx| {
+            let desired = state.read(cx).settings_section;
+            if desired != this.last_app_section {
+                this.last_app_section = desired;
+                if this.active_section != desired {
+                    this.active_section = desired;
+                    this.feedback = None;
+                }
+            }
+            this.sync_from_snapshot(cx);
+            cx.notify();
+        }));
+
+        subscriptions.push(cx.subscribe(
+            &auth_panel,
+            |_this, _panel, event: &AuthModalEvent, cx| match event {
+                AuthModalEvent::SendCommand(cmd) => {
+                    cx.emit(SettingsModalEvent::SendCommand(cmd.clone()));
+                }
+                AuthModalEvent::RequestConfirm(action) => {
+                    cx.emit(SettingsModalEvent::RequestConfirm(action.clone()));
+                }
+                AuthModalEvent::Close => cx.emit(SettingsModalEvent::Close),
+            },
+        ));
+
+        for editor in [
+            &default_provider_editor,
+            &default_model_editor,
+            &custom_model_id_editor,
+            &custom_model_provider_editor,
+            &custom_model_base_url_editor,
+            &custom_model_context_editor,
+            &custom_model_max_out_editor,
+            &approver_timeout_editor,
+            &approver_name_editor,
+            &approver_command_editor,
+            &approver_args_editor,
+            &approver_pass_env_editor,
+            &approver_instructions_editor,
+            &approver_agent_provider_editor,
+            &approver_agent_model_editor,
+            &runtime_max_tokens_editor,
+            &runtime_max_turn_steps_editor,
+            &runtime_max_subagent_steps_editor,
+            &runtime_max_provider_retries_editor,
+            &runtime_subagent_timeout_editor,
+        ] {
+            subscriptions.push(
+                cx.subscribe(editor, |_this, _ed, event: &TextEditorEvent, cx| {
+                    if matches!(event, TextEditorEvent::Cancel) {
+                        cx.emit(SettingsModalEvent::Close);
+                    }
+                }),
+            );
+        }
 
         subscriptions.push(cx.subscribe(
             &writable_path_editor,
@@ -264,13 +1005,48 @@ impl SettingsModal {
             },
         ));
 
-        let session_subscription = cx.observe(&session, |_this, _session, cx| cx.notify());
+        let session_subscription = Self::observe_session(&session, cx);
+        let last_app_section = app_state.read(cx).settings_section;
 
-        Self {
+        let mut modal = Self {
             app_state,
             session,
-            active_tab: SettingsTab::Appearance,
+            active_section: initial_section,
+            last_app_section,
+            hydrated_snapshot_key: None,
+            auth_panel,
+            default_provider_editor,
+            default_model_editor,
+            default_effort: String::new(),
+            default_cache_ttl: CacheTtl::Standard,
+            models_syncing: false,
+            editing_custom_model_id: None,
+            custom_model_id_editor,
+            custom_model_provider_editor,
+            custom_model_protocol: None,
+            custom_model_base_url_editor,
+            custom_model_context_editor,
+            custom_model_max_out_editor,
+            custom_model_thinking: false,
+            custom_model_preserve_reasoning: false,
+            approver_active: "human".to_owned(),
+            approver_timeout_editor,
+            approver_on_timeout: Fallback::Deny,
+            approver_on_error: Fallback::Deny,
+            approver_on_escalate: Fallback::Deny,
+            approver_on_restricted: Fallback::Deny,
+            approver_form_kind: ApproverKind::Cli,
+            approver_name_editor,
+            approver_command_editor,
+            approver_args_editor,
+            approver_pass_env_editor,
+            approver_instructions_editor,
+            approver_agent_provider_editor,
+            approver_agent_model_editor,
+            approver_testing: false,
             git_write_enabled: false,
+            include_dev_caches: true,
+            scrub_secrets: true,
             writable_path_editor,
             read_path_editor,
             socket_path_editor,
@@ -282,34 +1058,254 @@ impl SettingsModal {
             rule_capability: Some(CapabilityKind::FsWrite),
             rule_pattern_editor,
             remove_selector_editor,
+            runtime_load_skills: true,
+            runtime_load_project_memory: true,
+            runtime_strict_read_before_edit: true,
+            runtime_synthesize_on_max_steps: true,
+            runtime_max_tokens_editor,
+            runtime_max_turn_steps_editor,
+            runtime_max_subagent_steps_editor,
+            runtime_max_provider_retries_editor,
+            runtime_subagent_timeout_editor,
+            runtime_resume: ResumeConfig::default(),
             feedback: None,
             scroll_handle: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
             session_subscription,
-        }
+        };
+        modal.sync_from_snapshot(cx);
+        modal
     }
 
-    /// Rebind the modal to a newly active tab's [`SessionViewModel`].
+    /// Rebind the modal and embedded panels to a newly active session's [`SessionViewModel`].
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
-        self.session_subscription = cx.observe(&session, |_this, _session, cx| cx.notify());
-        self.session = session;
+        self.session_subscription = Self::observe_session(&session, cx);
+        self.session = session.clone();
+        self.auth_panel
+            .update(cx, |panel, cx| panel.set_session(session, cx));
+        self.hydrated_snapshot_key = None;
+        self.sync_from_snapshot(cx);
         cx.notify();
     }
 
-    /// Move keyboard focus to this modal so `Escape` dismissal works immediately.
+    /// Move keyboard focus to this modal (or into provider input when opened on Models).
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle);
         cx.notify();
     }
 
-    /// Switch the active [`SettingsTab`].
-    pub fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
-        if self.active_tab != tab {
-            self.active_tab = tab;
+    /// Active [`SettingsSection`] currently displayed in the split sheet.
+    pub const fn active_section(&self) -> SettingsSection {
+        self.active_section
+    }
+
+    /// Switch the active [`SettingsSection`] and synchronize [`AppState::settings_section`].
+    pub fn select_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        if self.active_section != section {
+            self.active_section = section;
+            self.last_app_section = section;
             self.feedback = None;
+            self.scroll_handle.scroll_to_item(0);
+            self.app_state.update(cx, |state, cx| {
+                state.set_settings_section(section, cx);
+            });
             cx.notify();
         }
+    }
+
+    /// Backwards-compatible alias for [`Self::select_section`].
+    pub fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.select_section(tab, cx);
+    }
+
+    /// Pre-select a provider inside the embedded Providers & Credentials sub-panel.
+    pub fn select_provider(&mut self, provider_id: &str, cx: &mut Context<Self>) {
+        self.auth_panel.update(cx, |panel, cx| {
+            panel.select_initial_provider(provider_id, cx);
+        });
+    }
+
+    /// Borrow the embedded [`AuthModal`] panel entity.
+    pub const fn auth_panel(&self) -> &Entity<AuthModal> {
+        &self.auth_panel
+    }
+
+    /// Whether any text editor inside Settings (including embedded Providers) is actively composing
+    /// macOS CJK IME preedit text.
+    pub fn has_composing_editor(&self, cx: &App) -> bool {
+        if self.auth_panel.read(cx).has_composing_editor(cx) {
+            return true;
+        }
+        self.all_editors()
+            .into_iter()
+            .any(|ed| ed.read(cx).is_composing())
+    }
+
+    fn all_editors(&self) -> [&Entity<TextEditor>; 25] {
+        [
+            &self.default_provider_editor,
+            &self.default_model_editor,
+            &self.custom_model_id_editor,
+            &self.custom_model_provider_editor,
+            &self.custom_model_base_url_editor,
+            &self.custom_model_context_editor,
+            &self.custom_model_max_out_editor,
+            &self.approver_timeout_editor,
+            &self.approver_name_editor,
+            &self.approver_command_editor,
+            &self.approver_args_editor,
+            &self.approver_pass_env_editor,
+            &self.approver_instructions_editor,
+            &self.approver_agent_provider_editor,
+            &self.approver_agent_model_editor,
+            &self.writable_path_editor,
+            &self.read_path_editor,
+            &self.socket_path_editor,
+            &self.rule_pattern_editor,
+            &self.remove_selector_editor,
+            &self.runtime_max_tokens_editor,
+            &self.runtime_max_turn_steps_editor,
+            &self.runtime_max_subagent_steps_editor,
+            &self.runtime_max_provider_retries_editor,
+            &self.runtime_subagent_timeout_editor,
+        ]
+    }
+
+    fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
+        cx.observe(session, |this, session, cx| {
+            let (sync_done, test_done) = {
+                let model = &session.read(cx).model;
+                (
+                    model.last_models_sync.is_some(),
+                    model.last_approver_test.is_some(),
+                )
+            };
+            if this.models_syncing && sync_done {
+                this.models_syncing = false;
+            }
+            if this.approver_testing && test_done {
+                this.approver_testing = false;
+            }
+            this.sync_from_snapshot(cx);
+            cx.notify();
+        })
+    }
+
+    fn config_snapshot<'a>(&self, cx: &'a App) -> Option<&'a ConfigSnapshot> {
+        self.session
+            .read(cx)
+            .model
+            .config_snapshot
+            .as_ref()
+            .or_else(|| self.app_state.read(cx).config_snapshot.as_ref())
+    }
+
+    fn sync_from_snapshot(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.config_snapshot(cx).cloned() else {
+            return;
+        };
+        let key = SnapshotSyncKey::from_snapshot(&snapshot);
+        if self.hydrated_snapshot_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.hydrated_snapshot_key = Some(key);
+
+        // Defaults & Catalog
+        let def_provider = snapshot
+            .runtime
+            .default_provider
+            .clone()
+            .unwrap_or_default();
+        let def_model = snapshot.runtime.default_model.clone().unwrap_or_default();
+        self.default_provider_editor
+            .update(cx, |ed, cx| ed.set_text(def_provider, cx));
+        self.default_model_editor
+            .update(cx, |ed, cx| ed.set_text(def_model, cx));
+        self.default_effort = snapshot
+            .runtime
+            .default_effort
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        self.default_cache_ttl = snapshot.runtime.cache_ttl;
+
+        // Approver
+        self.approver_active.clone_from(&snapshot.approval.provider);
+        self.approver_timeout_editor.update(cx, |ed, cx| {
+            ed.set_text(snapshot.approval.timeout_secs.to_string(), cx);
+        });
+        self.approver_on_timeout = snapshot.approval.on_timeout;
+        self.approver_on_error = snapshot.approval.on_error;
+        self.approver_on_escalate = snapshot.approval.on_escalate;
+        self.approver_on_restricted = snapshot.approval.on_restricted;
+
+        // Sandbox
+        self.git_write_enabled = snapshot.sandbox_prefs.allow_git_write;
+        self.include_dev_caches = snapshot.sandbox_prefs.include_dev_caches;
+        self.scrub_secrets = snapshot.sandbox_prefs.scrub_secrets;
+        self.session_writable_paths = snapshot
+            .sandbox_prefs
+            .extra_writable_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        self.session_read_paths = snapshot
+            .sandbox_prefs
+            .allow_read_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        self.session_sockets = snapshot
+            .sandbox_prefs
+            .allow_unix_sockets
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+
+        // Skills & Runtime
+        self.runtime_load_skills = snapshot.runtime.load_skills;
+        self.runtime_load_project_memory = snapshot.runtime.load_project_memory;
+        self.runtime_strict_read_before_edit = snapshot.runtime.strict_read_before_edit;
+        self.runtime_synthesize_on_max_steps = snapshot.runtime.synthesize_on_max_steps;
+        self.runtime_max_tokens_editor.update(cx, |ed, cx| {
+            ed.set_text(snapshot.runtime.max_tokens.to_string(), cx);
+        });
+        self.runtime_max_turn_steps_editor.update(cx, |ed, cx| {
+            ed.set_text(
+                snapshot
+                    .runtime
+                    .max_turn_steps
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                cx,
+            );
+        });
+        self.runtime_max_subagent_steps_editor.update(cx, |ed, cx| {
+            ed.set_text(
+                snapshot
+                    .runtime
+                    .max_subagent_steps
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                cx,
+            );
+        });
+        self.runtime_max_provider_retries_editor
+            .update(cx, |ed, cx| {
+                ed.set_text(snapshot.runtime.max_provider_retries.to_string(), cx);
+            });
+        self.runtime_subagent_timeout_editor.update(cx, |ed, cx| {
+            ed.set_text(
+                snapshot
+                    .runtime
+                    .subagent_timeout_secs
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                cx,
+            );
+        });
+        self.runtime_resume = snapshot.runtime.resume;
     }
 
     fn permission_rules<'a>(&self, cx: &'a App) -> &'a [PolicyRule] {
@@ -321,14 +1317,317 @@ impl SettingsModal {
         }
     }
 
+    // --- Section 2: Models & Providers actions ---
+
+    fn save_default_settings(&mut self, cx: &mut Context<Self>) {
+        let patch = build_default_settings_patch(
+            self.default_provider_editor.read(cx).text(),
+            self.default_model_editor.read(cx).text(),
+            &self.default_effort,
+            self.default_cache_ttl,
+        );
+        self.feedback = Some(("Saved default model settings.".to_owned(), false));
+        cx.emit(SettingsModalEvent::SendCommand(
+            UiCommand::SaveDefaultSettings {
+                patch: Box::new(patch),
+            },
+        ));
+        cx.notify();
+    }
+
+    fn sync_models_dev(&mut self, cx: &mut Context<Self>) {
+        if self.models_syncing {
+            return;
+        }
+        self.models_syncing = true;
+        self.feedback = None;
+        self.session.update(cx, |session, _cx| {
+            session.model.last_models_sync = None;
+        });
+        cx.emit(SettingsModalEvent::SendCommand(UiCommand::SyncModelsDev));
+        cx.notify();
+    }
+
+    fn load_custom_model_for_edit(
+        &mut self,
+        id: String,
+        cfg: &CustomModelConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_custom_model_id = Some(id.clone());
+        self.custom_model_id_editor
+            .update(cx, |ed, cx| ed.set_text(id, cx));
+        self.custom_model_provider_editor.update(cx, |ed, cx| {
+            ed.set_text(cfg.provider.clone().unwrap_or_default(), cx);
+        });
+        self.custom_model_protocol = cfg.protocol;
+        self.custom_model_base_url_editor.update(cx, |ed, cx| {
+            ed.set_text(cfg.base_url.clone().unwrap_or_default(), cx);
+        });
+        self.custom_model_context_editor.update(cx, |ed, cx| {
+            ed.set_text(
+                cfg.context_window
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+                cx,
+            );
+        });
+        self.custom_model_max_out_editor.update(cx, |ed, cx| {
+            ed.set_text(
+                cfg.max_output_tokens
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+                cx,
+            );
+        });
+        self.custom_model_thinking = cfg.supports_thinking.unwrap_or(false);
+        self.custom_model_preserve_reasoning = cfg.preserve_reasoning_content.unwrap_or(false);
+        self.feedback = None;
+        cx.notify();
+    }
+
+    fn clear_custom_model_form(&mut self, cx: &mut Context<Self>) {
+        self.editing_custom_model_id = None;
+        self.custom_model_id_editor.update(cx, TextEditor::clear);
+        self.custom_model_provider_editor
+            .update(cx, TextEditor::clear);
+        self.custom_model_protocol = None;
+        self.custom_model_base_url_editor
+            .update(cx, TextEditor::clear);
+        self.custom_model_context_editor
+            .update(cx, TextEditor::clear);
+        self.custom_model_max_out_editor
+            .update(cx, TextEditor::clear);
+        self.custom_model_thinking = false;
+        self.custom_model_preserve_reasoning = false;
+        cx.notify();
+    }
+
+    fn save_custom_model(&mut self, cx: &mut Context<Self>) {
+        let draft = CustomModelDraft {
+            model_id: self.custom_model_id_editor.read(cx).text().to_owned(),
+            provider: self.custom_model_provider_editor.read(cx).text().to_owned(),
+            protocol: self.custom_model_protocol,
+            base_url: self.custom_model_base_url_editor.read(cx).text().to_owned(),
+            context_window: self.custom_model_context_editor.read(cx).text().to_owned(),
+            max_output_tokens: self.custom_model_max_out_editor.read(cx).text().to_owned(),
+            supports_thinking: self.custom_model_thinking,
+            preserve_reasoning_content: self.custom_model_preserve_reasoning,
+        };
+        let existing = self
+            .config_snapshot(cx)
+            .and_then(|snap| snap.custom_models.get(draft.model_id.trim()))
+            .cloned();
+
+        match build_custom_model_config(&draft, existing.as_ref()) {
+            Ok((id, config)) => {
+                self.clear_custom_model_form(cx);
+                self.feedback = Some((format!("Saved custom model '{id}'."), false));
+                cx.emit(SettingsModalEvent::SendCommand(
+                    UiCommand::UpsertCustomModel {
+                        id,
+                        config: Box::new(config),
+                    },
+                ));
+                cx.notify();
+            }
+            Err(err) => {
+                self.feedback = Some((err, true));
+                cx.notify();
+            }
+        }
+    }
+
+    fn remove_custom_model(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.editing_custom_model_id.as_deref() == Some(id.as_str()) {
+            self.clear_custom_model_form(cx);
+        }
+        self.feedback = Some((format!("Removed custom model '{id}'."), false));
+        cx.emit(SettingsModalEvent::SendCommand(
+            UiCommand::RemoveCustomModel { id },
+        ));
+        cx.notify();
+    }
+
+    // --- Section 3: Approver actions ---
+
+    fn current_approval_config(&self, cx: &App) -> ApprovalConfig {
+        self.config_snapshot(cx)
+            .map(|snap| snap.approval.clone())
+            .unwrap_or_default()
+    }
+
+    fn current_approval_policy_draft(&self, cx: &App) -> ApprovalPolicyDraft {
+        ApprovalPolicyDraft {
+            active_provider: self.approver_active.clone(),
+            timeout_secs: self.approver_timeout_editor.read(cx).text().to_owned(),
+            on_timeout: self.approver_on_timeout,
+            on_error: self.approver_on_error,
+            on_escalate: self.approver_on_escalate,
+            on_restricted: self.approver_on_restricted,
+        }
+    }
+
+    fn save_approval_policy(&mut self, cx: &mut Context<Self>) {
+        let base = self.current_approval_config(cx);
+        let draft = self.current_approval_policy_draft(cx);
+        match build_approval_config_update(&base, &draft) {
+            Ok(config) => {
+                let active = config.provider.clone();
+                self.feedback = Some((format!("Saved approval policy (active: {active})."), false));
+                cx.emit(SettingsModalEvent::SendCommand(
+                    UiCommand::SaveApprovalConfig {
+                        config: Box::new(config),
+                    },
+                ));
+                cx.notify();
+            }
+            Err(err) => {
+                self.feedback = Some((err, true));
+                cx.notify();
+            }
+        }
+    }
+
+    fn set_active_approver(&mut self, name: String, cx: &mut Context<Self>) {
+        self.approver_active = name;
+        self.save_approval_policy(cx);
+    }
+
+    fn test_saved_approver(&mut self, name: String, cx: &mut Context<Self>) {
+        self.approver_testing = true;
+        self.feedback = None;
+        self.session.update(cx, |session, _cx| {
+            session.model.last_approver_test = None;
+        });
+        cx.emit(SettingsModalEvent::SendCommand(UiCommand::TestApprover {
+            target: Box::new(ApproverTestTarget::Saved(name)),
+        }));
+        cx.notify();
+    }
+
+    fn remove_approver_profile(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.approver_active == name {
+            "human".clone_into(&mut self.approver_active);
+        }
+        self.feedback = Some((format!("Removing approver profile '{name}'..."), false));
+        cx.emit(SettingsModalEvent::SendCommand(
+            UiCommand::RemoveApproverProfile { name },
+        ));
+        cx.notify();
+    }
+
+    fn current_approver_profile_form(&self, cx: &App) -> ApproverProfileForm {
+        ApproverProfileForm {
+            kind: self.approver_form_kind,
+            name: self.approver_name_editor.read(cx).text().to_owned(),
+            command: self.approver_command_editor.read(cx).text().to_owned(),
+            args: self.approver_args_editor.read(cx).text().to_owned(),
+            pass_env: self.approver_pass_env_editor.read(cx).text().to_owned(),
+            instructions_file: self.approver_instructions_editor.read(cx).text().to_owned(),
+            provider: self
+                .approver_agent_provider_editor
+                .read(cx)
+                .text()
+                .to_owned(),
+            model: self.approver_agent_model_editor.read(cx).text().to_owned(),
+        }
+    }
+
+    fn test_cli_approver_draft(&mut self, cx: &mut Context<Self>) {
+        let form = self.current_approver_profile_form(cx);
+        match build_approver_profile_draft(&form) {
+            Ok(ApproverProfileDraft::Cli {
+                name,
+                command,
+                args,
+                pass_env,
+                instructions_file,
+            }) => {
+                self.approver_testing = true;
+                self.feedback = None;
+                self.session.update(cx, |session, _cx| {
+                    session.model.last_approver_test = None;
+                });
+                cx.emit(SettingsModalEvent::SendCommand(UiCommand::TestApprover {
+                    target: Box::new(ApproverTestTarget::CliDraft {
+                        name,
+                        command,
+                        args,
+                        pass_env,
+                        instructions_file,
+                    }),
+                }));
+                cx.notify();
+            }
+            Ok(_) => {
+                self.feedback =
+                    Some(("Draft test is available for CLI profiles.".to_owned(), true));
+                cx.notify();
+            }
+            Err(err) => {
+                self.feedback = Some((err, true));
+                cx.notify();
+            }
+        }
+    }
+
+    fn save_approver_profile(&mut self, cx: &mut Context<Self>) {
+        let form = self.current_approver_profile_form(cx);
+        let draft = match build_approver_profile_draft(&form) {
+            Ok(d) => d,
+            Err(err) => {
+                self.feedback = Some((err, true));
+                cx.notify();
+                return;
+            }
+        };
+
+        let mut base = self.current_approval_config(cx);
+        let (name, reviewer) = draft.into_reviewer();
+        base.providers.insert(name.clone(), reviewer);
+
+        let policy_draft = self.current_approval_policy_draft(cx);
+        match build_approval_config_update(&base, &policy_draft) {
+            Ok(config) => {
+                self.clear_approver_profile_form(cx);
+                self.feedback = Some((format!("Saved approver profile '{name}'."), false));
+                cx.emit(SettingsModalEvent::SendCommand(
+                    UiCommand::SaveApprovalConfig {
+                        config: Box::new(config),
+                    },
+                ));
+                cx.notify();
+            }
+            Err(err) => {
+                self.feedback = Some((err, true));
+                cx.notify();
+            }
+        }
+    }
+
+    fn clear_approver_profile_form(&mut self, cx: &mut Context<Self>) {
+        self.approver_name_editor.update(cx, TextEditor::clear);
+        self.approver_command_editor.update(cx, TextEditor::clear);
+        self.approver_args_editor.update(cx, TextEditor::clear);
+        self.approver_pass_env_editor.update(cx, TextEditor::clear);
+        self.approver_instructions_editor
+            .update(cx, TextEditor::clear);
+        self.approver_agent_provider_editor
+            .update(cx, TextEditor::clear);
+        self.approver_agent_model_editor
+            .update(cx, TextEditor::clear);
+    }
+
+    // --- Section 4: Sandbox actions ---
+
     fn toggle_git_write(&mut self, allow: bool, cx: &mut Context<Self>) {
         self.git_write_enabled = allow;
         self.feedback = Some((
             if allow {
-                "Enabled session .git write access (.git/hooks and .git/config stay locked)."
-                    .to_owned()
+                "Enabled session .git write access.".to_owned()
             } else {
-                "Restricted .git directory back to read-only for this session.".to_owned()
+                "Set .git directory back to read-only.".to_owned()
             },
             false,
         ));
@@ -351,7 +1650,7 @@ impl SettingsModal {
             self.session_writable_paths.push(raw.clone());
         }
         self.writable_path_editor.update(cx, TextEditor::clear);
-        self.feedback = Some((format!("Added writable sandbox path '{raw}'."), false));
+        self.feedback = Some((format!("Added writable path '{raw}'."), false));
         cx.emit(SettingsModalEvent::SendCommand(
             UiCommand::UpdateSandboxPolicy {
                 update: SandboxPolicyUpdate::AllowWrite(PathBuf::from(raw)),
@@ -360,13 +1659,18 @@ impl SettingsModal {
         cx.notify();
     }
 
+    fn remove_writable_path(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.session_writable_paths.len() {
+            self.session_writable_paths.remove(idx);
+            self.feedback = Some(("Removed path (Save Defaults to persist).".to_owned(), false));
+            cx.notify();
+        }
+    }
+
     fn add_read_path(&mut self, cx: &mut Context<Self>) {
         let raw = self.read_path_editor.read(cx).text().trim().to_owned();
         if raw.is_empty() {
-            self.feedback = Some((
-                "Enter a path to exempt from sensitive read blocking.".to_owned(),
-                true,
-            ));
+            self.feedback = Some(("Enter a path to allow read access.".to_owned(), true));
             cx.notify();
             return;
         }
@@ -383,10 +1687,18 @@ impl SettingsModal {
         cx.notify();
     }
 
+    fn remove_read_path(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.session_read_paths.len() {
+            self.session_read_paths.remove(idx);
+            self.feedback = Some(("Removed path (Save Defaults to persist).".to_owned(), false));
+            cx.notify();
+        }
+    }
+
     fn add_unix_socket(&mut self, cx: &mut Context<Self>) {
         let raw = self.socket_path_editor.read(cx).text().trim().to_owned();
         if raw.is_empty() {
-            self.feedback = Some(("Enter a Unix domain socket path to allow.".to_owned(), true));
+            self.feedback = Some(("Enter a Unix socket path to allow.".to_owned(), true));
             cx.notify();
             return;
         }
@@ -403,15 +1715,24 @@ impl SettingsModal {
         cx.notify();
     }
 
+    fn remove_unix_socket(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.session_sockets.len() {
+            self.session_sockets.remove(idx);
+            self.feedback = Some((
+                "Removed socket (Save Defaults to persist).".to_owned(),
+                false,
+            ));
+            cx.notify();
+        }
+    }
+
     fn reset_sandbox_policy(&mut self, cx: &mut Context<Self>) {
         self.git_write_enabled = false;
         self.session_writable_paths.clear();
         self.session_read_paths.clear();
         self.session_sockets.clear();
-        self.feedback = Some((
-            "Reset session sandbox policy back to disk configuration baseline.".to_owned(),
-            false,
-        ));
+        self.hydrated_snapshot_key = None;
+        self.feedback = Some(("Reset session sandbox overrides.".to_owned(), false));
         cx.emit(SettingsModalEvent::SendCommand(
             UiCommand::UpdateSandboxPolicy {
                 update: SandboxPolicyUpdate::Reset,
@@ -419,6 +1740,33 @@ impl SettingsModal {
         ));
         cx.notify();
     }
+
+    fn save_sandbox_defaults(&mut self, cx: &mut Context<Self>) {
+        let base = self.config_snapshot(cx).map(|snap| &snap.sandbox_prefs);
+        let policy = build_sandbox_policy_config(
+            base,
+            &SandboxDefaultsDraft {
+                allow_git_write: self.git_write_enabled,
+                include_dev_caches: self.include_dev_caches,
+                scrub_secrets: self.scrub_secrets,
+                extra_writable_paths: self.session_writable_paths.clone(),
+                allow_read_paths: self.session_read_paths.clone(),
+                allow_unix_sockets: self.session_sockets.clone(),
+            },
+        );
+        self.feedback = Some(("Saved sandbox defaults to config.toml.".to_owned(), false));
+        cx.emit(SettingsModalEvent::SendCommand(
+            UiCommand::SaveRuntimePreferences {
+                patch: Box::new(RuntimePreferencesPatch {
+                    sandbox_policy: Some(policy),
+                    ..RuntimePreferencesPatch::default()
+                }),
+            },
+        ));
+        cx.notify();
+    }
+
+    // --- Section 5: Permissions actions ---
 
     fn add_permission_rule(&mut self, cx: &mut Context<Self>) {
         let pattern = self.rule_pattern_editor.read(cx).text().to_owned();
@@ -431,7 +1779,7 @@ impl SettingsModal {
             Ok(rule) => {
                 let id = rule.id.clone();
                 self.rule_pattern_editor.update(cx, TextEditor::clear);
-                self.feedback = Some((format!("Requested permission rule '{id}'."), false));
+                self.feedback = Some((format!("Added rule '{id}'."), false));
                 cx.emit(SettingsModalEvent::SendCommand(
                     UiCommand::AddPermissionRule { rule },
                 ));
@@ -447,14 +1795,11 @@ impl SettingsModal {
     fn remove_permission_rule(&mut self, selector: &str, cx: &mut Context<Self>) {
         let cleaned = selector.trim().to_owned();
         if cleaned.is_empty() {
-            self.feedback = Some((
-                "Enter a rule ID or 1-based index to remove.".to_owned(),
-                true,
-            ));
+            self.feedback = Some(("Enter a rule ID or 1-based #index.".to_owned(), true));
             cx.notify();
             return;
         }
-        self.feedback = Some((format!("Removing permission rule '{cleaned}'..."), false));
+        self.feedback = Some((format!("Removed rule '{cleaned}'."), false));
         cx.emit(SettingsModalEvent::SendCommand(
             UiCommand::RemovePermissionRule { selector: cleaned },
         ));
@@ -469,20 +1814,73 @@ impl SettingsModal {
         self.remove_permission_rule(&selector, cx);
     }
 
-    fn open_auth_modal(&mut self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |state, cx| {
-            state.open_modal(
-                ActiveModal::Auth {
-                    initial_provider: None,
-                    required: false,
-                },
-                cx,
-            );
-        });
-        cx.emit(SettingsModalEvent::OpenAuthModal);
+    fn toggle_project_trust(&mut self, trust: bool, cx: &mut Context<Self>) {
+        self.feedback = Some((
+            if trust {
+                "Trusted project .medal.toml and reloading config.".to_owned()
+            } else {
+                "Revoked project .medal.toml trust and reloading config.".to_owned()
+            },
+            false,
+        ));
+        cx.emit(SettingsModalEvent::SendCommand(UiCommand::ReloadConfig {
+            trust_project: Some(trust),
+        }));
+        cx.notify();
     }
 
-    fn on_key_down(event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    // --- Section 6: Skills & Runtime actions ---
+
+    fn save_runtime_preferences(&mut self, cx: &mut Context<Self>) {
+        let draft = RuntimePreferencesDraft {
+            load_skills: self.runtime_load_skills,
+            load_project_memory: self.runtime_load_project_memory,
+            strict_read_before_edit: self.runtime_strict_read_before_edit,
+            synthesize_on_max_steps: self.runtime_synthesize_on_max_steps,
+            max_tokens: self.runtime_max_tokens_editor.read(cx).text().to_owned(),
+            max_turn_steps: self
+                .runtime_max_turn_steps_editor
+                .read(cx)
+                .text()
+                .to_owned(),
+            max_subagent_steps: self
+                .runtime_max_subagent_steps_editor
+                .read(cx)
+                .text()
+                .to_owned(),
+            max_provider_retries: self
+                .runtime_max_provider_retries_editor
+                .read(cx)
+                .text()
+                .to_owned(),
+            subagent_timeout_secs: self
+                .runtime_subagent_timeout_editor
+                .read(cx)
+                .text()
+                .to_owned(),
+            resume: self.runtime_resume,
+        };
+        match build_runtime_preferences_patch(&draft) {
+            Ok(patch) => {
+                self.feedback = Some(("Saved runtime preferences.".to_owned(), false));
+                cx.emit(SettingsModalEvent::SendCommand(
+                    UiCommand::SaveRuntimePreferences {
+                        patch: Box::new(patch),
+                    },
+                ));
+                cx.notify();
+            }
+            Err(err) => {
+                self.feedback = Some((err, true));
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_composing_editor(cx) {
+            return;
+        }
         let mods = event.keystroke.modifiers;
         if event.keystroke.key == "escape"
             && !mods.platform
@@ -495,55 +1893,102 @@ impl SettingsModal {
         }
     }
 
-    fn render_tab_bar(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut bar = div()
-            .flex()
-            .items_center()
-            .gap(MedalTheme::space_2())
-            .px(px(metrics::SPACE_5))
-            .py(MedalTheme::space_2())
-            .bg(theme.bg_sidebar);
+    // --- Left Category Rail ---
 
-        for tab in SettingsTab::ALL {
-            let active = self.active_tab == tab;
-            bar = bar.child(
-                chrome::interactive_pill(
-                    SharedString::from(format!("settings-tab-{}", tab.label())),
-                    tab.label(),
-                    BadgeTone::Accent,
-                    active,
-                    theme,
+    fn render_category_rail(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let provider_ready = self.session.read(cx).model.provider_ready;
+        let mut rail = div()
+            .w(px(176.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(theme.bg_sidebar)
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .p(MedalTheme::space_3())
+            .child(
+                div()
+                    .px(MedalTheme::space_2())
+                    .pt(px(2.0))
+                    .pb(MedalTheme::space_3())
+                    .text_size(MedalTheme::text_md())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text_primary)
+                    .child("Settings"),
+            );
+
+        for section in SettingsSection::ALL {
+            let active = self.active_section == section;
+            let show_attention = section == SettingsSection::Models && !provider_ready;
+            let (bg, text_color, weight) = if active {
+                (theme.accent_subtle, theme.accent, FontWeight::SEMIBOLD)
+            } else {
+                (
+                    theme.bg_canvas.opacity(0.0),
+                    theme.text_secondary,
+                    FontWeight::MEDIUM,
                 )
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.select_tab(tab, cx);
-                })),
+            };
+
+            rail = rail.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-rail-{}",
+                        section.label()
+                    )))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(MedalTheme::space_2())
+                    .px(MedalTheme::space_2())
+                    .py(px(7.0))
+                    .rounded(MedalTheme::radius_md())
+                    .bg(bg)
+                    .text_size(MedalTheme::text_sm())
+                    .font_weight(weight)
+                    .text_color(text_color)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.bg_surface_hover).text_color(theme.text_primary))
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.select_section(section, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(MedalTheme::space_2())
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(14.0))
+                                    .flex_shrink_0()
+                                    .text_size(MedalTheme::text_xs())
+                                    .child(section_rail_glyph(section)),
+                            )
+                            .child(div().truncate().child(section_rail_label(section))),
+                    )
+                    .when(show_attention, |el| {
+                        el.child(chrome::status_dot(BadgeTone::Warning, theme))
+                    }),
             );
         }
-        bar
+
+        rail
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn render_appearance_tab(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
-        let current_pref = self.app_state.read(cx).preferences.theme;
-        let model = &self.session.read(cx).model;
-        let active_model = if model.model_id.is_empty() {
-            "Unconfigured".to_owned()
-        } else if model.provider_id.is_empty() {
-            model.model_id.clone()
-        } else {
-            format!("{}/{}", model.provider_id, model.model_id)
-        };
-        let provider_count = if self.app_state.read(cx).auth_summaries.is_empty() {
-            model.configured_providers.len()
-        } else {
-            self.app_state.read(cx).auth_summaries.len()
-        };
+    // --- Section 1: Appearance ---
+
+    fn render_appearance_section(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
+        let prefs = &self.app_state.read(cx).preferences;
+        let current_pref = prefs.theme;
+        let notifications_enabled = prefs.notifications_enabled;
 
         let mut theme_cards = div().flex().items_center().gap(MedalTheme::space_2());
         for (pref, desc) in [
-            (ThemePreference::System, "Match macOS live"),
-            (ThemePreference::Dark, "Obsidian + Amber"),
-            (ThemePreference::Light, "Porcelain + Amber"),
+            (ThemePreference::System, "Match macOS"),
+            (ThemePreference::Dark, "Obsidian"),
+            (ThemePreference::Light, "Porcelain"),
         ] {
             let selected = current_pref == pref;
             theme_cards = theme_cards.child(
@@ -561,7 +2006,7 @@ impl SettingsModal {
                     .bg(if selected {
                         theme.accent_subtle
                     } else {
-                        theme.bg_input
+                        theme.bg_canvas
                     })
                     .border_1()
                     .border_color(if selected {
@@ -572,8 +2017,7 @@ impl SettingsModal {
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.bg_surface_hover))
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.feedback =
-                            Some((format!("Theme preference set to {}.", pref.label()), false));
+                        this.feedback = Some((format!("Theme set to {}.", pref.label()), false));
                         cx.emit(SettingsModalEvent::SetThemePreference(pref));
                         cx.notify();
                     }))
@@ -593,10 +2037,8 @@ impl SettingsModal {
                                     })
                                     .child(pref.label()),
                             )
-                            .child(if selected {
-                                chrome::badge("Active", BadgeTone::Accent, theme)
-                            } else {
-                                div()
+                            .when(selected, |el| {
+                                el.child(chrome::badge("Active", BadgeTone::Accent, theme))
                             }),
                     )
                     .child(
@@ -611,14 +2053,178 @@ impl SettingsModal {
         div()
             .flex()
             .flex_col()
-            .gap(MedalTheme::space_4())
+            .gap(MedalTheme::space_3())
+            .child(
+                group_card(theme)
+                    .child(card_heading("Theme", theme))
+                    .child(theme_cards),
+            )
+            .child(group_card(theme).child(toggle_row(
+                "settings-notifications-toggle",
+                "Desktop Notifications",
+                "Alert when approvals, questions, or turns finish in background.",
+                notifications_enabled,
+                theme,
+                cx.listener(move |this, _ev, _window, cx| {
+                    let next = !notifications_enabled;
+                    this.app_state.update(cx, |state, cx| {
+                        state.set_notifications_enabled(next, cx);
+                    });
+                    this.feedback = Some((
+                        if next {
+                            "Desktop notifications enabled.".to_owned()
+                        } else {
+                            "Desktop notifications muted.".to_owned()
+                        },
+                        false,
+                    ));
+                    cx.notify();
+                }),
+            )))
+    }
+
+    // --- Section 2: Models & Providers ---
+
+    #[allow(clippy::too_many_lines)]
+    fn render_models_section(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
+        let catalog_count = self
+            .config_snapshot(cx)
+            .map(|snap| snap.catalog_model_count)
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                let app_len = self.app_state.read(cx).catalog_models.len();
+                if app_len > 0 {
+                    app_len
+                } else {
+                    self.session.read(cx).model.catalog_models.len()
+                }
+            });
+        let last_sync = self.session.read(cx).model.last_models_sync.clone();
+        let custom_models: Vec<(String, CustomModelConfig)> = self
+            .config_snapshot(cx)
+            .map(|snap| {
+                snap.custom_models
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Defaults & Catalog card
+        let mut effort_row = div().flex().flex_wrap().gap(MedalTheme::space_1());
+        for &(val, label) in EFFORT_OPTIONS {
+            let active = self.default_effort == val;
+            effort_row = effort_row.child(
+                chrome::interactive_pill(
+                    SharedString::from(format!("settings-def-effort-{label}")),
+                    label,
+                    BadgeTone::Accent,
+                    active,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    val.clone_into(&mut this.default_effort);
+                    cx.notify();
+                })),
+            );
+        }
+
+        let cache_row = div()
+            .flex()
+            .items_center()
+            .gap(MedalTheme::space_1())
+            .child(
+                chrome::interactive_pill(
+                    "settings-cache-standard",
+                    "Standard",
+                    BadgeTone::Accent,
+                    self.default_cache_ttl == CacheTtl::Standard,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.default_cache_ttl = CacheTtl::Standard;
+                    cx.notify();
+                })),
+            )
+            .child(
+                chrome::interactive_pill(
+                    "settings-cache-extended",
+                    "Extended",
+                    BadgeTone::Accent,
+                    self.default_cache_ttl == CacheTtl::Extended,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.default_cache_ttl = CacheTtl::Extended;
+                    cx.notify();
+                })),
+            );
+
+        let sync_badge: Option<(SharedString, BadgeTone)> = if self.models_syncing {
+            Some((SharedString::from("Syncing..."), BadgeTone::Info))
+        } else {
+            match &last_sync {
+                Some(Ok(count)) => Some((
+                    SharedString::from(format!("Synced {count}")),
+                    BadgeTone::Success,
+                )),
+                Some(Err(_)) => Some((SharedString::from("Sync failed"), BadgeTone::Danger)),
+                None => None,
+            }
+        };
+
+        let mut defaults_card = group_card(theme)
+            .child(card_heading("Defaults & Catalog", theme))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(MedalTheme::space_2())
+                    .child(div().flex_1().min_w_0().child(labeled_field(
+                        "Default Provider",
+                        self.default_provider_editor.clone(),
+                        theme,
+                    )))
+                    .child(div().flex_1().min_w_0().child(labeled_field(
+                        "Default Model",
+                        self.default_model_editor.clone(),
+                        theme,
+                    ))),
+            )
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .gap(MedalTheme::space_1())
+                    .child(field_label("Default Reasoning Effort", theme))
+                    .child(effort_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .gap(MedalTheme::space_2())
-                    .child(section_title("Theme", theme))
-                    .child(theme_cards),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(MedalTheme::space_2())
+                            .child(field_label("Prompt Cache TTL", theme))
+                            .child(cache_row),
+                    )
+                    .child(
+                        chrome::button(
+                            "settings-save-defaults-btn",
+                            "Save Defaults",
+                            ButtonVariant::Primary,
+                            ButtonSize::Md,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.save_default_settings(cx);
+                        })),
+                    ),
             )
             .child(chrome::divider(theme))
             .child(
@@ -626,206 +2232,1102 @@ impl SettingsModal {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(MedalTheme::space_3())
-                    .p(MedalTheme::space_3())
-                    .rounded(MedalTheme::radius_md())
-                    .bg(theme.bg_input)
-                    .border_1()
-                    .border_color(theme.border_subtle)
+                    .gap(MedalTheme::space_2())
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .items_center()
+                            .gap(MedalTheme::space_2())
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_size(MedalTheme::text_sm())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text_primary)
-                                    .child("Provider Credentials"),
+                                    .child("models.dev Catalog"),
                             )
-                            .child(
-                                div()
-                                    .text_size(MedalTheme::text_xs())
-                                    .text_color(theme.text_muted)
-                                    .child(format!(
-                                        "{provider_count} saved provider credential(s) · Active: {active_model}"
-                                    )),
-                            ),
+                            .child(chrome::badge(
+                                format!("{catalog_count} models"),
+                                BadgeTone::Neutral,
+                                theme,
+                            ))
+                            .when_some(sync_badge, |el, (label, tone)| {
+                                el.child(chrome::badge(label, tone, theme))
+                            }),
                     )
                     .child(
                         chrome::button(
-                            "settings-appearance-auth-btn",
-                            "Manage Provider Credentials",
-                            ButtonVariant::Secondary,
-                            ButtonSize::Md,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _ev, _window, cx| this.open_auth_modal(cx))),
-                    ),
-            )
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn render_sandbox_tab(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
-        let sandbox_enabled = self.session.read(cx).model.sandbox_enabled;
-        let status_badge = if sandbox_enabled {
-            chrome::badge("Sandbox Active", BadgeTone::Success, theme)
-        } else {
-            chrome::badge("Sandbox Disabled", BadgeTone::Danger, theme)
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(MedalTheme::space_4())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(MedalTheme::space_3())
-                    .p(MedalTheme::space_3())
-                    .rounded(MedalTheme::radius_md())
-                    .bg(theme.bg_input)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(MedalTheme::space_2())
-                                    .child(
-                                        div()
-                                            .text_size(MedalTheme::text_sm())
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child("OS Process Sandbox"),
-                                    )
-                                    .child(status_badge),
-                            )
-                            .child(
-                                div()
-                                    .text_size(MedalTheme::text_xs())
-                                    .text_color(theme.text_muted)
-                                    .child(
-                                        "Overrides apply live to this session without weakening disk config.",
-                                    ),
-                            ),
-                    )
-                    .child(
-                        chrome::button(
-                            "sandbox-reset-btn",
-                            "Reset Session Sandbox",
+                            "settings-sync-models-dev-btn",
+                            if self.models_syncing {
+                                "Syncing..."
+                            } else {
+                                "Sync models.dev"
+                            },
                             ButtonVariant::Secondary,
                             ButtonSize::Sm,
                             theme,
                         )
-                        .on_click(
-                            cx.listener(|this, _ev, _window, cx| this.reset_sandbox_policy(cx)),
-                        ),
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.sync_models_dev(cx);
+                        })),
                     ),
+            );
+
+        if let Some(Err(err)) = &last_sync {
+            defaults_card = defaults_card.child(
+                div()
+                    .text_size(MedalTheme::text_xs())
+                    .text_color(theme.danger)
+                    .child(err.clone()),
+            );
+        }
+
+        // Custom Models card
+        let mut custom_list = div().flex().flex_col().gap(MedalTheme::space_1());
+        if custom_models.is_empty() {
+            custom_list = custom_list.child(
+                div()
+                    .px(MedalTheme::space_3())
+                    .py(MedalTheme::space_2())
+                    .rounded(MedalTheme::radius_md())
+                    .bg(theme.bg_canvas)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .text_size(MedalTheme::text_xs())
+                    .text_color(theme.text_muted)
+                    .child("No custom models configured."),
+            );
+        } else {
+            for (idx, (id, cfg)) in custom_models.iter().enumerate() {
+                let id_edit = id.clone();
+                let cfg_edit = cfg.clone();
+                let id_remove = id.clone();
+
+                let mut meta = div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(MedalTheme::space_1())
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font_family(MedalTheme::mono_font())
+                            .text_size(MedalTheme::text_xs())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(id.clone()),
+                    );
+                if let Some(provider) = &cfg.provider {
+                    meta = meta.child(chrome::badge(provider.clone(), BadgeTone::Accent, theme));
+                }
+                if let Some(proto) = cfg.protocol {
+                    meta = meta.child(chrome::badge(
+                        wire_protocol_label(proto),
+                        BadgeTone::Info,
+                        theme,
+                    ));
+                }
+                if let Some(ctx) = cfg.context_window {
+                    meta = meta.child(chrome::badge(
+                        format_context_window(ctx),
+                        BadgeTone::Neutral,
+                        theme,
+                    ));
+                }
+                if cfg.supports_thinking == Some(true) {
+                    meta = meta.child(chrome::badge("Thinking", BadgeTone::Success, theme));
+                }
+
+                let mut left = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(meta);
+                if let Some(url) = &cfg.base_url {
+                    left = left.child(
+                        div()
+                            .font_family(MedalTheme::mono_font())
+                            .text_size(MedalTheme::text_xs())
+                            .text_color(theme.text_muted)
+                            .truncate()
+                            .child(url.clone()),
+                    );
+                }
+
+                custom_list = custom_list.child(
+                    div()
+                        .id(("settings-custom-model-row", idx))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(MedalTheme::space_2())
+                        .px(MedalTheme::space_3())
+                        .py(MedalTheme::space_2())
+                        .rounded(MedalTheme::radius_md())
+                        .bg(theme.bg_canvas)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .child(left)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(MedalTheme::space_1())
+                                .child(
+                                    chrome::button(
+                                        ("settings-custom-model-edit", idx),
+                                        "Edit",
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Sm,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _ev, _window, cx| {
+                                            this.load_custom_model_for_edit(
+                                                id_edit.clone(),
+                                                &cfg_edit,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    chrome::button(
+                                        ("settings-custom-model-remove", idx),
+                                        "Remove",
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Sm,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _ev, _window, cx| {
+                                            this.remove_custom_model(id_remove.clone(), cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let mut proto_pills = div().flex().flex_wrap().gap(MedalTheme::space_1());
+        for &(proto, label, slug) in CUSTOM_MODEL_PROTOCOLS {
+            let active = self.custom_model_protocol == proto;
+            proto_pills = proto_pills.child(
+                chrome::interactive_pill(
+                    SharedString::from(format!("settings-cm-proto-{slug}")),
+                    label,
+                    BadgeTone::Info,
+                    active,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.custom_model_protocol = proto;
+                    cx.notify();
+                })),
+            );
+        }
+
+        let cm_heading = if let Some(editing) = &self.editing_custom_model_id {
+            format!("Edit Custom Model ({editing})")
+        } else {
+            "Custom Models".to_owned()
+        };
+
+        let custom_models_card = group_card(theme)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(MedalTheme::text_sm())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child(cm_heading),
+                    )
+                    .child(chrome::badge(
+                        format!("{}", custom_models.len()),
+                        BadgeTone::Neutral,
+                        theme,
+                    )),
+            )
+            .child(custom_list)
+            .child(chrome::divider(theme))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(MedalTheme::space_2())
+                    .child(div().flex_1().min_w_0().child(labeled_field(
+                        "Model ID",
+                        self.custom_model_id_editor.clone(),
+                        theme,
+                    )))
+                    .child(div().flex_1().min_w_0().child(labeled_field(
+                        "Provider",
+                        self.custom_model_provider_editor.clone(),
+                        theme,
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(MedalTheme::space_1())
+                    .child(field_label("Wire Protocol", theme))
+                    .child(proto_pills),
+            )
+            .child(labeled_field(
+                "Base URL",
+                self.custom_model_base_url_editor.clone(),
+                theme,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(MedalTheme::space_2())
+                    .child(div().flex_1().min_w_0().child(labeled_field(
+                        "Context Window",
+                        self.custom_model_context_editor.clone(),
+                        theme,
+                    )))
+                    .child(div().flex_1().min_w_0().child(labeled_field(
+                        "Max Output Tokens",
+                        self.custom_model_max_out_editor.clone(),
+                        theme,
+                    ))),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(MedalTheme::space_3())
-                    .p(MedalTheme::space_3())
-                    .rounded(MedalTheme::radius_md())
-                    .bg(theme.bg_input)
-                    .border_1()
-                    .border_color(theme.border_subtle)
+                    .flex_wrap()
+                    .gap(MedalTheme::space_2())
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .items_center()
+                            .gap(MedalTheme::space_2())
                             .child(
-                                div()
-                                    .text_size(MedalTheme::text_sm())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text_primary)
-                                    .child(".git Directory Write Access"),
+                                chrome::interactive_pill(
+                                    "settings-cm-thinking-toggle",
+                                    if self.custom_model_thinking {
+                                        "Thinking: On"
+                                    } else {
+                                        "Thinking: Off"
+                                    },
+                                    BadgeTone::Accent,
+                                    self.custom_model_thinking,
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _ev, _window, cx| {
+                                        this.custom_model_thinking = !this.custom_model_thinking;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
-                                div()
-                                    .text_size(MedalTheme::text_xs())
-                                    .text_color(theme.text_muted)
-                                    .child(".git/hooks and .git/config remain hard-protected."),
+                                chrome::interactive_pill(
+                                    "settings-cm-reasoning-toggle",
+                                    if self.custom_model_preserve_reasoning {
+                                        "Preserve Reasoning: On"
+                                    } else {
+                                        "Preserve Reasoning: Off"
+                                    },
+                                    BadgeTone::Info,
+                                    self.custom_model_preserve_reasoning,
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _ev, _window, cx| {
+                                        this.custom_model_preserve_reasoning =
+                                            !this.custom_model_preserve_reasoning;
+                                        cx.notify();
+                                    },
+                                )),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(MedalTheme::space_1())
+                            .gap(MedalTheme::space_2())
+                            .when(self.editing_custom_model_id.is_some(), |el| {
+                                el.child(
+                                    chrome::button(
+                                        "settings-cm-clear-btn",
+                                        "Cancel",
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Sm,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _ev, _window, cx| {
+                                            this.clear_custom_model_form(cx);
+                                        },
+                                    )),
+                                )
+                            })
                             .child(
-                                chrome::interactive_pill(
-                                    "sandbox-git-ro",
-                                    "Read-only",
-                                    BadgeTone::Neutral,
-                                    !self.git_write_enabled,
+                                chrome::button(
+                                    "settings-cm-save-btn",
+                                    "Save Model",
+                                    ButtonVariant::Primary,
+                                    ButtonSize::Sm,
                                     theme,
                                 )
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.toggle_git_write(false, cx);
-                                })),
-                            )
-                            .child(
-                                chrome::interactive_pill(
-                                    "sandbox-git-rw",
-                                    "Allow .git Write",
-                                    BadgeTone::Warning,
-                                    self.git_write_enabled,
-                                    theme,
-                                )
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.toggle_git_write(true, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _ev, _window, cx| {
+                                        this.save_custom_model(cx);
+                                    },
+                                )),
                             ),
                     ),
-            )
-            .child(render_path_input_group(
-                "Extra Writable Paths (extra_writable_paths)",
-                "sandbox-add-write-btn",
-                self.writable_path_editor.clone(),
-                &self.session_writable_paths,
-                BadgeTone::Accent,
-                theme,
-                cx.listener(|this, _ev, _window, cx| this.add_writable_path(cx)),
-            ))
-            .child(render_path_input_group(
-                "Read-Exempt Host Paths (allow_read_paths)",
-                "sandbox-add-read-btn",
-                self.read_path_editor.clone(),
-                &self.session_read_paths,
-                BadgeTone::Info,
-                theme,
-                cx.listener(|this, _ev, _window, cx| this.add_read_path(cx)),
-            ))
-            .child(render_path_input_group(
-                "Allowed Unix Domain Sockets (allow_unix_sockets)",
-                "sandbox-add-socket-btn",
-                self.socket_path_editor.clone(),
-                &self.session_sockets,
-                BadgeTone::Warning,
-                theme,
-                cx.listener(|this, _ev, _window, cx| this.add_unix_socket(cx)),
-            ))
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(MedalTheme::space_3())
+            .child(self.auth_panel.clone())
+            .child(defaults_card)
+            .child(custom_models_card)
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn render_permissions_tab(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
-        let rules: Vec<PolicyRule> = self.permission_rules(cx).to_vec();
+    // --- Section 3: Approver ---
 
-        let mut action_row = div().flex().flex_wrap().gap(MedalTheme::space_2());
+    #[allow(clippy::too_many_lines)]
+    fn render_approver_section(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
+        let approval = self.current_approval_config(cx);
+        let session_model = &self.session.read(cx).model;
+        let sandbox_enabled = session_model.sandbox_enabled;
+        let policy_mode = session_model.policy_mode;
+        let last_test = session_model.last_approver_test.clone();
+
+        let delegated_blocked = !sandbox_enabled
+            || matches!(policy_mode, PolicyMode::Yolo | PolicyMode::BypassApprovals);
+
+        let mut active_pills = div().flex().flex_wrap().gap(MedalTheme::space_1()).child(
+            chrome::interactive_pill(
+                "approver-active-human",
+                "human",
+                BadgeTone::Accent,
+                self.approver_active == "human",
+                theme,
+            )
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                "human".clone_into(&mut this.approver_active);
+                cx.notify();
+            })),
+        );
+
+        for name in approval.providers.keys() {
+            let is_active = self.approver_active == *name;
+            let name_click = name.clone();
+            active_pills = active_pills.child(
+                chrome::interactive_pill(
+                    SharedString::from(format!("approver-active-{name}")),
+                    name.clone(),
+                    BadgeTone::Accent,
+                    is_active,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.approver_active.clone_from(&name_click);
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut policy_card = group_card(theme)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(MedalTheme::space_2())
+                    .child(card_heading("Delegated Approval Policy", theme))
+                    .when(delegated_blocked, |el| {
+                        el.child(chrome::badge(
+                            "Requires Sandbox & Non-Bypass Mode",
+                            BadgeTone::Warning,
+                            theme,
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(MedalTheme::space_1())
+                    .child(field_label("Active Approver", theme))
+                    .child(active_pills),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(MedalTheme::space_3())
+                    .child(div().w(px(140.0)).child(labeled_field(
+                        "Timeout (1-300s)",
+                        self.approver_timeout_editor.clone(),
+                        theme,
+                    )))
+                    .child(div().flex_1())
+                    .child(
+                        chrome::button(
+                            "approver-save-policy-btn",
+                            "Save Policy",
+                            ButtonVariant::Primary,
+                            ButtonSize::Md,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.save_approval_policy(cx);
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(MedalTheme::space_2())
+                    .child(fallback_row(
+                        "on-timeout",
+                        "On Timeout",
+                        self.approver_on_timeout,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.approver_on_timeout = Fallback::Deny;
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.approver_on_timeout = Fallback::Human;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(fallback_row(
+                        "on-error",
+                        "On Error",
+                        self.approver_on_error,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.approver_on_error = Fallback::Deny;
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.approver_on_error = Fallback::Human;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(fallback_row(
+                        "on-escalate",
+                        "On Escalate",
+                        self.approver_on_escalate,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.approver_on_escalate = Fallback::Deny;
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.approver_on_escalate = Fallback::Human;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(fallback_row(
+                        "on-restricted",
+                        "On Restricted",
+                        self.approver_on_restricted,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.approver_on_restricted = Fallback::Deny;
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.approver_on_restricted = Fallback::Human;
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        if self.approver_testing || last_test.is_some() {
+            policy_card = policy_card.child(render_approver_test_box(
+                self.approver_testing,
+                last_test.as_ref(),
+                theme,
+            ));
+        }
+
+        // Saved profiles card
+        let mut profiles_list = div().flex().flex_col().gap(MedalTheme::space_1());
+        if approval.providers.is_empty() {
+            profiles_list = profiles_list.child(
+                div()
+                    .px(MedalTheme::space_3())
+                    .py(MedalTheme::space_2())
+                    .rounded(MedalTheme::radius_md())
+                    .bg(theme.bg_canvas)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .text_size(MedalTheme::text_xs())
+                    .text_color(theme.text_muted)
+                    .child("No reviewer profiles saved."),
+            );
+        } else {
+            for (idx, (name, reviewer)) in approval.providers.iter().enumerate() {
+                let is_active = approval.provider == *name;
+                let (kind_label, kind_tone) = match reviewer {
+                    Reviewer::Cli { .. } => ("CLI", BadgeTone::Info),
+                    Reviewer::Agent { .. } => ("Agent", BadgeTone::Accent),
+                    Reviewer::Command { .. } => ("Command", BadgeTone::Neutral),
+                    Reviewer::LegacyPi { .. } | Reviewer::LegacyCodex { .. } => {
+                        ("Retired", BadgeTone::Warning)
+                    }
+                };
+                let name_active = name.clone();
+                let name_test = name.clone();
+                let name_remove = name.clone();
+
+                profiles_list = profiles_list.child(
+                    div()
+                        .id(("approver-profile-row", idx))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(MedalTheme::space_2())
+                        .px(MedalTheme::space_3())
+                        .py(MedalTheme::space_2())
+                        .rounded(MedalTheme::radius_md())
+                        .bg(theme.bg_canvas)
+                        .border_1()
+                        .border_color(if is_active {
+                            theme.accent_border
+                        } else {
+                            theme.border_subtle
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(MedalTheme::space_1())
+                                        .child(
+                                            div()
+                                                .font_family(MedalTheme::mono_font())
+                                                .text_size(MedalTheme::text_xs())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .child(name.clone()),
+                                        )
+                                        .child(chrome::badge(kind_label, kind_tone, theme))
+                                        .when(is_active, |el| {
+                                            el.child(chrome::badge(
+                                                "Active",
+                                                BadgeTone::Accent,
+                                                theme,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(MedalTheme::mono_font())
+                                        .text_size(MedalTheme::text_xs())
+                                        .text_color(theme.text_muted)
+                                        .truncate()
+                                        .child(reviewer.description()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(MedalTheme::space_1())
+                                .when(!is_active, |el| {
+                                    el.child(
+                                        chrome::button(
+                                            ("approver-set-active", idx),
+                                            "Set Active",
+                                            ButtonVariant::Secondary,
+                                            ButtonSize::Sm,
+                                            theme,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _ev, _window, cx| {
+                                                this.set_active_approver(name_active.clone(), cx);
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    chrome::button(
+                                        ("approver-test-profile", idx),
+                                        "Test",
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Sm,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _ev, _window, cx| {
+                                            this.test_saved_approver(name_test.clone(), cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    chrome::button(
+                                        ("approver-remove-profile", idx),
+                                        "Remove",
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Sm,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _ev, _window, cx| {
+                                            this.remove_approver_profile(name_remove.clone(), cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let profiles_card = group_card(theme)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(card_heading("Reviewer Profiles", theme))
+                    .child(chrome::badge(
+                        format!("{}", approval.providers.len()),
+                        BadgeTone::Neutral,
+                        theme,
+                    )),
+            )
+            .child(profiles_list);
+
+        // Add Reviewer Profile card
+        let mut kind_pills = div().flex().items_center().gap(MedalTheme::space_1());
+        for kind in ApproverKind::ALL {
+            kind_pills = kind_pills.child(
+                chrome::interactive_pill(
+                    SharedString::from(format!("approver-kind-{}", kind.label())),
+                    kind.label(),
+                    BadgeTone::Accent,
+                    self.approver_form_kind == kind,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.approver_form_kind = kind;
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut add_card = group_card(theme)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(card_heading("Add Reviewer Profile", theme))
+                    .child(kind_pills),
+            )
+            .child(labeled_field(
+                "Profile Name",
+                self.approver_name_editor.clone(),
+                theme,
+            ));
+
+        match self.approver_form_kind {
+            ApproverKind::Cli => {
+                add_card = add_card
+                    .child(labeled_field(
+                        "Command",
+                        self.approver_command_editor.clone(),
+                        theme,
+                    ))
+                    .child(labeled_field(
+                        "Args",
+                        self.approver_args_editor.clone(),
+                        theme,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(MedalTheme::space_2())
+                            .child(div().flex_1().min_w_0().child(labeled_field(
+                                "Pass Env",
+                                self.approver_pass_env_editor.clone(),
+                                theme,
+                            )))
+                            .child(div().flex_1().min_w_0().child(labeled_field(
+                                "Instructions File",
+                                self.approver_instructions_editor.clone(),
+                                theme,
+                            ))),
+                    );
+            }
+            ApproverKind::Agent => {
+                add_card = add_card
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(MedalTheme::space_2())
+                            .child(div().flex_1().min_w_0().child(labeled_field(
+                                "Provider",
+                                self.approver_agent_provider_editor.clone(),
+                                theme,
+                            )))
+                            .child(div().flex_1().min_w_0().child(labeled_field(
+                                "Model",
+                                self.approver_agent_model_editor.clone(),
+                                theme,
+                            ))),
+                    )
+                    .child(labeled_field(
+                        "Instructions File",
+                        self.approver_instructions_editor.clone(),
+                        theme,
+                    ));
+            }
+            ApproverKind::Command => {
+                add_card = add_card
+                    .child(labeled_field(
+                        "Command (Absolute Path)",
+                        self.approver_command_editor.clone(),
+                        theme,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(MedalTheme::space_2())
+                            .child(div().flex_1().min_w_0().child(labeled_field(
+                                "Args",
+                                self.approver_args_editor.clone(),
+                                theme,
+                            )))
+                            .child(div().flex_1().min_w_0().child(labeled_field(
+                                "Pass Env",
+                                self.approver_pass_env_editor.clone(),
+                                theme,
+                            ))),
+                    );
+            }
+        }
+
+        add_card = add_card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(MedalTheme::space_2())
+                .when(self.approver_form_kind == ApproverKind::Cli, |el| {
+                    el.child(
+                        chrome::button(
+                            "approver-test-draft-btn",
+                            if self.approver_testing {
+                                "Testing..."
+                            } else {
+                                "Test Draft"
+                            },
+                            ButtonVariant::Secondary,
+                            ButtonSize::Md,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            if !this.approver_testing {
+                                this.test_cli_approver_draft(cx);
+                            }
+                        })),
+                    )
+                })
+                .child(
+                    chrome::button(
+                        "approver-save-profile-btn",
+                        "Save Profile",
+                        ButtonVariant::Primary,
+                        ButtonSize::Md,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.save_approver_profile(cx);
+                    })),
+                ),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(MedalTheme::space_3())
+            .child(policy_card)
+            .child(profiles_card)
+            .child(add_card)
+    }
+
+    // --- Section 4: Sandbox ---
+
+    #[allow(clippy::too_many_lines)]
+    fn render_sandbox_section(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
+        let sandbox_enabled = self.config_snapshot(cx).map_or_else(
+            || self.session.read(cx).model.sandbox_enabled,
+            |s| s.sandbox_enabled,
+        );
+        let read_only = self.config_snapshot(cx).is_some_and(|s| s.read_only);
+
+        let status_badge = if !sandbox_enabled {
+            chrome::badge("Disabled", BadgeTone::Danger, theme)
+        } else if read_only {
+            chrome::badge("Read-Only", BadgeTone::Warning, theme)
+        } else {
+            chrome::badge("Active", BadgeTone::Success, theme)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(MedalTheme::space_3())
+            .child(
+                group_card(theme).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(MedalTheme::space_2())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(MedalTheme::space_2())
+                                .child(card_heading("OS Process Sandbox", theme))
+                                .child(status_badge),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(MedalTheme::space_2())
+                                .child(
+                                    chrome::button(
+                                        "sandbox-reset-btn",
+                                        "Reset Session",
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Sm,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _ev, _window, cx| {
+                                            this.reset_sandbox_policy(cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    chrome::button(
+                                        "sandbox-save-defaults-btn",
+                                        "Save Defaults",
+                                        ButtonVariant::Primary,
+                                        ButtonSize::Sm,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _ev, _window, cx| {
+                                            this.save_sandbox_defaults(cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                ),
+            )
+            .child(
+                group_card(theme)
+                    .child(toggle_row(
+                        "sandbox-git-write-toggle",
+                        ".git Write Access",
+                        ".git/hooks and .git/config remain protected.",
+                        self.git_write_enabled,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.toggle_git_write(!this.git_write_enabled, cx);
+                        }),
+                    ))
+                    .child(chrome::divider(theme))
+                    .child(toggle_row(
+                        "sandbox-dev-caches-toggle",
+                        "Include Dev Caches",
+                        "Allow writes to existing Cargo, npm, Go, and XDG caches.",
+                        self.include_dev_caches,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.include_dev_caches = !this.include_dev_caches;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(chrome::divider(theme))
+                    .child(toggle_row(
+                        "sandbox-scrub-secrets-toggle",
+                        "Scrub Secret Env Vars",
+                        "Strip API keys and cloud tokens from child processes.",
+                        self.scrub_secrets,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.scrub_secrets = !this.scrub_secrets;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                group_card(theme)
+                    .child(Self::render_removable_path_group(
+                        "Extra Writable Paths",
+                        "sandbox-add-write-btn",
+                        "sandbox-rm-write",
+                        self.writable_path_editor.clone(),
+                        &self.session_writable_paths,
+                        BadgeTone::Accent,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| this.add_writable_path(cx)),
+                        Self::remove_writable_path,
+                        cx,
+                    ))
+                    .child(chrome::divider(theme))
+                    .child(Self::render_removable_path_group(
+                        "Allow Read Paths",
+                        "sandbox-add-read-btn",
+                        "sandbox-rm-read",
+                        self.read_path_editor.clone(),
+                        &self.session_read_paths,
+                        BadgeTone::Info,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| this.add_read_path(cx)),
+                        Self::remove_read_path,
+                        cx,
+                    ))
+                    .child(chrome::divider(theme))
+                    .child(Self::render_removable_path_group(
+                        "Allowed Unix Sockets",
+                        "sandbox-add-socket-btn",
+                        "sandbox-rm-socket",
+                        self.socket_path_editor.clone(),
+                        &self.session_sockets,
+                        BadgeTone::Warning,
+                        theme,
+                        cx.listener(|this, _ev, _window, cx| this.add_unix_socket(cx)),
+                        Self::remove_unix_socket,
+                        cx,
+                    )),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_removable_path_group(
+        label: &'static str,
+        button_id: &'static str,
+        remove_id_prefix: &'static str,
+        editor: Entity<TextEditor>,
+        paths: &[String],
+        tone: BadgeTone,
+        theme: &MedalTheme,
+        on_add: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+        on_remove: fn(&mut Self, usize, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut group = div()
+            .flex()
+            .flex_col()
+            .gap(MedalTheme::space_2())
+            .child(field_label(label, theme))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(MedalTheme::space_2())
+                    .child(div().flex_1().min_w_0().child(editor))
+                    .child(
+                        chrome::button(
+                            button_id,
+                            "Add",
+                            ButtonVariant::Secondary,
+                            ButtonSize::Md,
+                            theme,
+                        )
+                        .on_click(on_add),
+                    ),
+            );
+
+        if !paths.is_empty() {
+            let mut chips = div().flex().flex_wrap().gap(MedalTheme::space_1());
+            for (idx, path) in paths.iter().enumerate() {
+                chips = chips.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .pl(px(8.0))
+                        .pr(px(4.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(theme.bg_canvas)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(chrome::status_dot(tone, theme))
+                        .child(
+                            div()
+                                .font_family(MedalTheme::mono_font())
+                                .text_size(MedalTheme::text_xs())
+                                .text_color(theme.text_secondary)
+                                .child(path.clone()),
+                        )
+                        .child(
+                            div()
+                                .id((remove_id_prefix, idx))
+                                .px(px(4.0))
+                                .rounded_full()
+                                .text_size(MedalTheme::text_xs())
+                                .text_color(theme.text_muted)
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(theme.bg_surface_hover).text_color(theme.text_primary)
+                                })
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    on_remove(this, idx, cx);
+                                }))
+                                .child("×"),
+                        ),
+                );
+            }
+            group = group.child(chips);
+        }
+
+        group
+    }
+
+    // --- Section 5: Permissions ---
+
+    #[allow(clippy::too_many_lines)]
+    fn render_permissions_section(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
+        let rules: Vec<PolicyRule> = self.permission_rules(cx).to_vec();
+        let (has_project_cfg, trust_project) =
+            self.config_snapshot(cx).map_or((false, false), |s| {
+                (s.has_project_config, s.trust_project_config)
+            });
+
+        let mut action_row = div().flex().flex_wrap().gap(MedalTheme::space_1());
         for (action, hard_deny, label, tone) in [
             (PolicyAction::Allow, false, "Allow", BadgeTone::Success),
             (PolicyAction::Ask, false, "Ask", BadgeTone::Warning),
@@ -874,12 +3376,12 @@ impl SettingsModal {
                     .px(MedalTheme::space_3())
                     .py(MedalTheme::space_2())
                     .rounded(MedalTheme::radius_md())
-                    .bg(theme.bg_input)
+                    .bg(theme.bg_canvas)
                     .border_1()
                     .border_color(theme.border_subtle)
-                    .text_size(MedalTheme::text_sm())
+                    .text_size(MedalTheme::text_xs())
                     .text_color(theme.text_muted)
-                    .child("No custom permission rules configured. Using safe policy defaults."),
+                    .child("No custom permission rules configured."),
             );
         } else {
             for (idx, rule) in rules.iter().enumerate() {
@@ -934,7 +3436,7 @@ impl SettingsModal {
                         .px(MedalTheme::space_3())
                         .py(MedalTheme::space_2())
                         .rounded(MedalTheme::radius_md())
-                        .bg(theme.bg_input)
+                        .bg(theme.bg_canvas)
                         .border_1()
                         .border_color(theme.border_subtle)
                         .child(tags)
@@ -959,18 +3461,10 @@ impl SettingsModal {
         div()
             .flex()
             .flex_col()
-            .gap(MedalTheme::space_4())
+            .gap(MedalTheme::space_3())
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(MedalTheme::space_2())
-                    .p(MedalTheme::space_3())
-                    .rounded(MedalTheme::radius_md())
-                    .bg(theme.bg_input)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .child(section_title("Add Permission Rule", theme))
+                group_card(theme)
+                    .child(card_heading("Add Permission Rule", theme))
                     .child(action_row)
                     .child(cap_row)
                     .child(
@@ -1001,16 +3495,13 @@ impl SettingsModal {
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(MedalTheme::space_2())
+                group_card(theme)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(section_title("Active Permission Rules", theme))
+                            .child(card_heading("Active Rules", theme))
                             .child(chrome::badge(
                                 format!("{}", rules.len()),
                                 BadgeTone::Neutral,
@@ -1032,7 +3523,7 @@ impl SettingsModal {
                             .child(
                                 chrome::button(
                                     "perm-remove-selector-btn",
-                                    "Remove Selector",
+                                    "Remove",
                                     ButtonVariant::Secondary,
                                     ButtonSize::Md,
                                     theme,
@@ -1045,7 +3536,234 @@ impl SettingsModal {
                             ),
                     ),
             )
-            .child(chrome::divider(theme))
+            .child(
+                group_card(theme).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(MedalTheme::space_2())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(MedalTheme::space_2())
+                                        .child(card_heading("Project .medal.toml", theme))
+                                        .child(chrome::badge(
+                                            if has_project_cfg {
+                                                "Detected"
+                                            } else {
+                                                "Not Present"
+                                            },
+                                            if has_project_cfg {
+                                                BadgeTone::Info
+                                            } else {
+                                                BadgeTone::Neutral
+                                            },
+                                            theme,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(MedalTheme::text_xs())
+                                        .text_color(theme.text_muted)
+                                        .child("Trust workspace-local rules and overrides."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(MedalTheme::space_2())
+                                .child(
+                                    chrome::interactive_pill(
+                                        "perm-project-trust-toggle",
+                                        if trust_project {
+                                            "Trusted"
+                                        } else {
+                                            "Untrusted"
+                                        },
+                                        if trust_project {
+                                            BadgeTone::Success
+                                        } else {
+                                            BadgeTone::Neutral
+                                        },
+                                        trust_project,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _ev, _window, cx| {
+                                            this.toggle_project_trust(!trust_project, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    chrome::button(
+                                        "perm-reload-config-btn",
+                                        "Reload Config",
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Sm,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _ev, _window, cx| {
+                                            this.feedback = Some((
+                                                "Reloading configuration from disk...".to_owned(),
+                                                false,
+                                            ));
+                                            cx.emit(SettingsModalEvent::SendCommand(
+                                                UiCommand::ReloadConfig {
+                                                    trust_project: None,
+                                                },
+                                            ));
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        ),
+                ),
+            )
+    }
+
+    // --- Section 6: Skills & Runtime ---
+
+    #[allow(clippy::too_many_lines)]
+    fn render_runtime_section(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
+        let (skills, memory_files): (Vec<SkillSummary>, Vec<MemoryFileSummary>) =
+            self.config_snapshot(cx).map_or_else(
+                || (Vec::new(), Vec::new()),
+                |snap| (snap.skills.clone(), snap.memory_files.clone()),
+            );
+
+        let mut skill_rows = div().flex().flex_col().gap(MedalTheme::space_1());
+        if skills.is_empty() {
+            skill_rows = skill_rows.child(empty_row("No skills discovered.", theme));
+        } else {
+            for (idx, skill) in skills.iter().enumerate() {
+                skill_rows = skill_rows.child(
+                    div()
+                        .id(("runtime-skill-row", idx))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .px(MedalTheme::space_3())
+                        .py(MedalTheme::space_2())
+                        .rounded(MedalTheme::radius_md())
+                        .bg(theme.bg_canvas)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(MedalTheme::space_2())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(MedalTheme::space_1())
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .font_family(MedalTheme::mono_font())
+                                                .text_size(MedalTheme::text_xs())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .truncate()
+                                                .child(skill.name.clone()),
+                                        )
+                                        .child(chrome::badge(
+                                            skill.scope.clone(),
+                                            BadgeTone::Info,
+                                            theme,
+                                        ))
+                                        .when(skill.truncated, |el| {
+                                            el.child(chrome::badge(
+                                                "truncated",
+                                                BadgeTone::Warning,
+                                                theme,
+                                            ))
+                                        }),
+                                )
+                                .child(chrome::badge(
+                                    format!("{} tok", skill.estimated_tokens),
+                                    BadgeTone::Neutral,
+                                    theme,
+                                )),
+                        )
+                        .when(!skill.description.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(MedalTheme::text_xs())
+                                    .text_color(theme.text_muted)
+                                    .truncate()
+                                    .child(skill.description.clone()),
+                            )
+                        }),
+                );
+            }
+        }
+
+        let mut memory_rows = div().flex().flex_col().gap(MedalTheme::space_1());
+        if memory_files.is_empty() {
+            memory_rows = memory_rows.child(empty_row("No memory files loaded.", theme));
+        } else {
+            for (idx, mem) in memory_files.iter().enumerate() {
+                memory_rows = memory_rows.child(
+                    div()
+                        .id(("runtime-memory-row", idx))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(MedalTheme::space_2())
+                        .px(MedalTheme::space_3())
+                        .py(MedalTheme::space_2())
+                        .rounded(MedalTheme::radius_md())
+                        .bg(theme.bg_canvas)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(MedalTheme::space_2())
+                                .min_w_0()
+                                .flex_1()
+                                .child(chrome::badge(mem.scope.clone(), BadgeTone::Accent, theme))
+                                .child(
+                                    div()
+                                        .font_family(MedalTheme::mono_font())
+                                        .text_size(MedalTheme::text_xs())
+                                        .text_color(theme.text_secondary)
+                                        .truncate()
+                                        .child(mem.path.display().to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(MedalTheme::space_1())
+                                .when(mem.truncated, |el| {
+                                    el.child(chrome::badge("truncated", BadgeTone::Warning, theme))
+                                })
+                                .child(chrome::badge(
+                                    format!("{} tok", mem.estimated_tokens),
+                                    BadgeTone::Neutral,
+                                    theme,
+                                )),
+                        ),
+                );
+            }
+        }
+
+        let context_card = group_card(theme)
             .child(
                 div()
                     .flex()
@@ -1053,35 +3771,205 @@ impl SettingsModal {
                     .justify_between()
                     .gap(MedalTheme::space_2())
                     .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(MedalTheme::space_2())
+                            .child(card_heading("Skills & Memory", theme))
+                            .child(chrome::badge(
+                                format!("{} skills · {} memory", skills.len(), memory_files.len()),
+                                BadgeTone::Neutral,
+                                theme,
+                            )),
+                    )
+                    .child(
                         chrome::button(
-                            "perm-reload-config-btn",
-                            "Reload Disk Config",
+                            "runtime-refresh-context-btn",
+                            "Refresh Context",
                             ButtonVariant::Secondary,
-                            ButtonSize::Md,
+                            ButtonSize::Sm,
                             theme,
                         )
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.feedback = Some((
-                                "Reloading config.toml & credentials from disk...".to_owned(),
+                                "Refreshing workspace skills and memory...".to_owned(),
                                 false,
                             ));
-                            cx.emit(SettingsModalEvent::SendCommand(UiCommand::ReloadConfig {
-                                trust_project: None,
-                            }));
+                            cx.emit(SettingsModalEvent::SendCommand(UiCommand::RefreshContext));
                             cx.notify();
                         })),
-                    )
+                    ),
+            )
+            .child(field_label("Discovered Skills", theme))
+            .child(skill_rows)
+            .child(field_label("Memory Files", theme))
+            .child(memory_rows);
+
+        let guardrails_card = group_card(theme)
+            .child(card_heading("Runtime & Guardrails", theme))
+            .child(toggle_row(
+                "runtime-load-skills-toggle",
+                "Load Agent Skills",
+                "Discover SKILL.md catalogs from user and project directories.",
+                self.runtime_load_skills,
+                theme,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.runtime_load_skills = !this.runtime_load_skills;
+                    cx.notify();
+                }),
+            ))
+            .child(chrome::divider(theme))
+            .child(toggle_row(
+                "runtime-load-memory-toggle",
+                "Load Project Memory",
+                "Include MEDAL.md, AGENTS.md, and CLAUDE.md instructions.",
+                self.runtime_load_project_memory,
+                theme,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.runtime_load_project_memory = !this.runtime_load_project_memory;
+                    cx.notify();
+                }),
+            ))
+            .child(chrome::divider(theme))
+            .child(toggle_row(
+                "runtime-strict-read-toggle",
+                "Strict Read Before Edit",
+                "Require reading existing files before modifying them.",
+                self.runtime_strict_read_before_edit,
+                theme,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.runtime_strict_read_before_edit = !this.runtime_strict_read_before_edit;
+                    cx.notify();
+                }),
+            ))
+            .child(chrome::divider(theme))
+            .child(toggle_row(
+                "runtime-synth-max-steps-toggle",
+                "Synthesize on Max Steps",
+                "Emit a closing summary if a turn reaches its step limit.",
+                self.runtime_synthesize_on_max_steps,
+                theme,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.runtime_synthesize_on_max_steps = !this.runtime_synthesize_on_max_steps;
+                    cx.notify();
+                }),
+            ))
+            .child(chrome::divider(theme))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(MedalTheme::space_2())
+                    .child(div().flex_1().min_w_0().child(labeled_field(
+                        "Max Tokens",
+                        self.runtime_max_tokens_editor.clone(),
+                        theme,
+                    )))
+                    .child(div().flex_1().min_w_0().child(labeled_field(
+                        "Max Turn Steps",
+                        self.runtime_max_turn_steps_editor.clone(),
+                        theme,
+                    )))
+                    .child(div().flex_1().min_w_0().child(labeled_field(
+                        "Max Subagent Steps",
+                        self.runtime_max_subagent_steps_editor.clone(),
+                        theme,
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(MedalTheme::space_2())
+                    .child(div().flex_1().min_w_0().child(labeled_field(
+                        "Max Provider Retries",
+                        self.runtime_max_provider_retries_editor.clone(),
+                        theme,
+                    )))
+                    .child(div().flex_1().min_w_0().child(labeled_field(
+                        "Subagent Timeout (s)",
+                        self.runtime_subagent_timeout_editor.clone(),
+                        theme,
+                    ))),
+            );
+
+        let resume_card = group_card(theme)
+            .child(card_heading("Session Resume", theme))
+            .child(toggle_row(
+                "runtime-resume-model-toggle",
+                "Restore Model",
+                "Restore saved provider and model when resuming a session.",
+                self.runtime_resume.restore_model,
+                theme,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.runtime_resume.restore_model = !this.runtime_resume.restore_model;
+                    cx.notify();
+                }),
+            ))
+            .child(chrome::divider(theme))
+            .child(toggle_row(
+                "runtime-resume-effort-toggle",
+                "Restore Thinking Effort",
+                "Restore saved reasoning depth on session resume.",
+                self.runtime_resume.restore_effort,
+                theme,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.runtime_resume.restore_effort = !this.runtime_resume.restore_effort;
+                    cx.notify();
+                }),
+            ))
+            .child(chrome::divider(theme))
+            .child(toggle_row(
+                "runtime-resume-mode-toggle",
+                "Restore Policy Mode",
+                "Restore saved permission policy mode on resume.",
+                self.runtime_resume.restore_mode,
+                theme,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.runtime_resume.restore_mode = !this.runtime_resume.restore_mode;
+                    cx.notify();
+                }),
+            ))
+            .child(chrome::divider(theme))
+            .child(toggle_row(
+                "runtime-resume-bypass-toggle",
+                "Restore Bypass / YOLO Modes",
+                "Allow automatic restoration of BypassApprovals or YOLO.",
+                self.runtime_resume.restore_bypass_modes,
+                theme,
+                cx.listener(|this, _ev, _window, cx| {
+                    this.runtime_resume.restore_bypass_modes =
+                        !this.runtime_resume.restore_bypass_modes;
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .pt(MedalTheme::space_1())
                     .child(
                         chrome::button(
-                            "perm-manage-auth-btn",
-                            "Manage Provider Credentials",
-                            ButtonVariant::Secondary,
+                            "runtime-save-btn",
+                            "Save Runtime",
+                            ButtonVariant::Primary,
                             ButtonSize::Md,
                             theme,
                         )
-                        .on_click(cx.listener(|this, _ev, _window, cx| this.open_auth_modal(cx))),
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.save_runtime_preferences(cx);
+                        })),
                     ),
-            )
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(MedalTheme::space_3())
+            .child(context_card)
+            .child(guardrails_card)
+            .child(resume_card)
     }
 }
 
@@ -1090,150 +3978,149 @@ impl Render for SettingsModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
 
-        let tab_body = match self.active_tab {
-            SettingsTab::Appearance => self.render_appearance_tab(&theme, cx),
-            SettingsTab::Sandbox => self.render_sandbox_tab(&theme, cx),
-            SettingsTab::Permissions => self.render_permissions_tab(&theme, cx),
+        let body = match self.active_section {
+            SettingsSection::Appearance => self.render_appearance_section(&theme, cx),
+            SettingsSection::Models => self.render_models_section(&theme, cx),
+            SettingsSection::Approver => self.render_approver_section(&theme, cx),
+            SettingsSection::Sandbox => self.render_sandbox_section(&theme, cx),
+            SettingsSection::Permissions => self.render_permissions_section(&theme, cx),
+            SettingsSection::Runtime => self.render_runtime_section(&theme, cx),
         };
 
-        let mut content = div()
-            .id("settings-modal-scroll-body")
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle)
-            .max_h(px(480.0))
-            .flex()
-            .flex_col()
-            .gap(MedalTheme::space_3())
-            .px(px(metrics::SPACE_5))
-            .py(MedalTheme::space_4())
-            .child(tab_body);
-
-        if let Some((msg, is_error)) = &self.feedback {
-            let (bg, border, text_color, badge_label, tone) = if *is_error {
-                (
-                    theme.danger_subtle,
-                    theme.danger.opacity(0.4),
-                    theme.danger,
-                    "Error",
-                    BadgeTone::Danger,
-                )
-            } else {
-                (
-                    theme.success_subtle,
-                    theme.success.opacity(0.4),
-                    theme.success,
-                    "Updated",
-                    BadgeTone::Success,
-                )
-            };
-            content = content.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(MedalTheme::space_2())
-                    .px(MedalTheme::space_3())
-                    .py(MedalTheme::space_2())
-                    .rounded(MedalTheme::radius_md())
-                    .bg(bg)
-                    .border_1()
-                    .border_color(border)
-                    .child(chrome::badge(badge_label, tone, &theme))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(MedalTheme::text_sm())
-                            .text_color(text_color)
-                            .child(msg.clone()),
-                    ),
-            );
-        }
+        let footer_feedback = match &self.feedback {
+            Some((msg, is_error)) => div()
+                .flex_1()
+                .min_w_0()
+                .text_size(MedalTheme::text_xs())
+                .text_color(if *is_error {
+                    theme.danger
+                } else {
+                    theme.success
+                })
+                .truncate()
+                .child(msg.clone()),
+            None => div().flex_1(),
+        };
 
         chrome::card_shell(&theme)
             .id("settings-modal-sheet")
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|_this, event, window, cx| {
-                Self::on_key_down(event, window, cx);
-            }))
-            .w(px(640.0))
-            .max_w(px(680.0))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .w(px(780.0))
+            .max_w(relative(0.92))
+            .h(px(620.0))
+            .max_h(relative(0.86))
             .rounded(MedalTheme::radius_xl())
             .overflow_hidden()
             .font_family(MedalTheme::ui_font())
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(metrics::SPACE_5))
-                    .py(MedalTheme::space_4())
+                    .flex_row()
+                    .size_full()
+                    .min_h_0()
+                    .child(self.render_category_rail(&theme, cx))
+                    .child(chrome::vertical_divider(&theme))
                     .child(
                         div()
-                            .text_size(MedalTheme::text_lg())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child("Settings"),
-                    )
-                    .child(
-                        chrome::icon_button(
-                            "settings-close-btn",
-                            "×",
-                            ButtonVariant::Ghost,
-                            &theme,
-                        )
-                        .on_click(cx.listener(
-                            |_this, _ev, _window, cx| {
-                                cx.emit(SettingsModalEvent::Close);
-                            },
-                        )),
-                    ),
-            )
-            .child(chrome::divider(&theme))
-            .child(self.render_tab_bar(&theme, cx))
-            .child(chrome::divider(&theme))
-            .child(content)
-            .child(chrome::divider(&theme))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(metrics::SPACE_5))
-                    .py(MedalTheme::space_3())
-                    .bg(theme.bg_sidebar)
-                    .child(
-                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
                             .flex()
-                            .items_center()
-                            .gap(MedalTheme::space_1())
-                            .child(chrome::kbd_hint("Esc", &theme))
+                            .flex_col()
                             .child(
                                 div()
-                                    .text_size(MedalTheme::text_xs())
-                                    .text_color(theme.text_muted)
-                                    .child("to close"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(metrics::SPACE_5))
+                                    .py(MedalTheme::space_3())
+                                    .child(
+                                        div()
+                                            .text_size(MedalTheme::text_lg())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(section_heading(self.active_section)),
+                                    )
+                                    .child(
+                                        chrome::icon_button(
+                                            "settings-close-btn",
+                                            "×",
+                                            ButtonVariant::Ghost,
+                                            &theme,
+                                        )
+                                        .on_click(
+                                            cx.listener(|_this, _ev, _window, cx| {
+                                                cx.emit(SettingsModalEvent::Close);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(chrome::divider(&theme))
+                            .child(
+                                div()
+                                    .id("settings-modal-scroll-body")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll_handle)
+                                    .px(px(metrics::SPACE_5))
+                                    .py(MedalTheme::space_4())
+                                    .child(body),
+                            )
+                            .child(chrome::divider(&theme))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(MedalTheme::space_3())
+                                    .px(px(metrics::SPACE_5))
+                                    .py(MedalTheme::space_3())
+                                    .bg(theme.bg_sidebar)
+                                    .child(footer_feedback)
+                                    .child(
+                                        chrome::button(
+                                            "settings-done-btn",
+                                            "Done",
+                                            ButtonVariant::Primary,
+                                            ButtonSize::Md,
+                                            &theme,
+                                        )
+                                        .on_click(
+                                            cx.listener(|_this, _ev, _window, cx| {
+                                                cx.emit(SettingsModalEvent::Close);
+                                            }),
+                                        ),
+                                    ),
                             ),
-                    )
-                    .child(
-                        chrome::button(
-                            "settings-done-btn",
-                            "Done",
-                            ButtonVariant::Primary,
-                            ButtonSize::Md,
-                            &theme,
-                        )
-                        .on_click(cx.listener(
-                            |_this, _ev, _window, cx| {
-                                cx.emit(SettingsModalEvent::Close);
-                            },
-                        )),
                     ),
             )
     }
 }
 
-fn section_title(title: &'static str, theme: &MedalTheme) -> gpui::Div {
+fn group_card(theme: &MedalTheme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(MedalTheme::space_3())
+        .p(MedalTheme::space_3())
+        .rounded(MedalTheme::radius_lg())
+        .bg(theme.bg_input)
+        .border_1()
+        .border_color(theme.border_subtle)
+}
+
+fn card_heading(title: &'static str, theme: &MedalTheme) -> gpui::Div {
+    div()
+        .text_size(MedalTheme::text_sm())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.text_primary)
+        .child(title)
+}
+
+fn field_label(title: &'static str, theme: &MedalTheme) -> gpui::Div {
     div()
         .text_size(MedalTheme::text_xs())
         .font_weight(FontWeight::SEMIBOLD)
@@ -1241,52 +4128,308 @@ fn section_title(title: &'static str, theme: &MedalTheme) -> gpui::Div {
         .child(title)
 }
 
-fn render_path_input_group(
-    label: &'static str,
-    button_id: &'static str,
-    editor: Entity<TextEditor>,
-    added_paths: &[String],
-    chip_tone: BadgeTone,
-    theme: &MedalTheme,
-    on_add: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Div {
-    let mut group = div()
+fn labeled_field(label: &'static str, editor: Entity<TextEditor>, theme: &MedalTheme) -> gpui::Div {
+    div()
         .flex()
         .flex_col()
+        .gap(MedalTheme::space_1())
+        .child(field_label(label, theme))
+        .child(editor)
+}
+
+fn empty_row(text: &'static str, theme: &MedalTheme) -> gpui::Div {
+    div()
+        .px(MedalTheme::space_3())
+        .py(MedalTheme::space_2())
+        .rounded(MedalTheme::radius_md())
+        .bg(theme.bg_canvas)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .text_size(MedalTheme::text_xs())
+        .text_color(theme.text_muted)
+        .child(text)
+}
+
+fn toggle_row(
+    id: &'static str,
+    title: &'static str,
+    caption: &'static str,
+    enabled: bool,
+    theme: &MedalTheme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(MedalTheme::space_3())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(MedalTheme::text_sm())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(MedalTheme::text_xs())
+                        .text_color(theme.text_muted)
+                        .child(caption),
+                ),
+        )
+        .child(
+            chrome::interactive_pill(
+                id,
+                if enabled { "On" } else { "Off" },
+                if enabled {
+                    BadgeTone::Success
+                } else {
+                    BadgeTone::Neutral
+                },
+                enabled,
+                theme,
+            )
+            .on_click(on_click),
+        )
+}
+
+fn fallback_row(
+    slug: &'static str,
+    label: &'static str,
+    value: Fallback,
+    theme: &MedalTheme,
+    on_deny: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_human: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
         .gap(MedalTheme::space_2())
-        .child(section_title(label, theme))
+        .child(
+            div()
+                .text_size(MedalTheme::text_xs())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(MedalTheme::space_1())
+                .child(
+                    chrome::interactive_pill(
+                        SharedString::from(format!("approver-{slug}-deny")),
+                        "Deny",
+                        BadgeTone::Danger,
+                        value == Fallback::Deny,
+                        theme,
+                    )
+                    .on_click(on_deny),
+                )
+                .child(
+                    chrome::interactive_pill(
+                        SharedString::from(format!("approver-{slug}-human")),
+                        "Human",
+                        BadgeTone::Accent,
+                        value == Fallback::Human,
+                        theme,
+                    )
+                    .on_click(on_human),
+                ),
+        )
+}
+
+fn render_approver_test_box(
+    testing: bool,
+    result: Option<&Result<String, String>>,
+    theme: &MedalTheme,
+) -> gpui::Div {
+    let (badge_label, tone, text_color, bg, border, body) = if testing {
+        (
+            "Testing",
+            BadgeTone::Info,
+            theme.info,
+            theme.info_subtle,
+            theme.info.opacity(0.4),
+            "Running dry-run approval check...".to_owned(),
+        )
+    } else {
+        match result {
+            Some(Ok(report)) => (
+                "Passed",
+                BadgeTone::Success,
+                theme.success,
+                theme.success_subtle,
+                theme.success.opacity(0.4),
+                report.clone(),
+            ),
+            Some(Err(err)) => (
+                "Failed",
+                BadgeTone::Danger,
+                theme.danger,
+                theme.danger_subtle,
+                theme.danger.opacity(0.4),
+                err.clone(),
+            ),
+            None => (
+                "Idle",
+                BadgeTone::Neutral,
+                theme.text_muted,
+                theme.bg_canvas,
+                theme.border_subtle,
+                String::new(),
+            ),
+        }
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(MedalTheme::space_1())
+        .p(MedalTheme::space_2())
+        .rounded(MedalTheme::radius_md())
+        .bg(bg)
+        .border_1()
+        .border_color(border)
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(MedalTheme::space_2())
-                .child(div().flex_1().min_w_0().child(editor))
+                .child(chrome::badge(badge_label, tone, theme))
                 .child(
-                    chrome::button(
-                        button_id,
-                        "Add",
-                        ButtonVariant::Secondary,
-                        ButtonSize::Md,
-                        theme,
-                    )
-                    .on_click(on_add),
+                    div()
+                        .text_size(MedalTheme::text_xs())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child("Dry-Run Output"),
                 ),
-        );
-
-    if !added_paths.is_empty() {
-        let mut chips = div().flex().flex_wrap().gap(MedalTheme::space_1());
-        for path in added_paths {
-            chips = chips.child(chrome::pill(path.clone(), chip_tone, theme));
-        }
-        group = group.child(chips);
-    }
-
-    group
+        )
+        .child(
+            div()
+                .id("approver-test-output")
+                .max_h(px(140.0))
+                .overflow_y_scroll()
+                .font_family(MedalTheme::mono_font())
+                .text_size(MedalTheme::text_xs())
+                .text_color(text_color)
+                .child(body),
+        )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+
+    fn sample_config_snapshot() -> ConfigSnapshot {
+        let mut custom_models = BTreeMap::new();
+        custom_models.insert(
+            "local-qwen".to_owned(),
+            CustomModelConfig {
+                provider: Some("ollama".to_owned()),
+                protocol: Some(WireProtocol::OllamaNative),
+                base_url: Some("http://127.0.0.1:11434".to_owned()),
+                context_window: Some(65_536),
+                max_output_tokens: Some(8_192),
+                supports_thinking: Some(true),
+                preserve_reasoning_content: Some(true),
+                ..CustomModelConfig::default()
+            },
+        );
+
+        let mut approval_providers = BTreeMap::new();
+        approval_providers.insert(
+            "claude-review".to_owned(),
+            Reviewer::Cli {
+                command: PathBuf::from("/usr/local/bin/claude"),
+                args: vec!["--print".to_owned()],
+                pass_env: vec!["ANTHROPIC_API_KEY".to_owned()],
+                instructions_file: None,
+            },
+        );
+
+        ConfigSnapshot {
+            approval: ApprovalConfig {
+                provider: "claude-review".to_owned(),
+                providers: approval_providers,
+                timeout_secs: 45,
+                on_timeout: Fallback::Human,
+                on_error: Fallback::Deny,
+                on_escalate: Fallback::Human,
+                on_restricted: Fallback::Deny,
+            },
+            sandbox_prefs: SandboxPreferences {
+                allow_git_write: true,
+                allow_loopback: true,
+                include_dev_caches: false,
+                scrub_secrets: true,
+                extra_writable_paths: vec![PathBuf::from("/tmp/medal-out")],
+                allow_read_paths: vec![PathBuf::from("~/.kube")],
+                allow_unix_sockets: vec![PathBuf::from("/var/run/docker.sock")],
+                pass_env: vec!["RUST_LOG".to_owned()],
+                extra_scrub_env: Vec::new(),
+                allowed_domains: vec!["crates.io".to_owned()],
+            },
+            sandbox_enabled: true,
+            read_only: false,
+            custom_models,
+            runtime: RuntimePrefsView {
+                default_provider: Some("anthropic".to_owned()),
+                default_model: Some("claude-sonnet-5-6".to_owned()),
+                default_effort: Some("high".to_owned()),
+                default_policy_mode: Some("standard".to_owned()),
+                cache_ttl: CacheTtl::Extended,
+                load_skills: true,
+                load_project_memory: false,
+                strict_read_before_edit: true,
+                synthesize_on_max_steps: false,
+                max_tokens: 16_384,
+                max_turn_steps: Some(40),
+                max_subagent_steps: Some(25),
+                max_turn_duration_secs: None,
+                subagent_timeout_secs: Some(300),
+                max_provider_retries: 4,
+                resume: ResumeConfig {
+                    restore_model: true,
+                    restore_effort: false,
+                    restore_mode: true,
+                    restore_bypass_modes: false,
+                },
+            },
+            skills: vec![SkillSummary {
+                name: "rust-review".to_owned(),
+                scope: "project:medal".to_owned(),
+                description: "Audit Rust crates for unsafe and clippy warnings.".to_owned(),
+                path: Some(PathBuf::from("/repo/.medal/skills/rust-review/SKILL.md")),
+                estimated_tokens: 240,
+                user_invocable: true,
+                disable_model_invocation: false,
+                truncated: false,
+            }],
+            memory_files: vec![MemoryFileSummary {
+                path: PathBuf::from("/repo/AGENTS.md"),
+                scope: "project".to_owned(),
+                bytes: 1200,
+                estimated_tokens: 300,
+                truncated: false,
+            }],
+            trust_project_config: true,
+            has_project_config: true,
+            catalog_model_count: 42,
+        }
+    }
 
     #[test]
     fn build_permission_rule_validates_wildcard_and_constructs_deterministic_ids() {
@@ -1311,16 +4454,226 @@ mod tests {
         assert_eq!(hard_deny.tool_pattern.as_deref(), Some("shell_*"));
         assert!(hard_deny.hard_deny);
 
-        // Wildcard capability without an explicit pattern must fail
         assert!(build_permission_rule(PolicyAction::Allow, false, None, "").is_err());
         assert!(build_permission_rule(PolicyAction::Allow, false, None, " * ").is_err());
     }
 
+    #[test]
+    fn custom_model_builder_validates_fields_and_preserves_existing_extras() {
+        let mut existing = CustomModelConfig::default();
+        existing
+            .extra_headers
+            .insert("x-tenant".to_owned(), "acme".to_owned());
+
+        let (id, cfg) = build_custom_model_config(
+            &CustomModelDraft {
+                model_id: "  qwen3-coder  ".to_owned(),
+                provider: "OpenAI".to_owned(),
+                protocol: Some(WireProtocol::OpenAiChat),
+                base_url: "https://gateway.internal/v1".to_owned(),
+                context_window: "131072".to_owned(),
+                max_output_tokens: "8192".to_owned(),
+                supports_thinking: true,
+                preserve_reasoning_content: true,
+            },
+            Some(&existing),
+        )
+        .expect("valid custom model");
+        assert_eq!(id, "qwen3-coder");
+        assert_eq!(cfg.provider.as_deref(), Some("openai"));
+        assert_eq!(cfg.protocol, Some(WireProtocol::OpenAiChat));
+        assert_eq!(cfg.base_url.as_deref(), Some("https://gateway.internal/v1"));
+        assert_eq!(cfg.context_window, Some(131_072));
+        assert_eq!(cfg.max_output_tokens, Some(8_192));
+        assert_eq!(cfg.supports_thinking, Some(true));
+        assert_eq!(cfg.preserve_reasoning_content, Some(true));
+        assert_eq!(
+            cfg.extra_headers.get("x-tenant").map(String::as_str),
+            Some("acme")
+        );
+
+        assert!(build_custom_model_config(&CustomModelDraft::default(), None).is_err());
+        assert!(
+            build_custom_model_config(
+                &CustomModelDraft {
+                    model_id: "bad-url".to_owned(),
+                    base_url: "ftp://nope".to_owned(),
+                    ..CustomModelDraft::default()
+                },
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            build_custom_model_config(
+                &CustomModelDraft {
+                    model_id: "bad-ctx".to_owned(),
+                    context_window: "0".to_owned(),
+                    ..CustomModelDraft::default()
+                },
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn approver_builders_validate_cli_agent_command_and_policy_ranges() {
+        let parsed = parse_cli_args(r#"--print --system-prompt "{system_prompt}" 'extra arg'"#)
+            .expect("parse args");
+        assert_eq!(
+            parsed,
+            vec!["--print", "--system-prompt", "{system_prompt}", "extra arg"]
+        );
+        assert!(parse_cli_args("--unclosed \"quote").is_err());
+        assert_eq!(
+            parse_env_list("ANTHROPIC_API_KEY, OPENAI_API_KEY ANTHROPIC_API_KEY"),
+            vec!["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+        );
+
+        let cli = build_approver_profile_draft(&ApproverProfileForm {
+            kind: ApproverKind::Cli,
+            name: "codex-rev".to_owned(),
+            command: "codex".to_owned(),
+            args: "exec --sandbox read-only".to_owned(),
+            pass_env: "OPENAI_API_KEY".to_owned(),
+            instructions_file: "~/.medal/rules.md".to_owned(),
+            ..ApproverProfileForm::default()
+        })
+        .expect("cli draft");
+        assert!(matches!(
+            cli,
+            ApproverProfileDraft::Cli { ref name, ref args, ref pass_env, .. }
+                if name == "codex-rev"
+                    && args == &vec!["exec".to_owned(), "--sandbox".to_owned(), "read-only".to_owned()]
+                    && pass_env == &vec!["OPENAI_API_KEY".to_owned()]
+        ));
+
+        let agent = build_approver_profile_draft(&ApproverProfileForm {
+            kind: ApproverKind::Agent,
+            name: "haiku-rev".to_owned(),
+            provider: "Anthropic".to_owned(),
+            model: "claude-haiku-4-5".to_owned(),
+            ..ApproverProfileForm::default()
+        })
+        .expect("agent draft");
+        assert!(matches!(
+            agent,
+            ApproverProfileDraft::Agent { ref provider, ref model, .. }
+                if provider == "anthropic" && model == "claude-haiku-4-5"
+        ));
+
+        // Reserved name 'human' must be rejected.
+        assert!(
+            build_approver_profile_draft(&ApproverProfileForm {
+                kind: ApproverKind::Command,
+                name: "human".to_owned(),
+                command: "/usr/local/bin/check".to_owned(),
+                ..ApproverProfileForm::default()
+            })
+            .is_err()
+        );
+
+        let mut base = ApprovalConfig::default();
+        let (k, r) = cli.into_reviewer();
+        base.providers.insert(k, r);
+
+        let updated = build_approval_config_update(
+            &base,
+            &ApprovalPolicyDraft {
+                active_provider: "codex-rev".to_owned(),
+                timeout_secs: "30".to_owned(),
+                on_timeout: Fallback::Human,
+                on_error: Fallback::Deny,
+                on_escalate: Fallback::Human,
+                on_restricted: Fallback::Deny,
+            },
+        )
+        .expect("valid policy update");
+        assert_eq!(updated.provider, "codex-rev");
+        assert_eq!(updated.timeout_secs, 30);
+        assert_eq!(updated.on_timeout, Fallback::Human);
+
+        // Out-of-range timeout must fail.
+        assert!(
+            build_approval_config_update(
+                &base,
+                &ApprovalPolicyDraft {
+                    active_provider: "human".to_owned(),
+                    timeout_secs: "301".to_owned(),
+                    on_timeout: Fallback::Deny,
+                    on_error: Fallback::Deny,
+                    on_escalate: Fallback::Deny,
+                    on_restricted: Fallback::Deny,
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn runtime_and_sandbox_builders_parse_limits_and_preserve_untouched_fields() {
+        let patch = build_runtime_preferences_patch(&RuntimePreferencesDraft {
+            load_skills: true,
+            load_project_memory: false,
+            strict_read_before_edit: true,
+            synthesize_on_max_steps: false,
+            max_tokens: "12000".to_owned(),
+            max_turn_steps: "0".to_owned(),
+            max_subagent_steps: "15".to_owned(),
+            max_provider_retries: "3".to_owned(),
+            subagent_timeout_secs: String::new(),
+            resume: ResumeConfig {
+                restore_model: true,
+                restore_effort: false,
+                restore_mode: true,
+                restore_bypass_modes: false,
+            },
+        })
+        .expect("valid runtime patch");
+        assert_eq!(patch.max_tokens, Some(Some(12_000)));
+        assert_eq!(patch.max_turn_steps, Some(None));
+        assert_eq!(patch.max_subagent_steps, Some(Some(15)));
+        assert_eq!(patch.max_provider_retries, Some(3));
+        assert_eq!(patch.subagent_timeout_secs, Some(None));
+        assert_eq!(
+            patch.resume,
+            Some(ResumeFileConfig {
+                restore_model: Some(true),
+                restore_effort: Some(false),
+                restore_mode: Some(true),
+                restore_bypass_modes: Some(false),
+            })
+        );
+
+        let snap = sample_config_snapshot();
+        let sb = build_sandbox_policy_config(
+            Some(&snap.sandbox_prefs),
+            &SandboxDefaultsDraft {
+                allow_git_write: true,
+                include_dev_caches: false,
+                scrub_secrets: true,
+                extra_writable_paths: vec!["/tmp/a".to_owned(), "/tmp/a".to_owned()],
+                allow_read_paths: vec!["~/.kube".to_owned()],
+                allow_unix_sockets: vec!["/var/run/docker.sock".to_owned()],
+            },
+        );
+        assert_eq!(sb.allow_git_write, Some(true));
+        assert_eq!(sb.include_dev_caches, Some(false));
+        assert_eq!(sb.extra_writable_paths, vec![PathBuf::from("/tmp/a")]);
+        assert_eq!(sb.pass_env, vec!["RUST_LOG".to_owned()]);
+        assert_eq!(sb.allowed_domains, vec!["crates.io".to_owned()]);
+    }
+
     #[gpui::test]
-    fn settings_modal_emits_sandbox_and_permission_commands(cx: &mut gpui::TestAppContext) {
+    #[allow(clippy::too_many_lines)]
+    fn settings_modal_hydrates_snapshot_and_emits_commands_across_all_six_sections(
+        cx: &mut gpui::TestAppContext,
+    ) {
         use std::cell::RefCell;
         use std::rc::Rc;
 
+        use crate::runtime::protocol::BridgeEvent;
         use crate::state::types::{DesktopPreferences, TabId};
 
         let events: Rc<RefCell<Vec<SettingsModalEvent>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1331,7 +4684,15 @@ mod tests {
             AppState::create(DesktopPreferences::default(), cx)
         });
         let session = cx.update(|cx| {
-            SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/medal-settings"), cx)
+            let s =
+                SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/medal-settings"), cx);
+            s.update(cx, |vm, cx| {
+                let _ = vm.apply_event(
+                    BridgeEvent::ConfigSnapshot(Box::new(sample_config_snapshot())),
+                    cx,
+                );
+            });
+            s
         });
 
         let app_clone = app_state.clone();
@@ -1351,65 +4712,135 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        // Sandbox policy mutations
+        // Hydrated from ConfigSnapshot on open (fixing sandbox reset-on-reopen).
+        modal.read_with(vcx, |m, cx| {
+            assert_eq!(m.active_section(), SettingsSection::Appearance);
+            assert!(m.git_write_enabled);
+            assert!(!m.include_dev_caches);
+            assert_eq!(m.session_writable_paths, vec!["/tmp/medal-out".to_owned()]);
+            assert_eq!(m.session_read_paths, vec!["~/.kube".to_owned()]);
+            assert_eq!(m.session_sockets, vec!["/var/run/docker.sock".to_owned()]);
+            assert_eq!(m.approver_active, "claude-review");
+            assert_eq!(m.default_cache_ttl, CacheTtl::Extended);
+            assert!(!m.has_composing_editor(cx));
+        });
+
+        // Section 2: Models (Defaults, models.dev sync, Custom Model upsert & remove).
         modal.update(vcx, |m, cx| {
-            m.select_tab(SettingsTab::Sandbox, cx);
-            m.toggle_git_write(true, cx);
+            m.select_section(SettingsSection::Models, cx);
+            m.save_default_settings(cx);
+            m.sync_models_dev(cx);
+            m.custom_model_id_editor
+                .update(cx, |ed, cx| ed.set_text("my-llama", cx));
+            m.custom_model_provider_editor
+                .update(cx, |ed, cx| ed.set_text("ollama", cx));
+            m.custom_model_protocol = Some(WireProtocol::OllamaNative);
+            m.custom_model_context_editor
+                .update(cx, |ed, cx| ed.set_text("65536", cx));
+            m.custom_model_thinking = true;
+            m.save_custom_model(cx);
+            m.remove_custom_model("local-qwen".to_owned(), cx);
+        });
+        vcx.run_until_parked();
+
+        // Section 3: Approver (Policy, Test Saved, Test CLI Draft, Save Profile, Remove Profile).
+        modal.update(vcx, |m, cx| {
+            m.select_section(SettingsSection::Approver, cx);
+            m.save_approval_policy(cx);
+            m.test_saved_approver("claude-review".to_owned(), cx);
+            m.approver_form_kind = ApproverKind::Cli;
+            m.approver_name_editor
+                .update(cx, |ed, cx| ed.set_text("codex-check", cx));
+            m.approver_command_editor
+                .update(cx, |ed, cx| ed.set_text("codex", cx));
+            m.approver_args_editor
+                .update(cx, |ed, cx| ed.set_text("exec --sandbox read-only", cx));
+            m.test_cli_approver_draft(cx);
+            m.save_approver_profile(cx);
+            m.remove_approver_profile("claude-review".to_owned(), cx);
+        });
+        vcx.run_until_parked();
+
+        // Section 4: Sandbox (live mutations + Save Defaults + Reset).
+        modal.update(vcx, |m, cx| {
+            m.select_section(SettingsSection::Sandbox, cx);
+            m.toggle_git_write(false, cx);
             m.writable_path_editor
                 .update(cx, |ed, cx| ed.set_text("/tmp/cache", cx));
             m.add_writable_path(cx);
-            m.read_path_editor
-                .update(cx, |ed, cx| ed.set_text("~/.kube", cx));
-            m.add_read_path(cx);
-            m.socket_path_editor
-                .update(cx, |ed, cx| ed.set_text("/var/run/docker.sock", cx));
-            m.add_unix_socket(cx);
+            m.save_sandbox_defaults(cx);
             m.reset_sandbox_policy(cx);
         });
         vcx.run_until_parked();
 
-        // Permission rule add & remove + opening Auth modal
+        // Section 5: Permissions (add rule, remove rule, toggle project trust).
         modal.update(vcx, |m, cx| {
-            m.select_tab(SettingsTab::Permissions, cx);
+            m.select_section(SettingsSection::Permissions, cx);
             m.rule_pattern_editor
                 .update(cx, |ed, cx| ed.set_text("write_file", cx));
             m.add_permission_rule(cx);
             m.remove_permission_rule("user-allow-fs-write-write_file", cx);
-            m.open_auth_modal(cx);
+            m.toggle_project_trust(false, cx);
         });
         vcx.run_until_parked();
 
-        app_state.read_with(vcx, |state, _| {
-            assert!(matches!(
-                state.active_modal,
-                Some(ActiveModal::Auth {
-                    required: false,
-                    ..
-                })
-            ));
+        // Section 6: Skills & Runtime (save runtime preferences).
+        modal.update(vcx, |m, cx| {
+            m.select_section(SettingsSection::Runtime, cx);
+            m.save_runtime_preferences(cx);
         });
+        vcx.run_until_parked();
 
         let captured = events.borrow();
-        let has_sandbox = |expected: SandboxPolicyUpdate| {
-            captured.iter().any(|ev| {
-                matches!(
-                    ev,
-                    SettingsModalEvent::SendCommand(UiCommand::UpdateSandboxPolicy { update })
-                        if *update == expected
-                )
-            })
-        };
-        assert!(has_sandbox(SandboxPolicyUpdate::SetGitWrite(true)));
-        assert!(has_sandbox(SandboxPolicyUpdate::AllowWrite(PathBuf::from(
-            "/tmp/cache"
-        ))));
-        assert!(has_sandbox(SandboxPolicyUpdate::AllowRead(PathBuf::from(
-            "~/.kube"
-        ))));
-        assert!(has_sandbox(SandboxPolicyUpdate::AllowSocket(
-            PathBuf::from("/var/run/docker.sock")
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            SettingsModalEvent::SendCommand(UiCommand::SaveDefaultSettings { .. })
         )));
-        assert!(has_sandbox(SandboxPolicyUpdate::Reset));
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            SettingsModalEvent::SendCommand(UiCommand::SyncModelsDev)
+        )));
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            SettingsModalEvent::SendCommand(UiCommand::UpsertCustomModel { id, .. })
+                if id == "my-llama"
+        )));
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            SettingsModalEvent::SendCommand(UiCommand::RemoveCustomModel { id })
+                if id == "local-qwen"
+        )));
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            SettingsModalEvent::SendCommand(UiCommand::SaveApprovalConfig { config })
+                if config.providers.contains_key("codex-check")
+        )));
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            SettingsModalEvent::SendCommand(UiCommand::TestApprover { target })
+                if matches!(target.as_ref(), ApproverTestTarget::Saved(n) if n == "claude-review")
+        )));
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            SettingsModalEvent::SendCommand(UiCommand::TestApprover { target })
+                if matches!(target.as_ref(), ApproverTestTarget::CliDraft { name, .. } if name == "codex-check")
+        )));
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            SettingsModalEvent::SendCommand(UiCommand::RemoveApproverProfile { name })
+                if name == "claude-review"
+        )));
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            SettingsModalEvent::SendCommand(UiCommand::UpdateSandboxPolicy {
+                update: SandboxPolicyUpdate::AllowWrite(p)
+            }) if p == &PathBuf::from("/tmp/cache")
+        )));
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            SettingsModalEvent::SendCommand(UiCommand::SaveRuntimePreferences { patch })
+                if patch.sandbox_policy.is_some()
+        )));
         assert!(captured.iter().any(|ev| matches!(
             ev,
             SettingsModalEvent::SendCommand(UiCommand::AddPermissionRule { rule })
@@ -1417,8 +4848,116 @@ mod tests {
         )));
         assert!(captured.iter().any(|ev| matches!(
             ev,
-            SettingsModalEvent::SendCommand(UiCommand::RemovePermissionRule { selector })
-                if selector == "user-allow-fs-write-write_file"
+            SettingsModalEvent::SendCommand(UiCommand::ReloadConfig {
+                trust_project: Some(false)
+            })
         )));
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            SettingsModalEvent::SendCommand(UiCommand::SaveRuntimePreferences { patch })
+                if patch.resume.is_some()
+        )));
+    }
+
+    #[gpui::test]
+    fn settings_modal_live_sync_approver_test_edit_and_reopen_hydration(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::runtime::protocol::BridgeEvent;
+        use crate::state::types::{DesktopPreferences, TabId};
+
+        let app_state = cx.update(|cx| {
+            cx.set_global(MedalTheme::light());
+            AppState::create(DesktopPreferences::default(), cx)
+        });
+        let session = cx.update(|cx| {
+            let s =
+                SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/medal-settings-2"), cx);
+            s.update(cx, |vm, cx| {
+                let _ = vm.apply_event(
+                    BridgeEvent::ConfigSnapshot(Box::new(sample_config_snapshot())),
+                    cx,
+                );
+            });
+            s
+        });
+
+        let app_clone = app_state.clone();
+        let session_clone = session.clone();
+        let (modal, vcx) = cx.add_window_view(|window, cx| {
+            let settings = SettingsModal::new_for_section(
+                app_clone,
+                session_clone,
+                SettingsSection::Models,
+                Some("gemini"),
+                cx,
+            );
+            window.activate_window();
+            settings
+        });
+        vcx.run_until_parked();
+
+        // Pre-selected provider and models.dev sync result clear syncing state.
+        modal.update(vcx, |m, cx| {
+            assert_eq!(m.active_section(), SettingsSection::Models);
+            assert_eq!(m.auth_panel().read(cx).selected_preset(), "gemini");
+            m.sync_models_dev(cx);
+            assert!(m.models_syncing);
+        });
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(BridgeEvent::ModelsDevSynced(Ok(128)), cx);
+        });
+        vcx.run_until_parked();
+
+        modal.read_with(vcx, |m, _| {
+            assert!(!m.models_syncing);
+        });
+
+        // Editing an existing custom model populates all fields cleanly.
+        modal.update(vcx, |m, cx| {
+            let existing = sample_config_snapshot()
+                .custom_models
+                .get("local-qwen")
+                .cloned()
+                .expect("sample custom model");
+            m.load_custom_model_for_edit("local-qwen".to_owned(), &existing, cx);
+            assert_eq!(m.custom_model_id_editor.read(cx).text(), "local-qwen");
+            assert_eq!(m.custom_model_provider_editor.read(cx).text(), "ollama");
+            assert_eq!(m.custom_model_protocol, Some(WireProtocol::OllamaNative));
+            assert!(m.custom_model_thinking);
+            assert!(m.custom_model_preserve_reasoning);
+        });
+
+        // Live approver dry-run output updates & clears testing spinner.
+        modal.update(vcx, |m, cx| {
+            m.select_section(SettingsSection::Approver, cx);
+            m.test_saved_approver("claude-review".to_owned(), cx);
+            assert!(m.approver_testing);
+        });
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(
+                BridgeEvent::ApproverTestFinished(Ok("approve_once (38ms) safe echo".to_owned())),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        modal.read_with(vcx, |m, _| {
+            assert!(!m.approver_testing);
+        });
+
+        // Notifications toggle updates AppState preferences.
+        app_state.update(vcx, |state, cx| {
+            state.set_notifications_enabled(false, cx);
+        });
+        app_state.read_with(vcx, |state, _| {
+            assert!(!state.preferences.notifications_enabled);
+        });
+
+        // Render every section under light theme without panicking.
+        for section in SettingsSection::ALL {
+            modal.update(vcx, |m, cx| m.select_section(section, cx));
+            vcx.run_until_parked();
+        }
     }
 }
