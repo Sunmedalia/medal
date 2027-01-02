@@ -1,19 +1,17 @@
 //! macOS unified transparent `40px` [`TitlebarView`] with minimal single-window controls:
-//! sidebar toggle, workspace switcher, Git branch pill, and
-//! inspector toggle.
+//! sidebar toggle, new-chat shortcut when collapsed, and inspector toggle.
 
 use std::fmt;
 use std::path::Path;
 
 use gpui::{
-    ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Render, Stateful,
+    ClickEvent, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement as _, Render, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowControlArea, div, px,
 };
 use medal_protocol::{PolicyMode, ThinkingConfig, ThinkingMode};
 
 use crate::state::app_state::AppState;
-use crate::state::types::{InspectorTab, TabId};
 use crate::theme::MedalTheme;
 use crate::ui::primitives::{BadgeTone, ButtonVariant, chrome};
 
@@ -26,33 +24,19 @@ pub enum TitlebarEvent {
     NewSession,
     /// Toggle the right inspector drawer (`Cmd+I`).
     ToggleInspector,
-    /// Open (or switch) the right inspector drawer to a specific [`InspectorTab`].
-    OpenInspectorTab(InspectorTab),
-
-    /// Open the native folder picker to switch workspace.
-    OpenWorkspacePicker,
-}
-
-/// Snapshot of active-session metadata read by [`TitlebarView`] during rendering.
-struct ActiveSessionSnapshot {
-    workspace_name: String,
-    git_branch: Option<String>,
 }
 
 /// Custom macOS `40px` unified transparent titlebar view.
 pub struct TitlebarView {
     app_state: Entity<AppState>,
     align_with_sidebar: bool,
-    observed_session_tab: Option<TabId>,
     _app_subscription: Subscription,
-    session_subscription: Option<Subscription>,
 }
 
 impl fmt::Debug for TitlebarView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TitlebarView")
             .field("align_with_sidebar", &self.align_with_sidebar)
-            .field("observed_session_tab", &self.observed_session_tab)
             .finish_non_exhaustive()
     }
 }
@@ -62,20 +46,15 @@ impl EventEmitter<TitlebarEvent> for TitlebarView {}
 impl TitlebarView {
     /// Create a [`TitlebarView`] bound to `app_state`.
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let app_subscription = cx.observe(&app_state, |this, _app_state, cx| {
-            this.sync_active_session_observer(cx);
+        let app_subscription = cx.observe(&app_state, |_this, _app_state, cx| {
             cx.notify();
         });
 
-        let mut view = Self {
+        Self {
             app_state,
             align_with_sidebar: true,
-            observed_session_tab: None,
             _app_subscription: app_subscription,
-            session_subscription: None,
-        };
-        view.sync_active_session_observer(cx);
-        view
+        }
     }
 
     /// Configure whether the titlebar spans full window width and aligns its leading divider with
@@ -94,53 +73,10 @@ impl TitlebarView {
         }
     }
 
-    fn sync_active_session_observer(&mut self, cx: &mut Context<Self>) {
-        let (active_tab_id, active_session) = {
-            let state = self.app_state.read(cx);
-            (state.active_tab, state.active_session())
-        };
-
-        if self.observed_session_tab == active_tab_id
-            && (active_session.is_some() == self.session_subscription.is_some())
-        {
-            return;
-        }
-
-        self.observed_session_tab = active_tab_id;
-        self.session_subscription =
-            active_session.map(|session| cx.observe(&session, |_this, _session, cx| cx.notify()));
-    }
-
-    fn read_active_snapshot(&self, cx: &Context<Self>) -> ActiveSessionSnapshot {
-        let state = self.app_state.read(cx);
-        let active_tab = state.active_tab_entry();
-
-        if let Some(session_entity) = state.active_session() {
-            let vm = session_entity.read(cx);
-            let model = &vm.model;
-            return ActiveSessionSnapshot {
-                workspace_name: format_workspace_badge_name(&model.workspace_root),
-                git_branch: model.git_branch.clone(),
-            };
-        }
-
-        let workspace_name = active_tab.map_or_else(
-            || "Choose project".to_owned(),
-            |tab| format_workspace_badge_name(&tab.workspace_root),
-        );
-        let git_branch = active_tab.and_then(|tab| tab.git_branch.clone());
-
-        ActiveSessionSnapshot {
-            workspace_name,
-            git_branch,
-        }
-    }
-
     fn render_left_section(
         &self,
         sidebar_open: bool,
         sidebar_width: f32,
-        snapshot: &ActiveSessionSnapshot,
         theme: &MedalTheme,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -154,43 +90,19 @@ impl TitlebarView {
             }),
         );
 
-        let workspace_chip = Self::render_workspace_badge(&snapshot.workspace_name, theme, cx);
-        let branch_chip = snapshot
-            .git_branch
-            .as_deref()
-            .map(|branch| Self::render_git_branch_chip(branch, theme, cx));
-
         if self.align_with_sidebar && sidebar_open {
             div()
                 .flex()
+                .flex_shrink_0()
                 .items_center()
+                .w(px(sidebar_width))
                 .h_full()
-                .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .w(px(sidebar_width))
-                        .h_full()
-                        .pl(MedalTheme::traffic_light_inset_left())
-                        .pr(MedalTheme::space_2())
-                        .border_r_1()
-                        .border_color(theme.border)
-                        .window_control_area(WindowControlArea::Drag)
-                        .child(sidebar_toggle),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .gap(px(6.0))
-                        .pl(MedalTheme::space_3())
-                        .child(workspace_chip)
-                        .children(branch_chip),
-                )
+                .pl(MedalTheme::traffic_light_inset_left())
+                .pr(MedalTheme::space_2())
+                .border_r_1()
+                .border_color(theme.border)
+                .window_control_area(WindowControlArea::Drag)
+                .child(sidebar_toggle)
         } else {
             let leading_pad = if self.align_with_sidebar {
                 MedalTheme::traffic_light_inset_left()
@@ -206,111 +118,14 @@ impl TitlebarView {
 
             div()
                 .flex()
+                .flex_shrink_0()
                 .items_center()
-                .min_w_0()
-                .overflow_hidden()
                 .gap(px(6.0))
                 .h_full()
                 .pl(leading_pad)
                 .child(sidebar_toggle)
                 .child(new_chat_btn)
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(1.0))
-                        .h(px(14.0))
-                        .bg(theme.border),
-                )
-                .child(workspace_chip)
-                .children(branch_chip)
         }
-    }
-
-    fn render_workspace_badge(
-        workspace_name: &str,
-        theme: &MedalTheme,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let label = truncate_label(workspace_name, 26);
-        let hover_bg = theme.bg_surface_hover;
-        let active_bg = theme.bg_surface_active;
-        let text_primary = theme.text_primary;
-
-        div()
-            .id("titlebar-workspace-badge")
-            .flex()
-            .items_center()
-            .min_w_0()
-            .max_w(px(220.0))
-            .gap(px(6.0))
-            .h(px(26.0))
-            .px(px(8.0))
-            .rounded(MedalTheme::radius_md())
-            .text_size(MedalTheme::text_xs())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.text_primary)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg).text_color(text_primary))
-            .active(move |s| s.bg(active_bg))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
-                cx.emit(TitlebarEvent::OpenWorkspacePicker);
-            }))
-            .child(render_folder_glyph(theme))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(9.0))
-                    .text_color(theme.text_muted)
-                    .child("▾"),
-            )
-    }
-
-    fn render_git_branch_chip(
-        branch: &str,
-        theme: &MedalTheme,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let label = truncate_label(branch, 22);
-        let hover_bg = theme.bg_surface_hover;
-        let text_primary = theme.text_primary;
-
-        div()
-            .id("titlebar-git-branch")
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .h(px(24.0))
-            .px(px(7.0))
-            .rounded(MedalTheme::radius_md())
-            .bg(theme.bg_code.opacity(0.65))
-            .border_1()
-            .border_color(theme.border_subtle)
-            .font_family(MedalTheme::mono_font())
-            .text_size(MedalTheme::text_xs())
-            .text_color(theme.text_secondary)
-            .whitespace_nowrap()
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg).text_color(text_primary))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
-                cx.emit(TitlebarEvent::OpenInspectorTab(InspectorTab::Git));
-            }))
-            .gap(px(5.))
-            .child(chrome::toolbar_icon(
-                chrome::ToolbarIcon::Branch,
-                theme.text_secondary,
-            ))
-            .child(label)
     }
 
     fn render_right_section(
@@ -341,23 +156,18 @@ impl TitlebarView {
 impl Render for TitlebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
-        let (sidebar_open, sidebar_width, inspector_open) = {
+        let (sidebar_open, sidebar_width, inspector_open, has_session) = {
             let state = self.app_state.read(cx);
             (
                 state.sidebar_open,
                 super::sidebar::visible_sidebar_width(state, window),
                 state.inspector_open,
+                state.active_session().is_some(),
             )
         };
-        let snapshot = self.read_active_snapshot(cx);
 
-        let left = self.render_left_section(sidebar_open, sidebar_width, &snapshot, &theme, cx);
-        let right = self
-            .app_state
-            .read(cx)
-            .active_session()
-            .is_some()
-            .then(|| Self::render_right_section(inspector_open, &theme, cx));
+        let left = self.render_left_section(sidebar_open, sidebar_width, &theme, cx);
+        let right = has_session.then(|| Self::render_right_section(inspector_open, &theme, cx));
 
         div()
             .id("medal-titlebar")
@@ -672,7 +482,7 @@ mod tests {
     #[gpui::test]
     fn titlebar_view_renders_and_tracks_active_session_changes(cx: &mut gpui::TestAppContext) {
         use crate::state::SessionViewModel;
-        use crate::state::types::DesktopPreferences;
+        use crate::state::types::{DesktopPreferences, TabId};
 
         cx.update(|cx| cx.set_global(MedalTheme::dark()));
         let app_state = cx.update(|cx| AppState::create(DesktopPreferences::default(), cx));

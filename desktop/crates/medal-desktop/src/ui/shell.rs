@@ -903,6 +903,7 @@ impl MainShell {
         };
         self.composer.update(cx, |composer, cx| {
             composer.close_context(cx);
+            composer.close_branch(cx);
             composer.close_policy_menu(cx);
         });
         self.send_to_active_bridge(UiCommand::RefreshCatalog, cx);
@@ -1480,6 +1481,12 @@ impl MainShell {
                 .read(cx)
                 .is_composing()
             || self
+                .composer
+                .read(cx)
+                .branch_editor()
+                .read(cx)
+                .is_composing()
+            || self
                 .sidebar
                 .read(cx)
                 .search_editor()
@@ -1586,8 +1593,6 @@ impl MainShell {
             }
             TitlebarEvent::NewSession => self.start_new_chat(cx),
             TitlebarEvent::ToggleInspector => self.toggle_inspector(window, cx),
-            TitlebarEvent::OpenInspectorTab(tab) => self.open_inspector_tab(tab, cx),
-            TitlebarEvent::OpenWorkspacePicker => Self::open_workspace_folder_picker(window, cx),
         }
     }
 
@@ -1920,7 +1925,6 @@ impl MainShell {
             }
             ComposerEvent::OpenModelPicker => self.open_model_picker(cx),
             ComposerEvent::OpenProject => Self::open_workspace_folder_picker(window, cx),
-            ComposerEvent::OpenGit => self.open_inspector_tab(InspectorTab::Git, cx),
             ComposerEvent::OpenModelsSettings => {
                 self.open_settings_section(SettingsSection::Models, cx);
             }
@@ -2328,6 +2332,11 @@ impl MainShell {
             return;
         }
         if self.composer.update(cx, ComposerView::close_context) {
+            self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
+            cx.stop_propagation();
+            return;
+        }
+        if self.composer.update(cx, ComposerView::close_branch) {
             self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
             cx.stop_propagation();
             return;
@@ -2944,20 +2953,40 @@ mod tests {
         assert!(!shell.read_with(vcx, |s, cx| s.composer.read(cx).context_open));
         vcx.simulate_click(branch.center(), gpui::Modifiers::default());
         vcx.run_until_parked();
-        assert_eq!(
+        assert!(shell.read_with(vcx, |s, cx| s.composer.read(cx).is_branch_menu_open()));
+        assert_ne!(
             shell.read_with(vcx, |s, cx| s.inspector.read(cx).active_tab()),
             InspectorTab::Git
         );
+        let branch_popup = vcx.debug_bounds("branch-popover").unwrap();
+        assert!(
+            branch_popup.bottom() <= branch.top(),
+            "{branch_popup:?} {branch:?}"
+        );
+        assert!(vcx.debug_bounds("titlebar-workspace-badge").is_none());
+        assert!(vcx.debug_bounds("titlebar-git-branch").is_none());
+        vcx.simulate_click(branch.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!shell.read_with(vcx, |s, cx| s.composer.read(cx).is_branch_menu_open()));
         drain_shell_bridges(&rt, &shell, vcx);
     }
 
     #[gpui::test]
     fn composer_popover_turn_hover_and_settings_scroll_are_independent(cx: &mut TestAppContext) {
-        let TestShellFixture { rt, shell, vcx, .. } = setup_test_shell(cx).unwrap();
+        let TestShellFixture {
+            _ws,
+            _session_dir,
+            rt,
+            shell,
+            vcx,
+            ..
+        } = setup_test_shell(cx).unwrap();
         wait_until(vcx, "session ready", |vcx| {
             shell.read_with(vcx, |s, cx| {
-                s.active_session(cx)
-                    .is_some_and(|v| v.read(cx).model.provider_ready)
+                s.active_session(cx).is_some_and(|v| {
+                    let model = &v.read(cx).model;
+                    model.session_id.is_some() && model.provider_ready
+                })
             })
         });
         let button = vcx.debug_bounds("composer-context").unwrap();
@@ -2995,9 +3024,11 @@ mod tests {
         });
         vcx.run_until_parked();
         let rail = vcx.debug_bounds("turn-rail").unwrap();
+        assert!(rail.left() > button.right(), "{rail:?} {button:?}");
         vcx.simulate_mouse_move(rail.center(), None, gpui::Modifiers::default());
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("turn-preview").is_some());
+        let preview = vcx.debug_bounds("turn-preview").unwrap();
+        assert!(preview.right() <= rail.left(), "{preview:?} {rail:?}");
         vcx.simulate_mouse_move(button.center(), None, gpui::Modifiers::default());
         vcx.run_until_parked();
         assert!(shell.read_with(vcx, |s, cx| s.chat.read(cx).preview.is_none()));
@@ -3185,6 +3216,24 @@ mod tests {
 
         vcx.update(|window, cx| {
             compact_editor.update(cx, |ed, cx| ed.unmark_text(window, cx));
+        });
+        vcx.run_until_parked();
+
+        // Branch popover search/create editor IME composition must also suppress global shortcuts.
+        let branch_editor =
+            shell.read_with(vcx, |s, cx| s.composer.read(cx).branch_editor().clone());
+        vcx.update(|window, cx| {
+            branch_editor.update(cx, |ed, cx| {
+                ed.replace_and_mark_text_in_range(None, "fenzhi", None, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        shell.read_with(vcx, |s, cx| {
+            assert!(s.is_any_editor_composing(cx));
+            assert!(!s.can_run_global_shortcut(cx));
+        });
+        vcx.update(|window, cx| {
+            branch_editor.update(cx, |ed, cx| ed.unmark_text(window, cx));
         });
         vcx.run_until_parked();
 
