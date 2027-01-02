@@ -151,6 +151,8 @@ pub struct TabMetaSnapshot {
     pub workspace_root: PathBuf,
     /// Derived display title for tab/window chrome.
     pub display_title: String,
+    /// Explicit or first-prompt session title, if available (`None` for a brand-new untitled chat).
+    pub session_title: Option<String>,
     /// Active Git branch name, if detected.
     pub git_branch: Option<String>,
     /// High-level execution / attention indicator.
@@ -666,6 +668,10 @@ pub struct DesktopPreferences {
     pub last_session_by_workspace: BTreeMap<PathBuf, SessionId>,
     /// Whether background macOS notifications are enabled when unfocused.
     pub notifications_enabled: bool,
+    /// Canonical `provider_id/model_id` identifiers explicitly enabled in Settings for the
+    /// composer model menu.
+    #[serde(default)]
+    pub enabled_models: Vec<String>,
 }
 
 impl Default for DesktopPreferences {
@@ -683,6 +689,7 @@ impl Default for DesktopPreferences {
             collapsed_workspaces: Vec::new(),
             last_session_by_workspace: BTreeMap::new(),
             notifications_enabled: true,
+            enabled_models: Vec::new(),
         }
     }
 }

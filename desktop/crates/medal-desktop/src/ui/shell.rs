@@ -39,7 +39,7 @@ use crate::theme::{MedalTheme, metrics};
 use crate::ui::approval_card::{ApprovalCardEvent, ApprovalCardView};
 use crate::ui::chat::{ChatView, ChatViewEvent};
 use crate::ui::composer::{ComposerEvent, ComposerView};
-use crate::ui::inspector::{InspectorEvent, InspectorView};
+use crate::ui::inspector::{InspectorEvent, InspectorPaneKind, InspectorView};
 use crate::ui::modals::{ModalEvent, ModalHostView};
 use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::question_card::{QuestionCardEvent, QuestionCardView};
@@ -593,7 +593,6 @@ impl MainShell {
         // register a workspace, start a bridge, or index the process directory.
         let bound = initial_workspace.is_some();
         let canonical_ws = initial_workspace.map_or_else(PathBuf::new, canonicalize_or_keep);
-        let initial_inspector_tab = preferences.active_inspector_tab;
         let initial_inspector_width = preferences.inspector_width;
 
         let app_state = cx.new(|_cx| {
@@ -643,14 +642,20 @@ impl MainShell {
         let chat = cx.new(|cx| ChatView::new(initial_session.clone(), window, cx));
         let approval_card = cx.new(|cx| ApprovalCardView::new(initial_session.clone(), cx));
         let question_card = cx.new(|cx| QuestionCardView::new(initial_session.clone(), cx));
-        let composer = cx
-            .new(|cx| ComposerView::new(initial_session.clone(), initial_index_handle.clone(), cx));
+        let composer = cx.new(|cx| {
+            ComposerView::new(
+                app_state.clone(),
+                initial_session.clone(),
+                initial_index_handle.clone(),
+                cx,
+            )
+        });
         let initial_inspector_visible = {
             let state = app_state.read(cx);
             state.inspector_open && state.active_tab.is_some()
         };
         let inspector = cx.new(|cx| {
-            let mut view = InspectorView::new(initial_session.clone(), initial_inspector_tab, cx);
+            let mut view = InspectorView::new_launcher(initial_session.clone(), cx);
             view.set_width(initial_inspector_width, cx);
             view.set_drawer_visible(initial_inspector_visible, cx);
             view
@@ -1028,6 +1033,8 @@ impl MainShell {
             composer.close_context(cx);
             composer.close_branch(cx);
             composer.close_policy_menu(cx);
+            let _ = composer.close_model_menu(cx);
+            let _ = composer.close_effort_menu(cx);
         });
         self.send_to_active_bridge(UiCommand::RefreshCatalog, cx);
         self.send_to_active_bridge(UiCommand::RefreshConfig, cx);
@@ -1048,13 +1055,19 @@ impl MainShell {
             return;
         };
         let is_busy = session.read(cx).model.is_busy;
-        session.update(cx, |vm, cx| {
+        let snapshot = session.update(cx, |vm, cx| {
             let _ = vm.submit_user_prompt(text.clone(), &attachments, cx);
             if !is_busy {
                 vm.model.is_busy = true;
                 vm.model.recompute_tab_status();
             }
+            vm.model.tab_meta_snapshot()
         });
+        if let Some(active_tab) = self.app_state.read(cx).active_tab {
+            self.app_state.update(cx, |state, cx| {
+                state.sync_tab_from_snapshot(active_tab, &snapshot, false, cx);
+            });
+        }
         let cmd = if is_busy {
             UiCommand::Steer { text, attachments }
         } else {
@@ -1302,17 +1315,28 @@ impl MainShell {
         }
 
         if is_session_opened && self.app_state.read(cx).inspector_open {
-            let tab = self.app_state.read(cx).inspector_tab;
-            if tab != InspectorTab::Changes {
-                self.refresh_active_inspector_tab(tab, cx);
+            match self.inspector.read(cx).active_pane_kind() {
+                InspectorPaneKind::Launcher => {
+                    self.send_to_active_bridge(UiCommand::RefreshGitOverview, cx);
+                }
+                InspectorPaneKind::Git => {
+                    self.refresh_active_inspector_tab(InspectorTab::Git, cx);
+                }
+                InspectorPaneKind::Terminal => {
+                    self.refresh_active_inspector_tab(InspectorTab::Terminal, cx);
+                }
+                InspectorPaneKind::Changes => {}
             }
         }
         if is_turn_completed && self.app_state.read(cx).inspector_open {
-            let tab = self.app_state.read(cx).inspector_tab;
-            if tab == InspectorTab::Git {
-                self.send_to_active_bridge(UiCommand::RefreshGitOverview, cx);
-            } else if tab == InspectorTab::Terminal {
-                self.send_to_active_bridge(UiCommand::RefreshBgJobs, cx);
+            match self.inspector.read(cx).active_pane_kind() {
+                InspectorPaneKind::Launcher | InspectorPaneKind::Git => {
+                    self.send_to_active_bridge(UiCommand::RefreshGitOverview, cx);
+                }
+                InspectorPaneKind::Terminal => {
+                    self.send_to_active_bridge(UiCommand::RefreshBgJobs, cx);
+                }
+                InspectorPaneKind::Changes => {}
             }
         }
         if (effects.refresh_workspace_index || is_git_branch_switched)
@@ -1640,6 +1664,7 @@ impl MainShell {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn merge_into_shared_preferences(&mut self, cx: &mut Context<Self>) -> DesktopPreferences {
         let (local, local_prefs_rev) = {
             let state = self.app_state.read(cx);
@@ -1717,6 +1742,21 @@ impl MainShell {
                         shared.collapsed_workspaces.retain(|p| p != removed);
                     }
                 }
+            }
+            if local.enabled_models != prev.enabled_models {
+                for added in &local.enabled_models {
+                    if !prev.enabled_models.contains(added)
+                        && !shared.enabled_models.contains(added)
+                    {
+                        shared.enabled_models.push(added.clone());
+                    }
+                }
+                for removed in &prev.enabled_models {
+                    if !local.enabled_models.contains(removed) {
+                        shared.enabled_models.retain(|m| m != removed);
+                    }
+                }
+                notify_peers = true;
             }
             if local.last_session_by_workspace != prev.last_session_by_workspace {
                 for (ws, sid) in &local.last_session_by_workspace {
@@ -1899,18 +1939,33 @@ impl MainShell {
         if self.active_session(cx).is_none() {
             return;
         }
-        let (now_open, active_tab) = self.app_state.update(cx, |state, cx| {
+        let now_open = self.app_state.update(cx, |state, cx| {
             state.toggle_inspector(cx);
-            (state.inspector_open, state.inspector_tab)
+            state.inspector_open
         });
         self.inspector
             .update(cx, |v, cx| v.set_drawer_visible(now_open, cx));
         if now_open {
             self.sync_inspector_live_width(window, cx);
-            if active_tab == InspectorTab::Terminal {
-                self.inspector.read(cx).focus_terminal(window, cx);
+            match self.inspector.read(cx).active_pane_kind() {
+                InspectorPaneKind::Launcher => {
+                    let from_turn = self
+                        .active_session(cx)
+                        .map_or(1, |s| s.read(cx).model.changes_from_turn.max(1));
+                    self.send_to_active_bridge(UiCommand::RefreshChanges { from_turn }, cx);
+                    self.send_to_active_bridge(UiCommand::RefreshGitOverview, cx);
+                }
+                InspectorPaneKind::Terminal => {
+                    self.inspector.read(cx).focus_terminal(window, cx);
+                    self.refresh_active_inspector_tab(InspectorTab::Terminal, cx);
+                }
+                InspectorPaneKind::Changes => {
+                    self.refresh_active_inspector_tab(InspectorTab::Changes, cx);
+                }
+                InspectorPaneKind::Git => {
+                    self.refresh_active_inspector_tab(InspectorTab::Git, cx);
+                }
             }
-            self.refresh_active_inspector_tab(active_tab, cx);
         } else {
             self.inspector_expanded = false;
             self.titlebar
@@ -1939,6 +1994,9 @@ impl MainShell {
             insp.set_tab(tab, cx);
         });
         self.sync_inspector_live_width(window, cx);
+        if tab == InspectorTab::Terminal {
+            self.inspector.read(cx).focus_terminal(window, cx);
+        }
         self.refresh_active_inspector_tab(tab, cx);
         self.persist_preferences(cx);
     }
@@ -2320,13 +2378,19 @@ impl MainShell {
                     && let Some(session) = self.active_session(cx)
                 {
                     let is_prompt = matches!(cmd, UiCommand::Prompt { .. });
-                    session.update(cx, |vm, cx| {
+                    let snapshot = session.update(cx, |vm, cx| {
                         let _ = vm.submit_user_prompt(text.clone(), attachments, cx);
                         if is_prompt && !vm.model.is_busy {
                             vm.model.is_busy = true;
                             vm.model.recompute_tab_status();
                         }
+                        vm.model.tab_meta_snapshot()
                     });
+                    if let Some(active_tab) = self.app_state.read(cx).active_tab {
+                        self.app_state.update(cx, |state, cx| {
+                            state.sync_tab_from_snapshot(active_tab, &snapshot, false, cx);
+                        });
+                    }
                 }
                 self.send_to_active_bridge(cmd, cx);
             }
@@ -2752,6 +2816,16 @@ impl MainShell {
             self.composer.update(cx, ComposerView::close_policy_menu);
             return;
         }
+        if self.composer.update(cx, ComposerView::close_model_menu) {
+            self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
+            cx.stop_propagation();
+            return;
+        }
+        if self.composer.update(cx, ComposerView::close_effort_menu) {
+            self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
+            cx.stop_propagation();
+            return;
+        }
         if self
             .active_session(cx)
             .is_some_and(|session| session.read(cx).model.is_busy)
@@ -2920,26 +2994,33 @@ impl MainShell {
     }
     fn sync_shared_preferences_into_window(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.preferences_path.as_ref()
-            && let Some((shared_theme, shared_notif)) = cx
+            && let Some((shared_theme, shared_notif, shared_enabled_models)) = cx
                 .try_global::<SharedPreferencesRegistry>()
                 .and_then(|reg| reg.by_path.get(path))
                 .map(|entry| {
                     (
                         entry.preferences.theme,
                         entry.preferences.notifications_enabled,
+                        entry.preferences.enabled_models.clone(),
                     )
                 })
         {
             let local_prefs = &self.app_state.read(cx).preferences;
             if local_prefs.theme != shared_theme
                 || local_prefs.notifications_enabled != shared_notif
+                || local_prefs.enabled_models != shared_enabled_models
             {
                 self.app_state.update(cx, |state, _cx| {
                     state.preferences.theme = shared_theme;
                     state.preferences.notifications_enabled = shared_notif;
+                    state
+                        .preferences
+                        .enabled_models
+                        .clone_from(&shared_enabled_models);
                 });
                 self.last_persisted_preferences.theme = shared_theme;
                 self.last_persisted_preferences.notifications_enabled = shared_notif;
+                self.last_persisted_preferences.enabled_models = shared_enabled_models;
             }
         }
     }
@@ -3412,13 +3493,18 @@ mod tests {
         let drawer = vcx.debug_bounds("inspector-drawer").unwrap();
         let mode = vcx.debug_bounds("composer-mode").unwrap();
         let model = vcx.debug_bounds("composer-model").unwrap();
+        let effort = vcx.debug_bounds("composer-effort").unwrap();
         let context = vcx.debug_bounds("composer-context").unwrap();
         assert!(
             drawer.right() <= px(metrics::WINDOW_MIN_WIDTH),
             "{drawer:?}"
         );
         assert!(model.size.width >= px(48.), "{model:?}");
-        assert!(mode.right() <= model.left() && model.right() <= context.left());
+        assert!(
+            mode.right() <= model.left()
+                && model.right() <= effort.left()
+                && effort.right() <= context.left()
+        );
         assert!(context.right() < drawer.left());
         drain_shell_bridges(&rt, &shell, vcx);
     }
@@ -3460,15 +3546,15 @@ mod tests {
         vcx.run_until_parked();
         let project = vcx.debug_bounds("composer-project").unwrap();
         let branch = vcx.debug_bounds("composer-branch").unwrap();
-        let tokens = vcx.debug_bounds("composer-tokens").unwrap();
+        assert!(vcx.debug_bounds("composer-tokens").is_none());
         assert_eq!(project.center().y, branch.center().y);
-        assert_eq!(branch.center().y, tokens.center().y);
-        assert!(project.right() < branch.left() && branch.right() < tokens.left());
-        assert!(tokens.right() < vcx.debug_bounds("inspector-drawer").unwrap().left());
-        vcx.simulate_click(tokens.center(), gpui::Modifiers::default());
+        assert!(project.right() < branch.left());
+        assert!(branch.right() < vcx.debug_bounds("inspector-drawer").unwrap().left());
+        let context = vcx.debug_bounds("composer-context").unwrap();
+        vcx.simulate_click(context.center(), gpui::Modifiers::default());
         vcx.run_until_parked();
         assert!(shell.read_with(vcx, |s, cx| s.composer.read(cx).context_open));
-        vcx.simulate_click(tokens.center(), gpui::Modifiers::default());
+        vcx.simulate_click(context.center(), gpui::Modifiers::default());
         vcx.run_until_parked();
         assert!(!shell.read_with(vcx, |s, cx| s.composer.read(cx).context_open));
         vcx.simulate_click(branch.center(), gpui::Modifiers::default());
@@ -3483,6 +3569,7 @@ mod tests {
             branch_popup.bottom() <= branch.top(),
             "{branch_popup:?} {branch:?}"
         );
+        assert!(vcx.debug_bounds("titlebar-session-title").is_some());
         assert!(vcx.debug_bounds("titlebar-workspace-badge").is_none());
         assert!(vcx.debug_bounds("titlebar-git-branch").is_none());
         vcx.simulate_click(branch.center(), gpui::Modifiers::default());
@@ -3492,6 +3579,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[allow(clippy::too_many_lines)]
     fn composer_popover_turn_hover_and_settings_scroll_are_independent(cx: &mut TestAppContext) {
         let TestShellFixture {
             _ws,
@@ -3510,7 +3598,7 @@ mod tests {
             })
         });
         let button = vcx.debug_bounds("composer-context").unwrap();
-        for selector in ["composer-mode", "composer-model"] {
+        for selector in ["composer-mode", "composer-model", "composer-effort"] {
             let control = vcx.debug_bounds(selector).unwrap();
             assert_eq!(control.center().y, button.center().y, "{selector}");
             assert!(control.right() <= button.left());
@@ -3525,9 +3613,30 @@ mod tests {
         );
         assert!((mode.left() - menu.left()).abs() <= px(1.));
         assert!(menu.size.height <= px(250.), "{menu:?}");
+
+        // Model and effort upward menus both anchor cleanly above their triggers.
+        let model_btn = vcx.debug_bounds("composer-model").unwrap();
+        vcx.simulate_click(model_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        let model_menu = vcx.debug_bounds("model-menu").unwrap();
+        assert!(
+            model_menu.bottom() <= model_btn.top(),
+            "{model_menu:?} {model_btn:?}"
+        );
+        let effort_btn = vcx.debug_bounds("composer-effort").unwrap();
+        vcx.simulate_click(effort_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!shell.read_with(vcx, |s, cx| s.composer.read(cx).is_model_menu_open()));
+        let effort_menu = vcx.debug_bounds("effort-menu").unwrap();
+        assert!(
+            effort_menu.bottom() <= effort_btn.top(),
+            "{effort_menu:?} {effort_btn:?}"
+        );
+
         vcx.simulate_click(button.center(), gpui::Modifiers::default());
         vcx.run_until_parked();
         assert!(!shell.read_with(vcx, |s, cx| s.composer.read(cx).is_policy_menu_open()));
+        assert!(!shell.read_with(vcx, |s, cx| s.composer.read(cx).is_effort_menu_open()));
         let popup = vcx.debug_bounds("context-popover").unwrap();
         assert!(popup.bottom() <= button.top(), "{popup:?} {button:?}");
         vcx.simulate_click(button.center(), gpui::Modifiers::default());

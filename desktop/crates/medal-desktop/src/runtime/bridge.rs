@@ -16,6 +16,7 @@ use medal_app::auth::{
 };
 use medal_app::credentials::summarize_model_auth_status;
 use medal_app::prompt::collect_workspace_environment;
+use medal_app::settings::parse_thinking_spec;
 use medal_app::workspace::{Report as WorkspaceChangesReport, Status as WorkspaceChangeStatus};
 use medal_bootstrap::LaunchOptions;
 use medal_bootstrap::attachments::{
@@ -37,7 +38,10 @@ use medal_bootstrap::error::CliError;
 use medal_bootstrap::reviewer::{dry_run_saved_verbose, dry_run_test_cli_verbose};
 use medal_bootstrap::wiring::SessionWiringOptions;
 use medal_core::{CoreError, ModelProvider, StoreError};
-use medal_protocol::{AgentEvent, ContentBlock, SessionId, ToolCallId, TurnId, WireProtocol};
+use medal_protocol::{
+    AgentEvent, ContentBlock, ReasoningEffort, SessionId, ThinkingConfig, ThinkingMode, ToolCallId,
+    TurnId, WireProtocol,
+};
 use medal_provider::gateway::discover_gateway_model;
 use medal_provider::{
     CatalogModelEntry, DEFAULT_GEMINI_BASE_URL, DEFAULT_OLLAMA_BASE_URL, ModelCatalog,
@@ -52,8 +56,9 @@ use crate::runtime::TokioRuntime;
 use crate::runtime::git_ops::{self, GhPrCache};
 use crate::runtime::protocol::{
     ApproverTestTarget, AttachmentDraft, BgJobView, BridgeEvent, CatalogModelChoice, ChangeRowView,
-    ChangesSummaryView, ClipboardImageData, ConfigSnapshot, MemoryFileSummary, ProviderAuthSummary,
-    ReviewScope, RuntimePrefsView, SkillSummary, ToolCallDeltaChunk, ToolProgressChunk, UiCommand,
+    ChangesSummaryView, ClipboardImageData, ConfigSnapshot, DefaultSettingsPatch,
+    MemoryFileSummary, ProviderAuthSummary, ReviewScope, RuntimePrefsView, SkillSummary,
+    ToolCallDeltaChunk, ToolProgressChunk, UiCommand,
 };
 use crate::runtime::session_store::format_session_busy_message;
 
@@ -647,6 +652,33 @@ enum LaunchStrategy {
 }
 
 impl LaunchStrategy {
+    fn remember_active_model(&mut self, cfg: &ResolvedConfig) {
+        if let Self::Custom {
+            template_config, ..
+        } = self
+        {
+            template_config.model_id.clone_from(&cfg.model_id);
+            template_config.catalog_entry = cfg.catalog_entry.clone();
+            template_config.base_url.clone_from(&cfg.base_url);
+            template_config.api_key.clone_from(&cfg.api_key);
+            template_config.api_key_source = cfg.api_key_source.clone();
+            template_config.extra_headers = cfg.extra_headers.clone();
+            template_config.api_version.clone_from(&cfg.api_version);
+            template_config.budget = cfg.budget;
+            template_config.max_tokens = cfg.max_tokens;
+            template_config.thinking = cfg.thinking.clone();
+        }
+    }
+
+    fn remember_active_thinking(&mut self, thinking: &ThinkingConfig) {
+        if let Self::Custom {
+            template_config, ..
+        } = self
+        {
+            template_config.thinking = thinking.clone();
+        }
+    }
+
     async fn build_switch_launch(
         &self,
         host: &NativeHost,
@@ -993,6 +1025,70 @@ async fn emit_notice(event_tx: &BridgeEventTx, text: impl Into<String>, is_error
     .await
 }
 
+async fn emit_config_error(event_tx: &BridgeEventTx, text: impl Into<String>) -> bool {
+    send_event(event_tx, BridgeEvent::ConfigError(text.into())).await
+}
+
+fn thinking_effort_config_value(thinking: &ThinkingConfig) -> String {
+    match thinking.mode {
+        ThinkingMode::Disabled => "off".to_owned(),
+        ThinkingMode::Adaptive { .. } | ThinkingMode::Budget { .. } => thinking
+            .effort
+            .unwrap_or(ReasoningEffort::Medium)
+            .as_str()
+            .to_owned(),
+    }
+}
+
+async fn persist_active_model_default(client: &mut Client, strategy: &mut LaunchStrategy) {
+    let (ephemeral, has_explicit_path, provider_id, model_id) = {
+        let cfg = client.host().config();
+        strategy.remember_active_model(cfg);
+        (
+            cfg.ephemeral,
+            cfg.explicit_config_path.is_some(),
+            cfg.catalog_entry.provider_id.clone(),
+            cfg.model_id.clone(),
+        )
+    };
+    if matches!(strategy, LaunchStrategy::DesktopDisk { .. }) && !ephemeral && !has_explicit_path {
+        let patch = DefaultSettingsPatch {
+            provider: Some(provider_id),
+            model: Some(model_id),
+            effort: None,
+            policy_mode: None,
+            cache_ttl: None,
+        };
+        if let Err(err) = Box::pin(client.host_mut().save_default_settings(patch)).await {
+            tracing::warn!(%err, "failed to persist selected default model");
+        }
+    }
+}
+
+async fn persist_active_thinking_default(client: &mut Client, strategy: &mut LaunchStrategy) {
+    let (ephemeral, has_explicit_path, thinking) = {
+        let cfg = client.host().config();
+        strategy.remember_active_thinking(&cfg.thinking);
+        (
+            cfg.ephemeral,
+            cfg.explicit_config_path.is_some(),
+            cfg.thinking.clone(),
+        )
+    };
+    if matches!(strategy, LaunchStrategy::DesktopDisk { .. }) && !ephemeral && !has_explicit_path {
+        let patch = DefaultSettingsPatch {
+            provider: None,
+            model: None,
+            effort: Some(thinking_effort_config_value(&thinking)),
+            policy_mode: None,
+            cache_ttl: None,
+        };
+        if let Err(err) = Box::pin(client.host_mut().save_default_settings(patch)).await {
+            tracing::warn!(%err, "failed to persist selected default thinking effort");
+        }
+    }
+}
+
 #[derive(Default)]
 struct BridgeTasks {
     git_refresh: Option<JoinHandle<()>>,
@@ -1148,7 +1244,7 @@ async fn run_bridge_actor(
     launch: Launch,
     resume: Option<SessionId>,
     startup_warnings: Vec<String>,
-    strategy: LaunchStrategy,
+    mut strategy: LaunchStrategy,
     mut cmd_rx: mpsc::Receiver<UiCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
     raw_event_tx: async_channel::Sender<BridgeEvent>,
@@ -1222,7 +1318,7 @@ async fn run_bridge_actor(
                 if !handle_ui_command(
                     cmd,
                     &mut client,
-                    &strategy,
+                    &mut strategy,
                     &mut session_epoch,
                     &pr_cache,
                     &mut pending,
@@ -1240,8 +1336,15 @@ async fn run_bridge_actor(
                 let Some(done) = maybe_internal else {
                     continue;
                 };
-                if !handle_internal_task_done(done, session_epoch, &mut client, &mut tasks, &event_tx)
-                    .await
+                if !handle_internal_task_done(
+                    done,
+                    session_epoch,
+                    &mut client,
+                    &mut strategy,
+                    &mut tasks,
+                    &event_tx,
+                )
+                .await
                 {
                     break;
                 }
@@ -1280,6 +1383,7 @@ async fn handle_internal_task_done(
     done: InternalTaskDone,
     session_epoch: u64,
     client: &mut Client,
+    strategy: &mut LaunchStrategy,
     tasks: &mut BridgeTasks,
     event_tx: &BridgeEventTx,
 ) -> bool {
@@ -1427,7 +1531,7 @@ async fn handle_internal_task_done(
             if let Some(entry) = discovered {
                 client.host_mut().insert_catalog_entry(entry);
             }
-            apply_switch_model(client, &model, event_tx).await
+            apply_switch_model(client, strategy, &model, event_tx).await
         }
         InternalTaskDone::ChangesRefreshed {
             epoch,
@@ -1496,7 +1600,12 @@ async fn handle_internal_task_done(
     }
 }
 
-async fn apply_switch_model(client: &mut Client, model: &str, event_tx: &BridgeEventTx) -> bool {
+async fn apply_switch_model(
+    client: &mut Client,
+    strategy: &mut LaunchStrategy,
+    model: &str,
+    event_tx: &BridgeEventTx,
+) -> bool {
     match Box::pin(client.switch_model(model)).await {
         Ok(events) => {
             for event in events {
@@ -1504,6 +1613,7 @@ async fn apply_switch_model(client: &mut Client, model: &str, event_tx: &BridgeE
                     return false;
                 }
             }
+            persist_active_model_default(client, strategy).await;
             if !emit_catalog_updated(client.host(), event_tx).await {
                 return false;
             }
@@ -1517,7 +1627,7 @@ async fn apply_switch_model(client: &mut Client, model: &str, event_tx: &BridgeE
             }
             true
         }
-        Err(err) => emit_notice(event_tx, format!("Failed to switch model: {err}"), true).await,
+        Err(err) => emit_config_error(event_tx, format!("Failed to switch model: {err}")).await,
     }
 }
 
@@ -1599,7 +1709,7 @@ async fn handle_agent_event(
 async fn handle_ui_command(
     cmd: UiCommand,
     client: &mut Client,
-    strategy: &LaunchStrategy,
+    strategy: &mut LaunchStrategy,
     session_epoch: &mut u64,
     pr_cache: &Arc<GhPrCache>,
     pending: &mut PendingStreamBatch,
@@ -1654,16 +1764,21 @@ async fn handle_ui_command(
         UiCommand::SetPolicyMode { mode } => match Box::pin(client.set_policy_mode(mode)).await {
             Ok(event) => send_event(event_tx, BridgeEvent::Agent(event)).await,
             Err(err) => {
-                emit_notice(event_tx, format!("Failed to set policy mode: {err}"), true).await
+                emit_config_error(event_tx, format!("Failed to set policy mode: {err}")).await
             }
         },
         UiCommand::SetThinking { thinking } => match client.set_thinking(thinking).await {
-            Ok(event) => send_event(event_tx, BridgeEvent::Agent(event)).await,
+            Ok(event) => {
+                if !send_event(event_tx, BridgeEvent::Agent(event)).await {
+                    return false;
+                }
+                persist_active_thinking_default(client, strategy).await;
+                emit_config_snapshot(client.host(), event_tx).await
+            }
             Err(err) => {
-                emit_notice(
+                emit_config_error(
                     event_tx,
                     format!("Failed to update thinking setting: {err}"),
-                    true,
                 )
                 .await
             }
@@ -1678,7 +1793,7 @@ async fn handle_ui_command(
                 BridgeTasks::replace(&mut tasks.model_switch, discovery_task);
                 true
             } else {
-                apply_switch_model(client, &model, event_tx).await
+                apply_switch_model(client, strategy, &model, event_tx).await
             }
         }
         UiCommand::Compact { instructions } => {
@@ -1969,17 +2084,16 @@ async fn handle_ui_command(
                 .await
             }
             Err(err) => {
-                emit_notice(
+                emit_config_error(
                     event_tx,
                     format!("Failed to clear session approvals: {err}"),
-                    true,
                 )
                 .await
             }
         },
         UiCommand::ReloadConfig { trust_project } => {
             match Box::pin(client.reload_config(trust_project)).await {
-                Ok(report) => {
+                Ok(_report) => {
                     if !emit_catalog_updated(client.host(), event_tx).await {
                         return false;
                     }
@@ -1991,29 +2105,17 @@ async fn handle_ui_command(
                     {
                         return false;
                     }
-                    for warn in report.warnings {
-                        if !emit_notice(event_tx, warn, true).await {
-                            return false;
-                        }
-                    }
-                    emit_notice(
-                        event_tx,
-                        format!(
-                            "Reloaded configuration ({} memory file(s), {} skill(s)).",
-                            report.memory_files, report.skills
-                        ),
-                        false,
-                    )
-                    .await
+                    true
                 }
                 Err(err) => {
-                    emit_notice(event_tx, format!("Config reload failed: {err}"), true).await
+                    emit_config_error(event_tx, format!("Config reload failed: {err}")).await
                 }
             }
         }
         UiCommand::SaveProviderAuth { update } => {
             match Box::pin(client.save_provider_auth(update)).await {
                 Ok(message) => {
+                    strategy.remember_active_model(client.host().config());
                     let provider_ready = client.host().provider_ready();
                     if !send_event(
                         event_tx,
@@ -2032,10 +2134,9 @@ async fn handle_ui_command(
                     emit_config_snapshot(client.host(), event_tx).await
                 }
                 Err(err) => {
-                    emit_notice(
+                    emit_config_error(
                         event_tx,
                         format!("Failed to save provider credentials: {err}"),
-                        true,
                     )
                     .await
                 }
@@ -2067,10 +2168,9 @@ async fn handle_ui_command(
                     emit_config_snapshot(client.host(), event_tx).await
                 }
                 Err(err) => {
-                    emit_notice(
+                    emit_config_error(
                         event_tx,
                         format!("Failed to remove provider credentials: {err}"),
-                        true,
                     )
                     .await
                 }
@@ -2095,49 +2195,35 @@ async fn handle_ui_command(
         }
         UiCommand::AddPermissionRule { rule } => {
             match Box::pin(client.add_permission_rule(rule)).await {
-                Ok(message) => {
+                Ok(_message) => {
                     if !emit_catalog_updated(client.host(), event_tx).await {
                         return false;
                     }
-                    if !emit_config_snapshot(client.host(), event_tx).await {
-                        return false;
-                    }
-                    emit_notice(event_tx, message, false).await
+                    emit_config_snapshot(client.host(), event_tx).await
                 }
                 Err(err) => {
-                    emit_notice(
-                        event_tx,
-                        format!("Failed to add permission rule: {err}"),
-                        true,
-                    )
-                    .await
+                    emit_config_error(event_tx, format!("Failed to add permission rule: {err}"))
+                        .await
                 }
             }
         }
         UiCommand::RemovePermissionRule { selector } => {
             match Box::pin(client.remove_permission_rule(&selector)).await {
-                Ok(message) => {
+                Ok(_message) => {
                     if !emit_catalog_updated(client.host(), event_tx).await {
                         return false;
                     }
-                    if !emit_config_snapshot(client.host(), event_tx).await {
-                        return false;
-                    }
-                    emit_notice(event_tx, message, false).await
+                    emit_config_snapshot(client.host(), event_tx).await
                 }
                 Err(err) => {
-                    emit_notice(
-                        event_tx,
-                        format!("Failed to remove permission rule: {err}"),
-                        true,
-                    )
-                    .await
+                    emit_config_error(event_tx, format!("Failed to remove permission rule: {err}"))
+                        .await
                 }
             }
         }
         UiCommand::UpdateSandboxPolicy { update } => {
             match Box::pin(client.update_sandbox_policy(update)).await {
-                Ok(message) => {
+                Ok(_message) => {
                     if !emit_config_snapshot(client.host(), event_tx).await {
                         return false;
                     }
@@ -2146,15 +2232,11 @@ async fn handle_ui_command(
                     {
                         return false;
                     }
-                    emit_notice(event_tx, message, false).await
+                    true
                 }
                 Err(err) => {
-                    emit_notice(
-                        event_tx,
-                        format!("Failed to update sandbox policy: {err}"),
-                        true,
-                    )
-                    .await
+                    emit_config_error(event_tx, format!("Failed to update sandbox policy: {err}"))
+                        .await
                 }
             }
         }
@@ -2165,58 +2247,25 @@ async fn handle_ui_command(
             emit_config_snapshot(client.host(), event_tx).await
         }
         UiCommand::RefreshContext => match Box::pin(client.refresh_context()).await {
-            Ok(report) => {
-                if !emit_config_snapshot(client.host(), event_tx).await {
-                    return false;
-                }
-                emit_notice(
-                    event_tx,
-                    format!(
-                        "Refreshed context ({} memory file(s), {} skill(s)).",
-                        report.memory_files, report.skills
-                    ),
-                    false,
-                )
-                .await
-            }
-            Err(err) => emit_notice(event_tx, format!("Context refresh failed: {err}"), true).await,
+            Ok(_report) => emit_config_snapshot(client.host(), event_tx).await,
+            Err(err) => emit_config_error(event_tx, format!("Context refresh failed: {err}")).await,
         },
         UiCommand::SaveApprovalConfig { config } => {
             match Box::pin(client.host_mut().save_approval_config(*config)).await {
-                Ok(message) => {
-                    if !emit_config_snapshot(client.host(), event_tx).await {
-                        return false;
-                    }
-                    emit_notice(event_tx, message, false).await
-                }
+                Ok(_message) => emit_config_snapshot(client.host(), event_tx).await,
                 Err(err) => {
-                    emit_notice(
-                        event_tx,
-                        format!("Failed to save approval config: {err}"),
-                        true,
-                    )
-                    .await
+                    emit_config_error(event_tx, format!("Failed to save approval config: {err}"))
+                        .await
                 }
             }
         }
         UiCommand::RemoveApproverProfile { name } => {
             match Box::pin(client.host_mut().remove_approver_profile(&name)).await {
-                Ok(removed) => {
-                    if !emit_config_snapshot(client.host(), event_tx).await {
-                        return false;
-                    }
-                    let msg = if removed {
-                        format!("Removed approver profile '{name}'.")
-                    } else {
-                        format!("Approver profile '{name}' was not found.")
-                    };
-                    emit_notice(event_tx, msg, false).await
-                }
+                Ok(_removed) => emit_config_snapshot(client.host(), event_tx).await,
                 Err(err) => {
-                    emit_notice(
+                    emit_config_error(
                         event_tx,
                         format!("Failed to remove approver profile: {err}"),
-                        true,
                     )
                     .await
                 }
@@ -2239,54 +2288,105 @@ async fn handle_ui_command(
             ))
             .await
             {
-                Ok(message) => {
+                Ok(_message) => {
                     if !emit_catalog_updated(client.host(), event_tx).await {
                         return false;
                     }
-                    if !emit_config_snapshot(client.host(), event_tx).await {
-                        return false;
-                    }
-                    emit_notice(event_tx, message, false).await
+                    emit_config_snapshot(client.host(), event_tx).await
                 }
                 Err(err) => {
-                    emit_notice(
-                        event_tx,
-                        format!("Failed to save custom model: {err}"),
-                        true,
-                    )
-                    .await
+                    emit_config_error(event_tx, format!("Failed to save custom model: {err}")).await
                 }
             }
         }
         UiCommand::RemoveCustomModel { id } => {
             match Box::pin(client.host_mut().remove_custom_model(&id)).await {
-                Ok(removed) => {
+                Ok(_removed) => {
                     if !emit_catalog_updated(client.host(), event_tx).await {
                         return false;
                     }
-                    if !emit_config_snapshot(client.host(), event_tx).await {
-                        return false;
-                    }
-                    let msg = if removed {
-                        format!("Removed custom model '{id}'.")
-                    } else {
-                        format!("Custom model '{id}' was not found.")
-                    };
-                    emit_notice(event_tx, msg, false).await
+                    emit_config_snapshot(client.host(), event_tx).await
                 }
                 Err(err) => {
-                    emit_notice(
-                        event_tx,
-                        format!("Failed to remove custom model: {err}"),
-                        true,
-                    )
-                    .await
+                    emit_config_error(event_tx, format!("Failed to remove custom model: {err}"))
+                        .await
                 }
             }
         }
         UiCommand::SaveDefaultSettings { patch } => {
+            let desired_provider = patch
+                .provider
+                .as_deref()
+                .map(normalize_provider_id)
+                .filter(|s| !s.is_empty());
+            let desired_model = patch
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let desired_effort = patch
+                .effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             match Box::pin(client.host_mut().save_default_settings(*patch)).await {
-                Ok(message) => {
+                Ok(_message) => {
+                    if let Some(model) = desired_model {
+                        let current_provider = normalize_provider_id(
+                            &client.host().config().catalog_entry.provider_id,
+                        );
+                        let current_model = client.host().config().model_id.as_str();
+                        let provider_differs = desired_provider
+                            .as_deref()
+                            .is_some_and(|p| p != current_provider);
+                        if model != current_model || provider_differs {
+                            let spec = match desired_provider.as_deref() {
+                                Some(pid) if !model.starts_with(&format!("{pid}/")) => {
+                                    format!("{pid}/{model}")
+                                }
+                                _ => model,
+                            };
+                            match Box::pin(client.switch_model(&spec)).await {
+                                Ok(events) => {
+                                    for event in events {
+                                        if !send_event(event_tx, BridgeEvent::Agent(event)).await {
+                                            return false;
+                                        }
+                                    }
+                                    strategy.remember_active_model(client.host().config());
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        %err,
+                                        spec,
+                                        "saved default model was not applied to active session"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if let Some(eff) = desired_effort
+                        && let Ok(thinking) = parse_thinking_spec(&eff)
+                        && client.runtime_state().thinking != thinking
+                    {
+                        match client.set_thinking(thinking).await {
+                            Ok(event) => {
+                                if !send_event(event_tx, BridgeEvent::Agent(event)).await {
+                                    return false;
+                                }
+                                strategy.remember_active_thinking(&client.host().config().thinking);
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    %err,
+                                    eff,
+                                    "saved default effort was not applied to active session"
+                                );
+                            }
+                        }
+                    }
                     if !emit_catalog_updated(client.host(), event_tx).await {
                         return false;
                     }
@@ -2298,15 +2398,11 @@ async fn handle_ui_command(
                     {
                         return false;
                     }
-                    emit_notice(event_tx, message, false).await
+                    true
                 }
                 Err(err) => {
-                    emit_notice(
-                        event_tx,
-                        format!("Failed to save default settings: {err}"),
-                        true,
-                    )
-                    .await
+                    emit_config_error(event_tx, format!("Failed to save default settings: {err}"))
+                        .await
                 }
             }
         }
@@ -2329,7 +2425,7 @@ async fn handle_ui_command(
         }
         UiCommand::SaveRuntimePreferences { patch } => {
             match Box::pin(client.host_mut().save_runtime_preferences(*patch)).await {
-                Ok(message) => {
+                Ok(_message) => {
                     if !emit_catalog_updated(client.host(), event_tx).await {
                         return false;
                     }
@@ -2341,13 +2437,12 @@ async fn handle_ui_command(
                     {
                         return false;
                     }
-                    emit_notice(event_tx, message, false).await
+                    true
                 }
                 Err(err) => {
-                    emit_notice(
+                    emit_config_error(
                         event_tx,
                         format!("Failed to save runtime preferences: {err}"),
-                        true,
                     )
                     .await
                 }
@@ -2684,7 +2779,10 @@ async fn handle_switch_session(
     tasks: &mut BridgeTasks,
     event_tx: &BridgeEventTx,
 ) -> bool {
-    let (next_launch, warnings) = match strategy.build_switch_launch(client.host()).await {
+    let active_entry = client.host().config().catalog_entry.clone();
+    let active_budget = client.host().config().budget;
+    let active_max_tokens = client.host().config().max_tokens;
+    let (mut next_launch, warnings) = match strategy.build_switch_launch(client.host()).await {
         Ok(built) => built,
         Err(err) => {
             return emit_notice(
@@ -2695,6 +2793,21 @@ async fn handle_switch_session(
             .await;
         }
     };
+    // Preserve dynamically discovered gateway model capabilities/pricing across New Chat when the
+    // new session resolves to the same `(provider_id, model_id)` that isn't in the static catalog.
+    if target.is_none()
+        && next_launch.config.catalog_entry.provider_id == active_entry.provider_id
+        && next_launch.config.model_id == active_entry.model_id
+        && let Some(catalog) = next_launch.options.catalog.as_mut()
+        && catalog
+            .lookup(Some(&active_entry.provider_id), &active_entry.model_id)
+            .is_none()
+    {
+        catalog.insert(active_entry.clone());
+        next_launch.config.catalog_entry = active_entry;
+        next_launch.config.budget = active_budget;
+        next_launch.config.max_tokens = active_max_tokens;
+    }
 
     match Box::pin(client.switch_session(next_launch, target)).await {
         Ok(()) => {
@@ -4385,6 +4498,10 @@ mod tests {
                 recv_event(&bridge).await,
                 BridgeEvent::Agent(AgentEvent::ThinkingChanged { .. })
             ));
+            assert!(matches!(
+                recv_event(&bridge).await,
+                BridgeEvent::ConfigSnapshot(_)
+            ));
 
             bridge
                 .send(UiCommand::RenameSession {
@@ -4665,7 +4782,7 @@ mod tests {
                 BridgeEvent::BgJobsUpdated(jobs) if jobs.is_empty()
             ));
 
-            // UpsertCustomModel persists and emits CatalogUpdated + ConfigSnapshot + Notice.
+            // UpsertCustomModel persists and emits CatalogUpdated + ConfigSnapshot (no chat Notice).
             bridge
                 .send(UiCommand::UpsertCustomModel {
                     id: "custom-v2".to_owned(),
@@ -4679,9 +4796,15 @@ mod tests {
                 .await
                 .expect("send UpsertCustomModel");
             let mut saw_custom = false;
-            for _ in 0..3 {
-                if let BridgeEvent::ConfigSnapshot(snap) = recv_event(&bridge).await {
-                    saw_custom = snap.custom_models.contains_key("custom-v2");
+            for _ in 0..2 {
+                match recv_event(&bridge).await {
+                    BridgeEvent::ConfigSnapshot(snap) => {
+                        saw_custom = snap.custom_models.contains_key("custom-v2");
+                    }
+                    BridgeEvent::Notice { text, .. } => {
+                        panic!("UpsertCustomModel must not emit chat transcript Notice: {text}");
+                    }
+                    _ => {}
                 }
             }
             assert!(saw_custom);
@@ -4843,7 +4966,10 @@ mod tests {
                     BridgeEvent::Notice {
                         text,
                         is_error: true,
-                    } => panic!("unexpected switch_model error notice: {text}"),
+                    }
+                    | BridgeEvent::ConfigError(text) => {
+                        panic!("unexpected switch_model error: {text}")
+                    }
                     _ => {}
                 }
             }
@@ -4851,6 +4977,125 @@ mod tests {
             assert!(saw_catalog, "expected BridgeEvent::CatalogUpdated");
             assert!(saw_config, "expected BridgeEvent::ConfigSnapshot");
             assert!(saw_status, "expected BridgeEvent::StatusUpdated");
+
+            bridge.shutdown_and_wait().await;
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn switch_model_and_thinking_persist_across_new_session_without_chat_notices() {
+        let ws = tempdir().expect("workspace tempdir");
+        let sessions = tempdir().expect("sessions tempdir");
+        let rt = TokioRuntime::new().expect("tokio runtime");
+
+        let builtin = ModelCatalog::builtin();
+        let target_model = builtin
+            .list_entries(Some("anthropic"))
+            .into_iter()
+            .find(|entry| entry.model_id != "claude-sonnet-5-6")
+            .map(|entry| entry.model_id.clone())
+            .expect("second builtin anthropic model");
+
+        let provider = Arc::new(OfflineProvider::with_steps(Vec::new()));
+        let mut launch = make_offline_launch(ws.path(), sessions.path(), provider);
+        let mut auth = AuthStore::new();
+        auth.insert(
+            "anthropic",
+            StoredCredential::ApiKey {
+                key: "sk-ant-offline-test-key".to_owned(),
+                base_url: None,
+                protocol: None,
+            },
+        );
+        launch.options.auth_store = Some(auth);
+        let bridge = spawn_session_bridge_with_launch(&rt, launch, None);
+
+        rt.handle().block_on(async move {
+            let initial_sid = match recv_event(&bridge).await {
+                BridgeEvent::SessionOpened { session_id, .. } => session_id,
+                other => panic!("expected SessionOpened, got {other:?}"),
+            };
+            assert!(matches!(
+                recv_event(&bridge).await,
+                BridgeEvent::CatalogUpdated { .. }
+            ));
+            assert!(matches!(
+                recv_event(&bridge).await,
+                BridgeEvent::ConfigSnapshot(_)
+            ));
+
+            bridge
+                .send(UiCommand::SwitchModel {
+                    model: target_model.clone(),
+                })
+                .await
+                .expect("send switch model");
+
+            let mut saw_status = false;
+            for _ in 0..8 {
+                match recv_event(&bridge).await {
+                    BridgeEvent::Notice { text, .. } => {
+                        panic!("SwitchModel must not emit chat transcript Notice: {text}");
+                    }
+                    BridgeEvent::ConfigError(err) => panic!("unexpected ConfigError: {err}"),
+                    BridgeEvent::StatusUpdated(status) => {
+                        assert_eq!(status.model, target_model);
+                        saw_status = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_status, "expected StatusUpdated after SwitchModel");
+
+            bridge
+                .send(UiCommand::SetThinking {
+                    thinking: ThinkingConfig::adaptive(ReasoningEffort::High),
+                })
+                .await
+                .expect("send set thinking");
+
+            let mut saw_thinking_cfg = false;
+            for _ in 0..4 {
+                match recv_event(&bridge).await {
+                    BridgeEvent::Notice { text, .. } => {
+                        panic!("SetThinking must not emit chat transcript Notice: {text}");
+                    }
+                    BridgeEvent::ConfigError(err) => panic!("unexpected ConfigError: {err}"),
+                    BridgeEvent::ConfigSnapshot(_) => {
+                        saw_thinking_cfg = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                saw_thinking_cfg,
+                "expected ConfigSnapshot after SetThinking"
+            );
+
+            // Create a brand-new session: it must preserve the configured model & effort instead
+            // of reverting back to the initial default.
+            bridge
+                .send(UiCommand::SwitchSession { target: None })
+                .await
+                .expect("send new session");
+
+            let opened = recv_event(&bridge).await;
+            match opened {
+                BridgeEvent::SessionOpened {
+                    session_id,
+                    model_id,
+                    thinking,
+                    ..
+                } => {
+                    assert_ne!(session_id, initial_sid);
+                    assert_eq!(model_id, target_model);
+                    assert_eq!(thinking.effort, Some(ReasoningEffort::High));
+                }
+                other => panic!("expected SessionOpened for new session, got {other:?}"),
+            }
 
             bridge.shutdown_and_wait().await;
         });

@@ -177,58 +177,6 @@ pub fn hydrate_entries_with_id_start(
                     next_id,
                 );
             }
-            EntryPayload::ModelChanged {
-                previous,
-                current,
-                provider,
-            } => {
-                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
-                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
-                }
-                hydrate_model_change(&mut out, previous, current, provider.as_deref(), next_id);
-            }
-            EntryPayload::ModelAndPolicyChanged {
-                previous,
-                current,
-                provider,
-                previous_mode,
-                current_mode,
-            } => {
-                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
-                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
-                }
-                hydrate_model_change(&mut out, previous, current, provider.as_deref(), next_id);
-                push_notice(
-                    &mut out,
-                    format!("policy mode: {previous_mode:?} -> {current_mode:?}"),
-                    false,
-                    next_id,
-                );
-            }
-            EntryPayload::ThinkingChanged { thinking } => {
-                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
-                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
-                }
-                let desc = format_thinking_label(thinking);
-                push_notice(&mut out, format!("thinking effort: {desc}"), false, next_id);
-            }
-            EntryPayload::PolicyModeChanged { previous, current } => {
-                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
-                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
-                }
-                push_notice(
-                    &mut out,
-                    format!("policy mode: {previous:?} -> {current:?}"),
-                    false,
-                    next_id,
-                );
-            }
-            EntryPayload::SessionRenamed { title } => {
-                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
-                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
-                }
-                push_notice(&mut out, format!("session title: {title}"), false, next_id);
-            }
             _ => {}
         }
     }
@@ -794,25 +742,6 @@ fn hydrate_assistant_message(
     }
 }
 
-fn hydrate_model_change(
-    out: &mut Vec<DesktopTranscriptItem>,
-    previous: &str,
-    current: &str,
-    provider: Option<&str>,
-    next_id: &mut u64,
-) {
-    if previous != current {
-        push_notice(
-            out,
-            format!("model: {previous} -> {current}"),
-            false,
-            next_id,
-        );
-    } else if let Some(pid) = provider {
-        push_notice(out, format!("model: {pid}/{current}"), false, next_id);
-    }
-}
-
 fn collect_tool_output_blocks(
     blocks: &[ToolOutputBlock],
 ) -> (String, Option<String>, Option<usize>) {
@@ -1362,7 +1291,7 @@ applied 1 edit(s) to 'src/main.rs':
             ],
             None,
         );
-        assert_eq!(items.len(), 8);
+        assert_eq!(items.len(), 2);
         assert!(matches!(
             &items[0],
             DesktopTranscriptItem::CompactionDivider {
@@ -1373,35 +1302,6 @@ applied 1 edit(s) to 'src/main.rs':
         ));
         assert!(matches!(
             &items[1],
-            DesktopTranscriptItem::SystemNotice { text, .. }
-                if text == "model: claude-sonnet-4 -> gpt-6.3"
-        ));
-        assert!(matches!(
-            &items[2],
-            DesktopTranscriptItem::SystemNotice { text, .. }
-                if text == "policy mode: Standard -> AutoEdit"
-        ));
-        assert!(matches!(
-            &items[3],
-            DesktopTranscriptItem::SystemNotice { text, .. }
-                if text == "model: openrouter/gpt-6.3"
-        ));
-        assert!(matches!(
-            &items[4],
-            DesktopTranscriptItem::SystemNotice { text, .. } if text == "thinking effort: high"
-        ));
-        assert!(matches!(
-            &items[5],
-            DesktopTranscriptItem::SystemNotice { text, .. }
-                if text == "policy mode: AutoEdit -> Plan"
-        ));
-        assert!(matches!(
-            &items[6],
-            DesktopTranscriptItem::SystemNotice { text, .. }
-                if text == "session title: Bugfix session"
-        ));
-        assert!(matches!(
-            &items[7],
             DesktopTranscriptItem::SystemNotice { text, .. } if text.contains("20 KB freed")
         ));
 

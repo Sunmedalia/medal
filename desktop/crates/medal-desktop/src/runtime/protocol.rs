@@ -1477,6 +1477,9 @@ pub enum BridgeEvent {
         /// User-facing diagnostic explaining the lock conflict.
         message: String,
     },
+    /// Configuration/settings error surfaced in Settings or Auth modals without adding a
+    /// notice pill into the chat transcript.
+    ConfigError(String),
     /// General toast / inline status notice emitted by the bridge.
     Notice {
         /// Notice message text.

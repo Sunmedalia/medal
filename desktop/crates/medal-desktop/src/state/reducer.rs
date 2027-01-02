@@ -24,8 +24,8 @@ use crate::runtime::protocol::{
 
 use crate::state::transcript::{
     MAX_SESSION_IMAGE_PREVIEW_BYTES, attachment_draft_to_chip, enforce_image_preview_budget,
-    extract_unified_diff, format_thinking_label, format_tool_header, format_tool_target,
-    hydrate_entries_with_id_start, trim_settled_tool_input,
+    extract_unified_diff, format_tool_header, format_tool_target, hydrate_entries_with_id_start,
+    trim_settled_tool_input,
 };
 use crate::state::types::{
     DesktopTranscriptItem, PendingApprovalView, PendingQuestionView, SessionRevisions,
@@ -362,6 +362,7 @@ impl SessionModel {
             session_id: self.session_id,
             workspace_root: self.workspace_root.clone(),
             display_title: self.display_title(),
+            session_title: self.title.clone(),
             git_branch: self.git_branch.clone(),
             tab_status: self.tab_status,
             pending_attention_count: self.pending_attention_count(),
@@ -991,8 +992,7 @@ pub fn apply_bridge_event_at(
             provider_ready,
         } => {
             model.provider_ready = provider_ready;
-            model.auth_status_message = Some(message.clone());
-            model.push_system_notice(message, false, &mut effects);
+            model.auth_status_message = Some(message);
             model.revisions.bump_modals();
             model.revisions.bump_config();
             model.revisions.bump_header();
@@ -1018,15 +1018,11 @@ pub fn apply_bridge_event_at(
             model.revisions.bump_modals();
         }
         BridgeEvent::ModelsDevSynced(result) => {
-            let notice = match &result {
-                Ok(count) => (
-                    format!("Synced models.dev catalog ({count} models)."),
-                    false,
-                ),
-                Err(err) => (format!("models.dev sync failed: {err}"), true),
-            };
+            if let Err(err) = &result {
+                model.last_error = Some(format!("models.dev sync failed: {err}"));
+                model.error_seq = model.error_seq.wrapping_add(1);
+            }
             model.last_models_sync = Some(result);
-            model.push_system_notice(notice.0, notice.1, &mut effects);
             model.revisions.bump_modals();
             model.revisions.bump_config();
         }
@@ -1212,6 +1208,11 @@ pub fn apply_bridge_event_at(
             model.revisions.bump_sidebar_meta();
             model.revisions.bump_composer();
             effects.tab_meta_changed = true;
+        }
+        BridgeEvent::ConfigError(text) => {
+            model.last_error = Some(text);
+            model.error_seq = model.error_seq.wrapping_add(1);
+            model.revisions.bump_modals();
         }
         BridgeEvent::Notice { text, is_error } => {
             if is_error {
@@ -1680,22 +1681,15 @@ fn apply_agent_event(
             effects.refresh_changes = true;
             effects.refresh_rewind_points = true;
         }
-        AgentEvent::PolicyModeChanged { previous, current } => {
+        AgentEvent::PolicyModeChanged { current, .. } => {
             model.policy_mode = current;
-            model.push_system_notice(
-                format!("Policy mode: {previous:?} -> {current:?}"),
-                false,
-                effects,
-            );
             model.revisions.bump_header();
             model.revisions.bump_composer();
             model.revisions.bump_changes();
             effects.tab_meta_changed = true;
         }
         AgentEvent::ThinkingChanged { thinking } => {
-            let label = format_thinking_label(&thinking);
             model.thinking = thinking;
-            model.push_system_notice(format!("Thinking effort: {label}"), false, effects);
             model.revisions.bump_header();
             model.revisions.bump_composer();
             model.revisions.bump_modals();
@@ -1720,7 +1714,6 @@ fn apply_agent_event(
                 model.model_id.clone_from(&current);
             }
             model.refresh_pricing_from_catalog();
-            model.push_system_notice(format!("Model: {previous} -> {current}"), false, effects);
             model.revisions.bump_header();
             model.revisions.bump_composer();
             model.revisions.bump_context();
@@ -1729,8 +1722,7 @@ fn apply_agent_event(
             effects.refresh_status = true;
         }
         AgentEvent::SessionRenamed { title } => {
-            model.title = Some(title.clone());
-            model.push_system_notice(format!("Session title: {title}"), false, effects);
+            model.title = Some(title);
             model.revisions.bump_header();
             model.revisions.bump_sidebar_meta();
             effects.tab_meta_changed = true;
@@ -1739,13 +1731,6 @@ fn apply_agent_event(
             tool_name, review, ..
         } => {
             model.push_system_notice(format!("{tool_name} · {review}"), false, effects);
-        }
-        AgentEvent::SessionApprovalsCleared { cleared_count } => {
-            model.push_system_notice(
-                format!("Cleared {cleared_count} session tool approval(s)"),
-                false,
-                effects,
-            );
         }
         AgentEvent::Error {
             code,
@@ -3234,10 +3219,20 @@ mod tests {
             BridgeEvent::Agent(AgentEvent::SessionApprovalsCleared { cleared_count: 4 }),
             200,
         );
+        // Model, effort, policy, rename, and approval-clear updates must not pollute chat history.
+        assert!(!model.items.iter().any(|item| matches!(
+            item,
+            DesktopTranscriptItem::SystemNotice { text, .. }
+                if text.starts_with("Model:")
+                    || text.starts_with("Policy mode:")
+                    || text.starts_with("Thinking effort:")
+                    || text.starts_with("Session title:")
+                    || text.contains("session tool approval")
+        )));
         assert!(matches!(
             model.items.last(),
-            Some(DesktopTranscriptItem::SystemNotice { text, .. } )
-                if text.contains("4 session tool approval")
+            Some(DesktopTranscriptItem::SystemNotice { text, .. })
+                if text.contains("shell_exec")
         ));
     }
 
@@ -3947,5 +3942,71 @@ mod tests {
             170,
         );
         assert!(!model.review_submitting);
+    }
+
+    #[test]
+    fn config_auth_and_model_updates_do_not_append_transcript_notices() {
+        let (mut model, _) = open_test_session(true);
+        let initial_len = model.items.len();
+
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::AuthSaved {
+                message: "saved credentials for 'my-gateway'".to_owned(),
+                provider_ready: true,
+            },
+            100,
+        );
+        let _ = apply_bridge_event_at(&mut model, BridgeEvent::ModelsDevSynced(Ok(42)), 110);
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::ConfigError("Failed to save default settings: invalid".to_owned()),
+            120,
+        );
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::ModelChanged {
+                previous: "deepseek".to_owned(),
+                current: "workbuddy-ai/deepseek-v4.1-flash".to_owned(),
+            }),
+            130,
+        );
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::ThinkingChanged {
+                thinking: ThinkingConfig::adaptive(ReasoningEffort::High),
+            }),
+            140,
+        );
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::PolicyModeChanged {
+                previous: PolicyMode::Standard,
+                current: PolicyMode::Yolo,
+            }),
+            150,
+        );
+        let _ = apply_bridge_event_at(
+            &mut model,
+            BridgeEvent::Agent(AgentEvent::SessionRenamed {
+                title: "My Session".to_owned(),
+            }),
+            160,
+        );
+
+        assert_eq!(model.items.len(), initial_len);
+        assert_eq!(
+            model.auth_status_message.as_deref(),
+            Some("saved credentials for 'my-gateway'")
+        );
+        assert_eq!(
+            model.last_error.as_deref(),
+            Some("Failed to save default settings: invalid")
+        );
+        assert!(model.error_seq >= 1);
+        assert_eq!(model.model_id, "workbuddy-ai/deepseek-v4.1-flash");
+        assert_eq!(model.thinking.effort, Some(ReasoningEffort::High));
+        assert_eq!(model.policy_mode, PolicyMode::Yolo);
+        assert_eq!(model.title.as_deref(), Some("My Session"));
     }
 }

@@ -245,16 +245,19 @@ pub fn format_cost_usd(cost_usd: Option<f64>) -> String {
 /// Render the Tasks & Context popover for [`ComposerView`].
 pub(crate) fn render_context_tab(
     view: &ComposerView,
+    max_height: gpui::Pixels,
     theme: &MedalTheme,
     cx: &Context<ComposerView>,
 ) -> AnyElement {
     // Borrow directly from `SessionModel` without cloning `todos`, `status`, or `config_snapshot`.
     let vm = view.session().read(cx);
     let model = &vm.model;
-    let effective_usage = model
-        .status
-        .as_ref()
-        .map_or(model.cumulative_usage, |s| s.cumulative_usage);
+    let effective_usage = match model.status.as_ref() {
+        Some(s) if s.cumulative_usage.total_tokens() >= model.cumulative_usage.total_tokens() => {
+            s.cumulative_usage
+        }
+        _ => model.cumulative_usage,
+    };
     let needs_compaction = model
         .status
         .as_ref()
@@ -262,7 +265,8 @@ pub(crate) fn render_context_tab(
 
     div()
         .id("inspector-context-scroll")
-        .size_full()
+        .w_full()
+        .max_h(max_height)
         .overflow_y_scroll()
         .flex()
         .flex_col()
@@ -515,6 +519,17 @@ fn render_context_budget_section(
         cx.emit(ComposerEvent::SendCommand(UiCommand::RefreshStatus));
     }));
 
+    let cache_badge = cache_hit_rate_percent(usage).map(|pct| {
+        let tone = if pct >= 50.0 {
+            BadgeTone::Success
+        } else if pct > 0.0 {
+            BadgeTone::Accent
+        } else {
+            BadgeTone::Neutral
+        };
+        chrome::badge(format!("Cache {pct:.1}%"), tone, theme)
+    });
+
     let header = div()
         .w_full()
         .flex()
@@ -532,7 +547,8 @@ fn render_context_budget_section(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_muted)
                         .child("CONTEXT BUDGET"),
-                ),
+                )
+                .children(cache_badge),
         )
         .child(refresh_btn);
 
@@ -779,7 +795,8 @@ fn render_breakdown_headline(
         .child(
             div()
                 .min_w_0()
-                .truncate()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_muted)
                 .child(SharedString::from(limit_meta)),
@@ -967,9 +984,10 @@ fn render_metrics_grid(
         format_compact_tokens(usage.total_tokens())
     );
 
+    let cache_pct = cache_hit_rate_percent(usage);
     let cache_value = format_cache_hit_rate(usage);
     let cache_sub = format!(
-        "R {} · W {}",
+        "Read {} · Write {}",
         format_compact_tokens(usage.cache_read_tokens),
         format_compact_tokens(usage.cache_write_tokens),
     );
@@ -1003,15 +1021,29 @@ fn render_metrics_grid(
                 .flex()
                 .gap(px(6.0))
                 .child(render_metric_tile(
+                    "context-metric-io",
                     "Input / Output",
                     io_value,
                     io_sub,
+                    theme.text_primary,
+                    None,
                     theme,
                 ))
                 .child(render_metric_tile(
-                    "Prompt Cache",
+                    "context-metric-cache",
+                    "Cache Hit Rate",
                     cache_value,
                     cache_sub,
+                    cache_pct.map_or(theme.text_primary, |pct| {
+                        if pct >= 50.0 {
+                            theme.success
+                        } else if pct > 0.0 {
+                            theme.accent
+                        } else {
+                            theme.text_primary
+                        }
+                    }),
+                    cache_pct,
                     theme,
                 )),
         )
@@ -1020,28 +1052,45 @@ fn render_metrics_grid(
                 .w_full()
                 .flex()
                 .gap(px(6.0))
-                .child(render_metric_tile("Est. Cost", cost_value, cost_sub, theme))
                 .child(render_metric_tile(
+                    "context-metric-cost",
+                    "Est. Cost",
+                    cost_value,
+                    cost_sub,
+                    theme.text_primary,
+                    None,
+                    theme,
+                ))
+                .child(render_metric_tile(
+                    "context-metric-source",
                     "Source",
                     source_value,
                     source_sub,
+                    theme.text_primary,
+                    None,
                     theme,
                 )),
         )
 }
 
+#[allow(clippy::cast_possible_truncation)]
 fn render_metric_tile(
+    selector: &'static str,
     label: &'static str,
     value: String,
     caption: String,
+    value_color: Hsla,
+    bar_percent: Option<f64>,
     theme: &MedalTheme,
 ) -> Div {
-    div()
+    let mut tile = div()
+        .debug_selector(move || selector.into())
         .flex_1()
         .min_w_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(3.0))
         .p(MedalTheme::space_2())
         .rounded(MedalTheme::radius_md())
         .bg(theme.bg_elevated)
@@ -1049,30 +1098,54 @@ fn render_metric_tile(
         .border_color(theme.border_subtle)
         .child(
             div()
-                .min_w_0()
-                .truncate()
+                .w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_muted)
                 .child(label),
         )
         .child(
             div()
-                .min_w_0()
-                .truncate()
+                .debug_selector(move || format!("{selector}-value"))
+                .w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .font_family(MedalTheme::mono_font())
                 .text_size(MedalTheme::text_sm())
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
+                .text_color(value_color)
                 .child(SharedString::from(value)),
-        )
-        .child(
+        );
+
+    if let Some(pct) = bar_percent {
+        let ratio = (pct / 100.0).clamp(0.0, 1.0) as f32;
+        tile = tile.child(
             div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(10.5))
-                .text_color(theme.text_muted)
-                .child(SharedString::from(caption)),
-        )
+                .w_full()
+                .h(px(3.0))
+                .rounded_full()
+                .bg(theme.bg_surface_active)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(ratio))
+                        .rounded_full()
+                        .bg(value_color),
+                ),
+        );
+    }
+
+    tile.child(
+        div()
+            .w_full()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(10.5))
+            .text_color(theme.text_muted)
+            .child(SharedString::from(caption)),
+    )
 }
 
 fn render_compaction_section(
@@ -1106,6 +1179,7 @@ fn render_compaction_section(
             ButtonSize::Md,
             theme,
         )
+        .debug_selector(|| "context-compact-btn".into())
         .w_full()
         .on_click(cx.listener(|this, _ev, _window, cx| {
             let blocked = {
