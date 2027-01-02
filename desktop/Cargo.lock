@@ -3291,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "medal-app"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "fd-lock",
@@ -3309,10 +3309,12 @@ dependencies = [
 
 [[package]]
 name = "medal-bootstrap"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "fd-lock",
+ "ignore",
  "medal-app",
  "medal-core",
  "medal-protocol",
@@ -3333,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "medal-core"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "fastrand 2.5.0",
@@ -3381,7 +3383,7 @@ dependencies = [
 
 [[package]]
 name = "medal-protocol"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -3391,7 +3393,7 @@ dependencies = [
 
 [[package]]
 name = "medal-provider"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3414,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "medal-sandbox"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "ipnet",
@@ -3432,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "medal-store"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3450,7 +3452,7 @@ dependencies = [
 
 [[package]]
 name = "medal-tools"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
