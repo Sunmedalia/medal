@@ -200,7 +200,7 @@ fn parse_tzif(bytes: &[u8]) -> Option<TzifTable> {
         return None;
     }
     let version = *bytes.get(4)?;
-    let (block_offset, is_v2) = if matches!(version, b'2' | b'3' | b'4') {
+    let (block_offset, is_v2) = if matches!(version, b'2'..=b'4') {
         let isutcnt = usize::try_from(read_be_u32(bytes, 20)?).ok()?;
         let isstdcnt = usize::try_from(read_be_u32(bytes, 24)?).ok()?;
         let leapcnt = usize::try_from(read_be_u32(bytes, 28)?).ok()?;

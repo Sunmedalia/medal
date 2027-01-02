@@ -19,8 +19,8 @@ use gpui::{
     FocusHandle, Font, FontFeatures, FontStyle, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollWheelEvent, ShapedLine,
-    Styled as _, TextRun, UTF16Selection, Window, canvas, div, fill, font, outline, point, px,
-    size,
+    Styled as _, TextRun, UTF16Selection, Window, canvas, div, fill, font, hsla, outline, point,
+    px, size,
 };
 use gpui_terminal::{ColorPalette, mouse};
 use std::{
@@ -639,13 +639,11 @@ pub(super) struct Terminal {
     shared_title: Arc<Mutex<Option<String>>>,
     title_dirty: Arc<AtomicBool>,
     cached_title: Option<String>,
-    cached_scroll_offset: usize,
     visible: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
     awaiting_frame: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     wakeup_tx: async_channel::Sender<()>,
-    owner: gpui::WeakEntity<super::InspectorView>,
     focus: FocusHandle,
     origin: Point<Pixels>,
     width: Pixels,
@@ -771,7 +769,7 @@ impl Terminal {
 
         spawn_vt_parser_thread(output, Arc::clone(&term), sync, wakeup_tx.clone());
 
-        let pump_task = Self::spawn_pump_task(wakeup_rx, pump_sync, owner.clone(), cx);
+        let pump_task = Self::spawn_pump_task(wakeup_rx, pump_sync, owner, cx);
 
         Self {
             shell,
@@ -779,13 +777,11 @@ impl Terminal {
             shared_title,
             title_dirty,
             cached_title: None,
-            cached_scroll_offset: 0,
             visible,
             dirty,
             awaiting_frame,
             stop_flag,
             wakeup_tx,
-            owner,
             focus: cx.focus_handle(),
             origin: Point::default(),
             width: px(8.0),
@@ -871,17 +867,6 @@ impl Terminal {
         guard.grid.grid_mut().clear_history();
     }
 
-    /// Terminate the running shell process while keeping the exited surface visible for inspection.
-    pub(super) fn kill(&mut self, cx: &mut Context<Self>) {
-        self.stop_flag.store(true, Ordering::Release);
-        self.pump_task = None;
-        self.resize_task = None;
-        self.shell.reap();
-        self.exited = true;
-        cx.notify();
-        self.notify_owner(cx);
-    }
-
     /// Clear the visible viewport, scrollback history, and any active text selection (`Cmd+K`).
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
         {
@@ -892,10 +877,8 @@ impl Terminal {
             guard.grid.selection = None;
         }
         self.pending_click_selection = None;
-        self.cached_scroll_offset = 0;
         self.row_cache.clear();
         cx.notify();
-        self.notify_owner(cx);
     }
 
     /// Toggle whether the terminal is currently visible on screen.
@@ -928,35 +911,7 @@ impl Terminal {
         self.cached_title.as_deref()
     }
 
-    /// Number of scrollback lines scrolled above the live bottom of the terminal.
-    pub(super) const fn scroll_offset(&self) -> usize {
-        self.cached_scroll_offset
-    }
-
-    /// Jump scrollback back to the live bottom and notify both terminal and inspector header.
-    pub(super) fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
-        let changed = {
-            let mut guard = self.term.lock().unwrap_or_else(PoisonError::into_inner);
-            let before = guard.grid.grid().display_offset();
-            guard.grid.scroll_display(Scroll::Bottom);
-            before != 0
-        };
-        if changed || self.cached_scroll_offset != 0 {
-            self.cached_scroll_offset = 0;
-            cx.notify();
-            self.notify_owner(cx);
-        }
-    }
-
-    fn notify_owner(&self, cx: &mut Context<Self>) {
-        let owner = self.owner.clone();
-        cx.defer(move |cx| {
-            let _ = owner.update(cx, |_, cx| cx.notify());
-        });
-    }
-
     fn sync_header_meta(&mut self) -> bool {
-        let mut changed = false;
         if self.title_dirty.swap(false, Ordering::AcqRel) {
             let next = self
                 .shared_title
@@ -965,21 +920,10 @@ impl Terminal {
                 .clone();
             if self.cached_title != next {
                 self.cached_title = next;
-                changed = true;
+                return true;
             }
         }
-        let offset = self
-            .term
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .grid
-            .grid()
-            .display_offset();
-        if self.cached_scroll_offset != offset {
-            self.cached_scroll_offset = offset;
-            changed = true;
-        }
-        changed
+        false
     }
 
     /// Send raw protocol bytes (mouse/wheel/focus reports) without disturbing scrollback/selection.
@@ -989,31 +933,20 @@ impl Terminal {
 
     /// Send interactive user input, snapping scrollback to bottom and clearing selection.
     fn send_user_input(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
-        let scroll_changed = {
+        {
             let mut guard = self.term.lock().unwrap_or_else(PoisonError::into_inner);
-            let before = guard.grid.grid().display_offset();
             guard.grid.scroll_display(Scroll::Bottom);
             guard.grid.selection = None;
-            before != 0
-        };
+        }
         self.pending_click_selection = None;
         let _ = self.shell.input.send(data);
-        if scroll_changed || self.cached_scroll_offset != 0 {
-            self.cached_scroll_offset = 0;
-            self.notify_owner(cx);
-        }
         cx.notify();
     }
 
     fn scroll_local(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
-        let offset = {
+        {
             let mut guard = self.term.lock().unwrap_or_else(PoisonError::into_inner);
             guard.grid.scroll_display(scroll);
-            guard.grid.grid().display_offset()
-        };
-        if self.cached_scroll_offset != offset {
-            self.cached_scroll_offset = offset;
-            self.notify_owner(cx);
         }
         cx.notify();
     }
@@ -1342,7 +1275,7 @@ impl Terminal {
 
         // Snapshot dirty row plans under a brief lock so CoreText shaping and GPU painting never
         // contend with the off-thread VT parser.
-        let (screen_lines, display_offset, dirty_plans, cursor_overlay, preedit_cursor_pos) = {
+        let (screen_lines, dirty_plans, cursor_overlay, preedit_cursor_pos) = {
             let guard = self.term.lock().unwrap_or_else(PoisonError::into_inner);
             let term = &guard.grid;
             let cols = term.columns();
@@ -1437,18 +1370,16 @@ impl Terminal {
                     let on_block_cursor = block_cursor_col.is_some_and(|cc| {
                         col == cc || (cursor_is_wide && col == cc.saturating_add(1))
                     });
-                    let mut fg = self.palette.resolve(cell.fg, colors);
-                    let mut bg = self.palette.resolve(cell.bg, colors);
-                    if cell.flags.contains(Flags::DIM) {
-                        fg.a *= 0.62;
-                    }
-                    if cell.flags.contains(Flags::INVERSE) ^ selected {
-                        std::mem::swap(&mut fg, &mut bg);
-                    }
-                    if on_block_cursor {
-                        fg = cursor_text_color;
-                        bg = cursor_color;
-                    }
+                    let (fg, bg) = resolve_cell_colors(
+                        cell,
+                        &self.palette,
+                        colors,
+                        self.dark,
+                        selected,
+                        on_block_cursor,
+                        cursor_text_color,
+                        cursor_color,
+                    );
                     hasher.write_u32(u32::from(cell.c));
                     hasher.write_u32(u32::from(cell.flags.bits()));
                     hasher.write_hsla(fg);
@@ -1492,18 +1423,16 @@ impl Terminal {
                         col == cc || (cursor_is_wide && col == cc.saturating_add(1))
                     });
 
-                    let mut fg = self.palette.resolve(cell.fg, colors);
-                    let mut bg = self.palette.resolve(cell.bg, colors);
-                    if cell.flags.contains(Flags::DIM) {
-                        fg.a *= 0.62;
-                    }
-                    if cell.flags.contains(Flags::INVERSE) ^ selected {
-                        std::mem::swap(&mut fg, &mut bg);
-                    }
-                    if on_block_cursor {
-                        fg = cursor_text_color;
-                        bg = cursor_color;
-                    }
+                    let (fg, bg) = resolve_cell_colors(
+                        cell,
+                        &self.palette,
+                        colors,
+                        self.dark,
+                        selected,
+                        on_block_cursor,
+                        cursor_text_color,
+                        cursor_color,
+                    );
 
                     if bg != default_bg {
                         push_bg_cell(&mut bg_runs, col, 1, bg);
@@ -1601,7 +1530,6 @@ impl Terminal {
 
             (
                 screen_lines,
-                display_offset,
                 dirty_plans,
                 cursor_overlay,
                 preedit_cursor_pos,
@@ -1767,15 +1695,52 @@ impl Terminal {
             let _ = line.paint(preedit_origin, line_h, window, cx);
         }
 
-        if self.cached_scroll_offset != display_offset {
-            self.cached_scroll_offset = display_offset;
-            self.notify_owner(cx);
-        }
         self.awaiting_frame.store(false, Ordering::Release);
         if self.dirty.load(Ordering::Acquire) && self.visible.load(Ordering::Acquire) {
             let _ = self.wakeup_tx.try_send(());
         }
     }
+}
+
+fn terminal_selection_bg(dark: bool) -> Hsla {
+    if dark {
+        hsla(0.0, 0.0, 0.34, 1.0)
+    } else {
+        hsla(0.0, 0.0, 0.88, 1.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_cell_colors(
+    cell: &alacritty_terminal::term::cell::Cell,
+    palette: &ColorPalette,
+    colors: &alacritty_terminal::term::color::Colors,
+    dark: bool,
+    selected: bool,
+    on_block_cursor: bool,
+    cursor_text_color: Hsla,
+    cursor_color: Hsla,
+) -> (Hsla, Hsla) {
+    let mut fg = palette.resolve(cell.fg, colors);
+    let mut bg = palette.resolve(cell.bg, colors);
+    if cell.flags.contains(Flags::DIM) {
+        fg.a *= 0.62;
+    }
+    if cell.flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if selected {
+        let sel_bg = terminal_selection_bg(dark);
+        bg = sel_bg;
+        if (fg.l - sel_bg.l).abs() < 0.22 {
+            fg = palette.foreground();
+        }
+    }
+    if on_block_cursor {
+        fg = cursor_text_color;
+        bg = cursor_color;
+    }
+    (fg, bg)
 }
 
 fn terminal_palette(dark: bool) -> ColorPalette {
@@ -2383,5 +2348,70 @@ mod tests {
             paste("语言\x1b[201~", true),
             "\x1b[200~语言[201~\x1b[201~".as_bytes()
         );
+    }
+
+    #[test]
+    fn terminal_selection_uses_light_gray_highlight_with_legible_text() {
+        let light_palette = terminal_palette(false);
+        let dark_palette = terminal_palette(true);
+        let colors = alacritty_terminal::term::color::Colors::default();
+        let cell = alacritty_terminal::term::cell::Cell::default();
+
+        let light_sel = terminal_selection_bg(false);
+        assert!(light_sel.s.abs() < f32::EPSILON);
+        assert!(
+            (0.80..=0.94).contains(&light_sel.l),
+            "expected light-gray selection background in light mode, got {light_sel:?}"
+        );
+
+        let (selected_text, selected_fill) = resolve_cell_colors(
+            &cell,
+            &light_palette,
+            &colors,
+            false,
+            true,
+            false,
+            light_palette.background(),
+            light_palette.cursor(),
+        );
+        assert_eq!(selected_fill, light_sel);
+        assert!(
+            (selected_text.l - selected_fill.l).abs() >= 0.4,
+            "selected text in light mode must remain high-contrast dark on light gray"
+        );
+
+        // Inverse-flag cell selected in light mode must still keep legible text contrast.
+        let mut inverse_cell = alacritty_terminal::term::cell::Cell::default();
+        inverse_cell.flags.insert(Flags::INVERSE);
+        let (inverse_text, inverse_fill) = resolve_cell_colors(
+            &inverse_cell,
+            &light_palette,
+            &colors,
+            false,
+            true,
+            false,
+            light_palette.background(),
+            light_palette.cursor(),
+        );
+        assert_eq!(inverse_fill, light_sel);
+        assert!(
+            (inverse_text.l - inverse_fill.l).abs() >= 0.22,
+            "selected inverse cell must maintain readable foreground contrast"
+        );
+
+        let dark_sel = terminal_selection_bg(true);
+        assert!(dark_sel.s.abs() < f32::EPSILON);
+        let (dark_text, dark_fill) = resolve_cell_colors(
+            &cell,
+            &dark_palette,
+            &colors,
+            true,
+            true,
+            false,
+            dark_palette.background(),
+            dark_palette.cursor(),
+        );
+        assert_eq!(dark_fill, dark_sel);
+        assert!((dark_text.l - dark_fill.l).abs() >= 0.4);
     }
 }

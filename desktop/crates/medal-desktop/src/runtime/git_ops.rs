@@ -1545,7 +1545,7 @@ mod tests {
         );
 
         let after_commit = commit(ws, "feat: bump v to 2").await.expect("commit");
-        assert!(after_commit.files.is_empty());
+        assert_eq!(after_commit.files, Vec::new());
         assert_eq!(after_commit.commits[0].subject, "feat: bump v to 2");
 
         let branch_diff = load_git_branch_diff(ws, "main").await.expect("branch diff");

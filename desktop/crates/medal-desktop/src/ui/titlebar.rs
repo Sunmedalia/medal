@@ -5,11 +5,11 @@ use std::fmt;
 use std::path::Path;
 
 use gpui::{
-    ClickEvent, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement as _, Render, Stateful,
+    ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowControlArea, div, px,
 };
-use medal_protocol::{PolicyMode, ThinkingConfig, ThinkingMode};
+use medal_protocol::{PolicyMode, ReasoningEffort, ThinkingConfig, ThinkingMode};
 
 use crate::state::app_state::AppState;
 use crate::state::types::TabId;
@@ -36,6 +36,7 @@ struct TitlebarAppSnapshot {
     inspector_open: bool,
     active_tab: Option<TabId>,
     has_session: bool,
+    session_title: Option<String>,
 }
 
 impl TitlebarAppSnapshot {
@@ -46,6 +47,9 @@ impl TitlebarAppSnapshot {
             inspector_open: state.inspector_open,
             active_tab: state.active_tab,
             has_session: state.active_session().is_some(),
+            session_title: state
+                .active_tab_entry()
+                .and_then(|entry| entry.session_title.clone()),
         }
     }
 }
@@ -207,18 +211,23 @@ impl TitlebarView {
 impl Render for TitlebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
-        let (sidebar_open, sidebar_width, inspector_open, has_session) = {
+        let (sidebar_open, sidebar_width, inspector_open, has_session, session_title) = {
             let state = self.app_state.read(cx);
             (
                 state.sidebar_open,
                 super::sidebar::visible_sidebar_width(state, window),
                 state.inspector_open,
                 state.active_session().is_some(),
+                state
+                    .active_tab_entry()
+                    .and_then(|entry| entry.session_title.clone()),
             )
         };
 
         let left = self.render_left_section(sidebar_open, sidebar_width, &theme, cx);
         let right = has_session.then(|| Self::render_right_section(inspector_open, &theme, cx));
+        let session_title_label = (has_session && !self.inspector_expanded)
+            .then(|| format_titlebar_session_title(session_title.as_deref()));
 
         div()
             .id("medal-titlebar")
@@ -240,12 +249,29 @@ impl Render for TitlebarView {
                     .flex_1()
                     .h_full()
                     .min_w(px(24.0))
+                    .flex()
+                    .items_center()
+                    .pl(MedalTheme::space_4())
+                    .pr(MedalTheme::space_3())
+                    .overflow_hidden()
                     .window_control_area(WindowControlArea::Drag)
                     .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _cx| {
                         if ev.click_count == 2 {
                             window.zoom_window();
                         }
-                    }),
+                    })
+                    .children(session_title_label.map(|title| {
+                        div()
+                            .id("titlebar-session-title")
+                            .debug_selector(|| "titlebar-session-title".into())
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(MedalTheme::text_sm())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(SharedString::from(title))
+                    })),
             )
             .children(right)
     }
@@ -337,6 +363,38 @@ pub const fn next_policy_mode(mode: PolicyMode) -> PolicyMode {
         PolicyMode::AutoEdit => PolicyMode::BypassApprovals,
         PolicyMode::BypassApprovals => PolicyMode::Yolo,
         PolicyMode::Yolo | _ => PolicyMode::Plan,
+    }
+}
+
+/// Format the active session title displayed at the top-left of the conversation header.
+pub fn format_titlebar_session_title(session_title: Option<&str>) -> String {
+    session_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "New Chat".to_owned(), |title| truncate_label(title, 48))
+}
+
+/// Format the standalone reasoning effort pill label (e.g. `"Off"`, `"Medium"`, `"High"`, `"8k"`).
+pub fn format_effort_label(thinking: &ThinkingConfig) -> String {
+    if let Some(effort) = thinking.effort {
+        return match effort {
+            ReasoningEffort::Low => "Low".to_owned(),
+            ReasoningEffort::Medium => "Medium".to_owned(),
+            ReasoningEffort::High => "High".to_owned(),
+            ReasoningEffort::XHigh => "XHigh".to_owned(),
+            ReasoningEffort::Max => "Max".to_owned(),
+        };
+    }
+    match thinking.mode {
+        ThinkingMode::Disabled => "Off".to_owned(),
+        ThinkingMode::Adaptive { .. } => "Medium".to_owned(),
+        ThinkingMode::Budget { budget_tokens } => {
+            if budget_tokens >= 1000 && budget_tokens.is_multiple_of(1000) {
+                format!("{}k", budget_tokens / 1000)
+            } else {
+                format!("{budget_tokens}t")
+            }
+        }
     }
 }
 
@@ -480,6 +538,16 @@ mod tests {
             format_model_effort_label("   ", &ThinkingConfig::disabled()),
             "Select model"
         );
+        assert_eq!(format_effort_label(&ThinkingConfig::disabled()), "Off");
+        assert_eq!(
+            format_effort_label(&ThinkingConfig::adaptive(ReasoningEffort::High)),
+            "High"
+        );
+        assert_eq!(format_effort_label(&ThinkingConfig::budget(8000)), "8k");
+
+        assert_eq!(format_titlebar_session_title(None), "New Chat");
+        assert_eq!(format_titlebar_session_title(Some("   ")), "New Chat");
+        assert_eq!(format_titlebar_session_title(Some("你好")), "你好");
 
         assert_eq!(format_context_percent_pill(Some(12)), "12%");
         assert_eq!(format_context_percent_pill(Some(120)), "100%");
@@ -551,5 +619,26 @@ mod tests {
         titlebar.update(cx, |tb, cx| tb.set_inspector_expanded(true, cx));
         cx.run_until_parked();
         assert!(titlebar.read_with(cx, |tb, _| tb.inspector_expanded));
+        assert!(cx.debug_bounds("titlebar-session-title").is_none());
+
+        // Collapsing inspector reveals the session title at top-left of the conversation.
+        titlebar.update(cx, |tb, cx| tb.set_inspector_expanded(false, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("titlebar-session-title").is_some());
+
+        // Syncing a session title updates the titlebar snapshot.
+        let active_tab = app_state.read_with(cx, |s, _| s.active_tab.expect("active tab"));
+        let snap = session.update(cx, |vm, _cx| {
+            vm.model.title = Some("你好".to_owned());
+            vm.model.tab_meta_snapshot()
+        });
+        app_state.update(cx, |state, cx| {
+            state.sync_tab_from_snapshot(active_tab, &snap, false, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            titlebar.read_with(cx, |tb, _| tb.last_app_snapshot.session_title.clone()),
+            Some("你好".to_owned())
+        );
     }
 }

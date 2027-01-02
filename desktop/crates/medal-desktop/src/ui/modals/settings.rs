@@ -1,6 +1,7 @@
 //! macOS split-sheet Settings modal: Appearance, Models & Providers, Approver, Sandbox,
 //! Permissions, and Skills & Runtime.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +10,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use medal_app::auth::{normalize_provider_id, validate_http_url};
 use medal_app::resume::{ResumeConfig, ResumeFileConfig};
@@ -27,7 +29,7 @@ use crate::state::types::{ConfirmAction, SettingsSection, ThemePreference};
 use crate::state::{AppState, SessionViewModel};
 use crate::theme::{MedalTheme, metrics};
 use crate::ui::modals::auth::{AuthModal, AuthModalEvent};
-use crate::ui::modals::model_picker::format_context_window;
+use crate::ui::modals::model_picker::{filter_catalog_models, format_context_window};
 use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome,
@@ -750,9 +752,106 @@ struct RuntimeEditorTexts {
     subagent_timeout: String,
 }
 
+/// Fixed outer row height (logical px) for the virtualized Enabled Models list in Settings.
+const SETTINGS_MODEL_ROW_HEIGHT_PX: f32 = 46.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum EnabledModelFilter {
+    #[default]
+    All,
+    Ready,
+    Enabled,
+}
+
+impl EnabledModelFilter {
+    const ALL: [Self; 3] = [Self::All, Self::Ready, Self::Enabled];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Ready => "Configured",
+            Self::Enabled => "Enabled",
+        }
+    }
+
+    const fn slug(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Ready => "ready",
+            Self::Enabled => "enabled",
+        }
+    }
+}
+
+fn infer_custom_model_provider(model_id: &str) -> &'static str {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.starts_with("claude") || lower.starts_with("opus") || lower.starts_with("sonnet") {
+        "anthropic"
+    } else if lower.starts_with("gpt-") || lower.starts_with("o3") || lower.starts_with("o4") {
+        "openai"
+    } else if lower.contains("deepseek") {
+        "deepseek"
+    } else if lower.starts_with("gemini") {
+        "google"
+    } else {
+        "openai-compatible"
+    }
+}
+
+/// Resolve `(qualified_id, provider_id, model_id)` for a custom `[models.<id>]` entry using the
+/// same precedence and provider-inference rules as `medal_bootstrap::config::build_effective_catalog_entry`.
+fn canonical_custom_model_id(
+    id: &str,
+    provider: Option<&str>,
+    catalog: &[CatalogModelChoice],
+) -> (String, String, String) {
+    let trimmed_id = id.trim();
+    if let Some(explicit_provider) = provider
+        .map(normalize_provider_id)
+        .filter(|p| !p.is_empty())
+    {
+        return (
+            format!("{explicit_provider}/{trimmed_id}"),
+            explicit_provider,
+            trimmed_id.to_owned(),
+        );
+    }
+    if let Some(choice) = catalog
+        .iter()
+        .find(|c| c.qualified_id() == trimmed_id)
+        .or_else(|| catalog.iter().find(|c| c.model_id == trimmed_id))
+    {
+        return (
+            choice.qualified_id(),
+            choice.provider_id.clone(),
+            choice.model_id.clone(),
+        );
+    }
+    let inferred = infer_custom_model_provider(trimmed_id).to_owned();
+    (
+        format!("{inferred}/{trimmed_id}"),
+        inferred,
+        trimmed_id.to_owned(),
+    )
+}
+
+#[derive(Debug, Clone)]
+enum EnabledModelEntry {
+    Catalog(usize),
+    Extra {
+        qualified_id: String,
+        provider_id: String,
+        model_id: String,
+        context_window: Option<u64>,
+        supports_thinking: bool,
+        auth_ready: bool,
+    },
+}
+
 /// Lazily created subviews and text editors for the Models & Providers section.
 struct ModelsSectionEditors {
     auth_panel: Entity<AuthModal>,
+    enabled_model_search_editor: Entity<TextEditor>,
     default_provider_editor: Entity<TextEditor>,
     default_model_editor: Entity<TextEditor>,
     custom_model_id_editor: Entity<TextEditor>,
@@ -828,6 +927,18 @@ pub struct SettingsModal {
     sandbox_editors: Option<SandboxSectionEditors>,
     permissions_editors: Option<PermissionsSectionEditors>,
     runtime_editors: Option<RuntimeSectionEditors>,
+
+    // Models -> Enabled Models list
+    enabled_models_query: String,
+    enabled_models_filter: EnabledModelFilter,
+    enabled_models_scroll: UniformListScrollHandle,
+    cached_enabled_catalog: Arc<Vec<CatalogModelChoice>>,
+    cached_enabled_query: String,
+    cached_enabled_filter: EnabledModelFilter,
+    cached_enabled_config_rev: u64,
+    cached_enabled_prefs_rev: u64,
+    cached_enabled_entries: Vec<EnabledModelEntry>,
+    enabled_models_cache_ready: bool,
 
     // Models -> Defaults & Catalog
     default_effort: String,
@@ -1011,6 +1122,16 @@ impl SettingsModal {
             sandbox_editors: None,
             permissions_editors: None,
             runtime_editors: None,
+            enabled_models_query: String::new(),
+            enabled_models_filter: EnabledModelFilter::All,
+            enabled_models_scroll: UniformListScrollHandle::new(),
+            cached_enabled_catalog: Arc::new(Vec::new()),
+            cached_enabled_query: String::new(),
+            cached_enabled_filter: EnabledModelFilter::All,
+            cached_enabled_config_rev: 0,
+            cached_enabled_prefs_rev: 0,
+            cached_enabled_entries: Vec::new(),
+            enabled_models_cache_ready: false,
             default_effort: String::new(),
             default_cache_ttl: CacheTtl::Standard,
             models_syncing: false,
@@ -1138,7 +1259,7 @@ impl SettingsModal {
     pub const fn initialized_editor_count(&self) -> usize {
         let mut count = 0;
         if self.models_editors.is_some() {
-            count += 7;
+            count += 8;
         }
         if self.approver_editors.is_some() {
             count += 8;
@@ -1161,6 +1282,7 @@ impl SettingsModal {
         if let Some(m) = &self.models_editors
             && (m.auth_panel.read(cx).has_composing_editor(cx)
                 || [
+                    &m.enabled_model_search_editor,
                     &m.default_provider_editor,
                     &m.default_model_editor,
                     &m.custom_model_id_editor,
@@ -1235,6 +1357,7 @@ impl SettingsModal {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn ensure_models_editors(&mut self, cx: &mut Context<Self>) {
         if self.models_editors.is_some() {
             return;
@@ -1260,6 +1383,8 @@ impl SettingsModal {
                 cx,
             )
         });
+        let enabled_model_search_editor =
+            cx.new(|cx| TextEditor::single_line("Search models or providers…", cx));
         let default_provider_editor = cx.new(|cx| {
             let mut ed = TextEditor::single_line("Auto (e.g. anthropic)", cx);
             if !def_provider.is_empty() {
@@ -1283,7 +1408,7 @@ impl SettingsModal {
         let custom_model_context_editor = cx.new(|cx| TextEditor::single_line("e.g. 128000", cx));
         let custom_model_max_out_editor = cx.new(|cx| TextEditor::single_line("e.g. 8192", cx));
 
-        let mut subs = Vec::with_capacity(8);
+        let mut subs = Vec::with_capacity(9);
         subs.push(cx.subscribe(
             &auth_panel,
             |_this, _panel, event: &AuthModalEvent, cx| match event {
@@ -1294,6 +1419,29 @@ impl SettingsModal {
                     cx.emit(SettingsModalEvent::RequestConfirm(action.clone()));
                 }
                 AuthModalEvent::Close => cx.emit(SettingsModalEvent::Close),
+            },
+        ));
+        subs.push(cx.subscribe(
+            &enabled_model_search_editor,
+            |this, _ed, event: &TextEditorEvent, cx| match event {
+                TextEditorEvent::Change(text) if this.enabled_models_query != *text => {
+                    this.enabled_models_query.clone_from(text);
+                    this.enabled_models_scroll
+                        .scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+                TextEditorEvent::Cancel => {
+                    if this.enabled_models_query.is_empty() {
+                        cx.emit(SettingsModalEvent::Close);
+                    } else {
+                        this.enabled_models_query.clear();
+                        if let Some(m) = &this.models_editors {
+                            m.enabled_model_search_editor.update(cx, TextEditor::clear);
+                        }
+                        cx.notify();
+                    }
+                }
+                _ => {}
             },
         ));
         for editor in [
@@ -1316,6 +1464,7 @@ impl SettingsModal {
 
         self.models_editors = Some(ModelsSectionEditors {
             auth_panel,
+            enabled_model_search_editor,
             default_provider_editor,
             default_model_editor,
             custom_model_id_editor,
@@ -1866,6 +2015,160 @@ impl SettingsModal {
 
     // --- Section 2: Models & Providers actions ---
 
+    fn catalog_models_arc(&self, cx: &App) -> Arc<Vec<CatalogModelChoice>> {
+        let from_app = Arc::clone(&self.app_state.read(cx).catalog_models);
+        if from_app.is_empty() {
+            Arc::clone(&self.session.read(cx).model.catalog_models)
+        } else {
+            from_app
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn ensure_enabled_models_cache(&mut self, cx: &App) {
+        let catalog = self.catalog_models_arc(cx);
+        let (enabled_models, prefs_rev) = {
+            let state = self.app_state.read(cx);
+            (state.preferences.enabled_models.clone(), state.prefs_rev)
+        };
+        let config_rev = self.session.read(cx).revisions().config;
+        let custom_models: Vec<(String, CustomModelConfig)> =
+            self.config_snapshot(cx).map_or_else(Vec::new, |snap| {
+                snap.custom_models
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            });
+
+        let filter_depends_on_prefs = self.enabled_models_filter == EnabledModelFilter::Enabled;
+        let is_valid = self.enabled_models_cache_ready
+            && Arc::ptr_eq(&self.cached_enabled_catalog, &catalog)
+            && self.cached_enabled_query == self.enabled_models_query
+            && self.cached_enabled_filter == self.enabled_models_filter
+            && self.cached_enabled_config_rev == config_rev
+            && (!filter_depends_on_prefs || self.cached_enabled_prefs_rev == prefs_rev);
+        if is_valid {
+            return;
+        }
+
+        let enabled_set: HashSet<&str> = enabled_models.iter().map(String::as_str).collect();
+        let active_key = {
+            let model = &self.session.read(cx).model;
+            (model.provider_id.clone(), model.model_id.clone())
+        };
+        let query_lower = self.enabled_models_query.trim().to_ascii_lowercase();
+        let query_tokens: Vec<&str> = query_lower.split_whitespace().collect();
+
+        let mut indices = filter_catalog_models(&catalog, &self.enabled_models_query);
+        indices.retain(|&ix| {
+            let choice = &catalog[ix];
+            match self.enabled_models_filter {
+                EnabledModelFilter::All => true,
+                EnabledModelFilter::Ready => choice.auth_ready,
+                EnabledModelFilter::Enabled => enabled_set.contains(choice.qualified_id().as_str()),
+            }
+        });
+
+        if query_tokens.is_empty() {
+            indices.sort_by_key(|&ix| {
+                let choice = &catalog[ix];
+                let is_enabled = enabled_set.contains(choice.qualified_id().as_str());
+                let is_active = active_key.1 == choice.model_id
+                    && (active_key.0.is_empty() || active_key.0 == choice.provider_id);
+                (!is_enabled, !is_active, !choice.auth_ready)
+            });
+        }
+
+        let mut seen_qualified: HashSet<String> = HashSet::with_capacity(catalog.len());
+        for choice in catalog.iter() {
+            seen_qualified.insert(choice.qualified_id());
+        }
+
+        let mut extras: Vec<EnabledModelEntry> = Vec::new();
+        let matches_tokens = |haystack: &str| -> bool {
+            if query_tokens.is_empty() {
+                return true;
+            }
+            let lower = haystack.to_ascii_lowercase();
+            query_tokens.iter().all(|tok| lower.contains(tok))
+        };
+
+        for (id, cfg) in &custom_models {
+            let (qualified_id, provider_id, model_id) =
+                canonical_custom_model_id(id, cfg.provider.as_deref(), &catalog);
+            if !seen_qualified.insert(qualified_id.clone()) {
+                continue;
+            }
+            let is_enabled = enabled_set.contains(qualified_id.as_str());
+            let include_by_filter = match self.enabled_models_filter {
+                EnabledModelFilter::All | EnabledModelFilter::Ready => true,
+                EnabledModelFilter::Enabled => is_enabled,
+            };
+            if include_by_filter && matches_tokens(&qualified_id) {
+                extras.push(EnabledModelEntry::Extra {
+                    qualified_id,
+                    provider_id,
+                    model_id,
+                    context_window: cfg.context_window,
+                    supports_thinking: cfg.supports_thinking.unwrap_or(false),
+                    auth_ready: true,
+                });
+            }
+        }
+
+        for enabled_id in &enabled_models {
+            if !seen_qualified.insert(enabled_id.clone()) {
+                continue;
+            }
+            if matches_tokens(enabled_id) {
+                let (provider_id, model_id) = enabled_id
+                    .split_once('/')
+                    .unwrap_or(("custom", enabled_id.as_str()));
+                extras.push(EnabledModelEntry::Extra {
+                    qualified_id: enabled_id.clone(),
+                    provider_id: provider_id.to_owned(),
+                    model_id: model_id.to_owned(),
+                    context_window: None,
+                    supports_thinking: false,
+                    auth_ready: true,
+                });
+            }
+        }
+
+        let mut entries = Vec::with_capacity(extras.len() + indices.len());
+        entries.extend(extras);
+        entries.extend(indices.into_iter().map(EnabledModelEntry::Catalog));
+
+        self.cached_enabled_catalog = catalog;
+        self.cached_enabled_query
+            .clone_from(&self.enabled_models_query);
+        self.cached_enabled_filter = self.enabled_models_filter;
+        self.cached_enabled_config_rev = config_rev;
+        self.cached_enabled_prefs_rev = prefs_rev;
+        self.cached_enabled_entries = entries;
+        self.enabled_models_cache_ready = true;
+    }
+
+    fn toggle_enabled_model(&mut self, qualified_id: &str, cx: &mut Context<Self>) {
+        let now_enabled = self
+            .app_state
+            .update(cx, |state, cx| state.toggle_model_enabled(qualified_id, cx));
+        let short_name = qualified_id
+            .rsplit('/')
+            .next()
+            .unwrap_or(qualified_id)
+            .to_owned();
+        self.feedback = Some((
+            if now_enabled {
+                format!("Enabled model '{short_name}' for composer selection.")
+            } else {
+                format!("Disabled model '{short_name}'.")
+            },
+            false,
+        ));
+        cx.notify();
+    }
+
     fn save_default_settings(&mut self, cx: &mut Context<Self>) {
         self.ensure_models_editors(cx);
         let Some(models) = &self.models_editors else {
@@ -2010,10 +2313,31 @@ impl SettingsModal {
 
         match build_custom_model_config(&draft, existing.as_ref()) {
             Ok((id, config)) => {
-                let renamed_from = self
-                    .editing_custom_model_id
-                    .take()
-                    .filter(|old_id| old_id != &id);
+                let previous_id = self.editing_custom_model_id.take();
+                let renamed_from = previous_id.clone().filter(|old_id| old_id != &id);
+                let catalog = self.catalog_models_arc(cx);
+                let (enabled_spec, _, _) =
+                    canonical_custom_model_id(&id, config.provider.as_deref(), &catalog);
+                let old_id_for_cleanup = previous_id.as_deref().unwrap_or(id.as_str());
+                let old_enabled_spec = existing.as_ref().map(|prev| {
+                    canonical_custom_model_id(
+                        old_id_for_cleanup,
+                        prev.provider.as_deref(),
+                        &catalog,
+                    )
+                    .0
+                });
+                self.app_state.update(cx, |state, cx| {
+                    if let Some(old_spec) = old_enabled_spec.as_deref()
+                        && old_spec != enabled_spec
+                    {
+                        state.set_model_enabled(old_spec, false, cx);
+                    }
+                    if old_id_for_cleanup != enabled_spec {
+                        state.set_model_enabled(old_id_for_cleanup, false, cx);
+                    }
+                    state.set_model_enabled(&enabled_spec, true, cx);
+                });
                 self.clear_custom_model_form(cx);
                 self.feedback = Some((format!("Saved custom model '{id}'."), false));
                 self.send_settings_command(
@@ -2037,6 +2361,19 @@ impl SettingsModal {
         if self.editing_custom_model_id.as_deref() == Some(id.as_str()) {
             self.clear_custom_model_form(cx);
         }
+        let catalog = self.catalog_models_arc(cx);
+        let existing_provider = self
+            .config_snapshot(cx)
+            .and_then(|snap| snap.custom_models.get(&id))
+            .and_then(|cfg| cfg.provider.clone());
+        let (canonical_spec, _, _) =
+            canonical_custom_model_id(&id, existing_provider.as_deref(), &catalog);
+        self.app_state.update(cx, |state, cx| {
+            state.set_model_enabled(&canonical_spec, false, cx);
+            if id != canonical_spec {
+                state.set_model_enabled(&id, false, cx);
+            }
+        });
         self.feedback = Some((format!("Removed custom model '{id}'."), false));
         self.send_settings_command(UiCommand::RemoveCustomModel { id }, cx);
         cx.notify();
@@ -2595,6 +2932,8 @@ impl SettingsModal {
         let mut rail = div()
             .id("settings-navigation")
             .overflow_y_scroll()
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .w(px(176.0))
             .flex_shrink_0()
             .h_full()
@@ -2829,6 +3168,333 @@ impl SettingsModal {
             )))
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn render_enabled_models_card(
+        &self,
+        models_ed: &ModelsSectionEditors,
+        theme: &MedalTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let enabled_count = self.app_state.read(cx).preferences.enabled_models.len();
+        let entry_count = self.cached_enabled_entries.len();
+        let has_query = !self.enabled_models_query.is_empty();
+
+        let mut filter_pills = div().flex().items_center().gap(MedalTheme::space_1());
+        for filter in EnabledModelFilter::ALL {
+            let active = self.enabled_models_filter == filter;
+            let pill_label = if filter == EnabledModelFilter::Enabled {
+                format!("{} ({enabled_count})", filter.label())
+            } else {
+                filter.label().to_owned()
+            };
+            filter_pills = filter_pills.child(
+                chrome::interactive_pill(
+                    SharedString::from(format!("settings-enabled-filter-{}", filter.slug())),
+                    pill_label,
+                    BadgeTone::Accent,
+                    active,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    if this.enabled_models_filter != filter {
+                        this.enabled_models_filter = filter;
+                        this.enabled_models_scroll
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+
+        let clear_search_btn = has_query.then(|| {
+            chrome::svg_icon_button_sized(
+                "settings-enabled-models-clear-search",
+                IconName::X,
+                px(12.0),
+                ButtonVariant::Ghost,
+                theme,
+            )
+            .size(px(24.0))
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.enabled_models_query.clear();
+                if let Some(m) = &this.models_editors {
+                    m.enabled_model_search_editor.update(cx, TextEditor::clear);
+                }
+                cx.notify();
+            }))
+        });
+
+        let list_body: gpui::AnyElement = if entry_count == 0 {
+            let empty_msg = match self.enabled_models_filter {
+                EnabledModelFilter::Enabled if !has_query => {
+                    "No models enabled yet. Switch to All or Configured to enable models."
+                }
+                EnabledModelFilter::Ready if !has_query => {
+                    "No configured providers yet. Add credentials above or switch to All."
+                }
+                _ => "No models match your search.",
+            };
+            div()
+                .w_full()
+                .px(MedalTheme::space_3())
+                .py(MedalTheme::space_3())
+                .rounded(MedalTheme::radius_md())
+                .bg(theme.bg_canvas)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .text_size(MedalTheme::text_xs())
+                .text_color(theme.text_muted)
+                .child(empty_msg)
+                .into_any_element()
+        } else {
+            let theme_copy = *theme;
+            let clamped_rows = f32::from(u16::try_from(entry_count).unwrap_or(u16::MAX));
+            let content_h = clamped_rows * SETTINGS_MODEL_ROW_HEIGHT_PX + 8.0;
+            let is_scrollable = content_h > 264.0;
+            let list_h = px(content_h.clamp(SETTINGS_MODEL_ROW_HEIGHT_PX, 264.0));
+            div()
+                .id("settings-enabled-models-list-box")
+                .debug_selector(|| "settings-enabled-models-list-box".into())
+                .w_full()
+                .rounded(MedalTheme::radius_md())
+                .bg(theme.bg_canvas)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .overflow_hidden()
+                .when(is_scrollable, |el| {
+                    el.occlude()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                })
+                .child(
+                    uniform_list(
+                        "settings-enabled-models-list",
+                        entry_count,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let mut rows = Vec::with_capacity(range.len());
+                            for row_idx in range {
+                                if let Some(entry) = this.cached_enabled_entries.get(row_idx) {
+                                    rows.push(this.render_enabled_model_row(
+                                        row_idx,
+                                        entry,
+                                        &theme_copy,
+                                        cx,
+                                    ));
+                                }
+                            }
+                            rows
+                        }),
+                    )
+                    .track_scroll(self.enabled_models_scroll.clone())
+                    .w_full()
+                    .h(list_h)
+                    .p(px(4.0)),
+                )
+                .into_any_element()
+        };
+
+        group_card(theme)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(MedalTheme::space_2())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(MedalTheme::space_2())
+                            .child(card_heading("Enabled Models", theme))
+                            .child(chrome::badge(
+                                format!("{enabled_count} enabled"),
+                                if enabled_count > 0 {
+                                    BadgeTone::Accent
+                                } else {
+                                    BadgeTone::Neutral
+                                },
+                                theme,
+                            )),
+                    )
+                    .child(
+                        chrome::svg_icon_button_sized(
+                            "settings-enabled-models-refresh",
+                            IconName::RefreshCw,
+                            px(13.0),
+                            ButtonVariant::Ghost,
+                            theme,
+                        )
+                        .on_click(cx.listener(
+                            |_this, _ev, _window, cx| {
+                                cx.emit(SettingsModalEvent::SendCommand(UiCommand::RefreshCatalog));
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(MedalTheme::text_xs())
+                    .text_color(theme.text_muted)
+                    .child("Enable models here to make them available in the composer model menu."),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(MedalTheme::space_2())
+                    .child(icons::icon_xs(IconName::Search, theme.text_muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(models_ed.enabled_model_search_editor.clone()),
+                    )
+                    .children(clear_search_btn),
+            )
+            .child(filter_pills)
+            .child(list_body)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_enabled_model_row(
+        &self,
+        row_idx: usize,
+        entry: &EnabledModelEntry,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let (
+            qualified_id,
+            provider_id,
+            model_id,
+            display_name,
+            context_window,
+            supports_thinking,
+            auth_ready,
+        ) = match entry {
+            EnabledModelEntry::Catalog(idx) => {
+                let Some(choice) = self.cached_enabled_catalog.get(*idx) else {
+                    return div().w_full().h(px(SETTINGS_MODEL_ROW_HEIGHT_PX));
+                };
+                (
+                    choice.qualified_id(),
+                    choice.provider_id.clone(),
+                    choice.model_id.clone(),
+                    choice.display_name.clone(),
+                    (choice.context_window > 0).then_some(choice.context_window),
+                    choice.supports_thinking,
+                    choice.auth_ready,
+                )
+            }
+            EnabledModelEntry::Extra {
+                qualified_id,
+                provider_id,
+                model_id,
+                context_window,
+                supports_thinking,
+                auth_ready,
+            } => (
+                qualified_id.clone(),
+                provider_id.clone(),
+                model_id.clone(),
+                String::new(),
+                *context_window,
+                *supports_thinking,
+                *auth_ready,
+            ),
+        };
+
+        let is_enabled = self.app_state.read(cx).is_model_enabled(&qualified_id);
+        let toggle_spec = qualified_id.clone();
+        let selector_spec = qualified_id;
+        let provider_tone = if auth_ready {
+            BadgeTone::Accent
+        } else {
+            BadgeTone::Neutral
+        };
+        let hover_bg = theme.bg_surface_hover;
+
+        let mut title_stack = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .flex_1()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(MedalTheme::text_sm())
+                    .font_weight(if is_enabled {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(theme.text_primary)
+                    .child(model_id.clone()),
+            );
+
+        if !display_name.is_empty() && display_name != model_id {
+            title_stack = title_stack.child(
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(MedalTheme::text_xs())
+                    .text_color(theme.text_muted)
+                    .child(display_name),
+            );
+        }
+
+        let mut right = div().flex().flex_shrink_0().items_center().gap(px(6.0));
+        if let Some(ctx) = context_window {
+            right = right.child(chrome::badge(
+                format_context_window(ctx),
+                BadgeTone::Neutral,
+                theme,
+            ));
+        }
+        if supports_thinking {
+            right = right.child(chrome::badge("Thinking", BadgeTone::Info, theme));
+        }
+        right = right.child(chrome::toggle_switch_track(is_enabled, theme));
+
+        div()
+            .w_full()
+            .h(px(SETTINGS_MODEL_ROW_HEIGHT_PX))
+            .pb(px(2.0))
+            .child(
+                div()
+                    .id(("settings-enabled-model-row", row_idx))
+                    .debug_selector(move || format!("settings-model-toggle-{selector_spec}"))
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(MedalTheme::space_2())
+                    .px(MedalTheme::space_2())
+                    .rounded(MedalTheme::radius_md())
+                    .when(is_enabled, |el| el.bg(theme.accent_subtle.opacity(0.45)))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.toggle_enabled_model(&toggle_spec, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(MedalTheme::space_2())
+                            .min_w_0()
+                            .flex_1()
+                            .child(chrome::badge(provider_id, provider_tone, theme))
+                            .child(title_stack),
+                    )
+                    .child(right),
+            )
+    }
+
     // --- Section 2: Models & Providers ---
 
     #[allow(clippy::too_many_lines)]
@@ -2836,6 +3502,7 @@ impl SettingsModal {
         let Some(models_ed) = &self.models_editors else {
             return div();
         };
+        let enabled_models_card = self.render_enabled_models_card(models_ed, theme, cx);
         let catalog_count = self
             .config_snapshot(cx)
             .map(|snap| snap.catalog_model_count)
@@ -3332,6 +3999,7 @@ impl SettingsModal {
             .flex_col()
             .gap(MedalTheme::space_3())
             .child(models_ed.auth_panel.clone())
+            .child(enabled_models_card)
             .child(defaults_card)
             .child(custom_models_card)
     }
@@ -4744,6 +5412,9 @@ impl Render for SettingsModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
         self.ensure_section_editors(self.active_section, cx);
+        if self.active_section == SettingsSection::Models {
+            self.ensure_enabled_models_cache(cx);
+        }
 
         let body = match self.active_section {
             SettingsSection::Appearance => self.render_appearance_section(&theme, cx),
@@ -4783,6 +5454,8 @@ impl Render for SettingsModal {
 
         chrome::card_shell(&theme)
             .id("settings-modal-sheet")
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .w(px(900.).min(window.viewport_size().width * 0.94))
@@ -5174,6 +5847,8 @@ fn render_approver_test_box(
                 .id("approver-test-output")
                 .max_h(px(140.0))
                 .overflow_y_scroll()
+                .occlude()
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .font_family(MedalTheme::mono_font())
                 .text_size(MedalTheme::text_xs())
                 .text_color(text_color)
@@ -5906,25 +6581,25 @@ mod tests {
             assert_eq!(ap.timeout_editor.read(cx).text(), "45");
         });
 
-        // Visiting Models allocates Models' 7 editors + AuthModal hydrated with default model.
+        // Visiting Models allocates Models' 8 editors + AuthModal hydrated with default model.
         modal.update(vcx, |m, cx| m.select_section(SettingsSection::Models, cx));
         vcx.run_until_parked();
         modal.read_with(vcx, |m, cx| {
-            assert_eq!(m.initialized_editor_count(), 20);
+            assert_eq!(m.initialized_editor_count(), 21);
             assert!(m.auth_panel().is_some());
             let md = m.models_editors.as_ref().expect("models editors");
             assert_eq!(md.default_provider_editor.read(cx).text(), "anthropic");
             assert_eq!(md.default_model_editor.read(cx).text(), "claude-sonnet-5-6");
         });
 
-        // Visiting Sandbox and Permissions fills out the remaining 3 + 2 = 25 editors.
+        // Visiting Sandbox and Permissions fills out the remaining 3 + 2 = 26 editors.
         modal.update(vcx, |m, cx| m.select_section(SettingsSection::Sandbox, cx));
         modal.update(vcx, |m, cx| {
             m.select_section(SettingsSection::Permissions, cx);
         });
         vcx.run_until_parked();
         modal.read_with(vcx, |m, _| {
-            assert_eq!(m.initialized_editor_count(), 25);
+            assert_eq!(m.initialized_editor_count(), 26);
         });
     }
 
@@ -6062,7 +6737,7 @@ mod tests {
             m.include_dev_caches = true;
             m.remove_writable_path(0, cx);
             assert!(m.sandbox_dirty);
-            assert!(m.session_writable_paths.is_empty());
+            assert_eq!(m.session_writable_paths, Vec::<String>::new());
         });
 
         // Simulate a live ConfigSnapshot arriving (e.g. after toggling .git write) that still
@@ -6077,13 +6752,342 @@ mod tests {
         modal.read_with(vcx, |m, _| {
             assert!(m.sandbox_dirty);
             assert!(m.include_dev_caches);
-            assert!(m.session_writable_paths.is_empty());
+            assert_eq!(m.session_writable_paths, Vec::<String>::new());
         });
 
         // Saving sandbox defaults clears dirty state so the persisted snapshot syncs cleanly.
         modal.update(vcx, |m, cx| {
             m.save_sandbox_defaults(cx);
             assert!(!m.sandbox_dirty);
+        });
+    }
+
+    #[gpui::test]
+    fn settings_models_toggles_enabled_models_in_app_state(cx: &mut gpui::TestAppContext) {
+        use crate::state::types::{DesktopPreferences, TabId};
+
+        let app_state = cx.update(|cx| {
+            cx.set_global(MedalTheme::dark());
+            let st = AppState::create(DesktopPreferences::default(), cx);
+            st.update(cx, |state, cx| {
+                state.set_catalog(
+                    vec![
+                        CatalogModelChoice {
+                            provider_id: "anthropic".to_owned(),
+                            model_id: "claude-sonnet-5-6".to_owned(),
+                            display_name: "Claude Sonnet 5.6".to_owned(),
+                            protocol: WireProtocol::AnthropicMessages,
+                            context_window: 200_000,
+                            max_output_tokens: 16_384,
+                            supports_thinking: true,
+                            pricing: None,
+                            auth_ready: true,
+                            auth_tag: Some("auth.json".to_owned()),
+                        },
+                        CatalogModelChoice {
+                            provider_id: "openai".to_owned(),
+                            model_id: "gpt-6.3".to_owned(),
+                            display_name: "GPT 6.3".to_owned(),
+                            protocol: WireProtocol::OpenAiResponses,
+                            context_window: 400_000,
+                            max_output_tokens: 32_768,
+                            supports_thinking: true,
+                            pricing: None,
+                            auth_ready: true,
+                            auth_tag: Some("auth.json".to_owned()),
+                        },
+                    ],
+                    Vec::new(),
+                    Vec::new(),
+                    cx,
+                );
+            });
+            st
+        });
+        let session = cx.update(|cx| {
+            SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/medal-enable-models"), cx)
+        });
+
+        let app_clone = app_state.clone();
+        let session_clone = session.clone();
+        let (modal, vcx) = cx.add_window_view(|_window, cx| {
+            SettingsModal::new_for_section(
+                app_clone,
+                session_clone,
+                SettingsSection::Models,
+                None,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        assert!(!app_state.read_with(vcx, |s, _| s.is_model_enabled("openai/gpt-6.3")));
+        let rev_before = app_state.read_with(vcx, |s, _| s.prefs_rev);
+
+        modal.update(vcx, |m, cx| {
+            m.toggle_enabled_model("openai/gpt-6.3", cx);
+        });
+        vcx.run_until_parked();
+
+        app_state.read_with(vcx, |s, _| {
+            assert!(s.is_model_enabled("openai/gpt-6.3"));
+            assert!(s.prefs_rev > rev_before);
+        });
+
+        modal.update(vcx, |m, cx| {
+            m.toggle_enabled_model("openai/gpt-6.3", cx);
+        });
+        vcx.run_until_parked();
+
+        app_state.read_with(vcx, |s, _| {
+            assert!(!s.is_model_enabled("openai/gpt-6.3"));
+        });
+    }
+
+    #[gpui::test]
+    fn enabled_models_list_scroll_is_isolated_from_outer_settings_body(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::state::types::{DesktopPreferences, TabId};
+
+        let catalog: Vec<CatalogModelChoice> = (0..24)
+            .map(|idx| CatalogModelChoice {
+                provider_id: "my-gateway".to_owned(),
+                model_id: format!("workbuddy-ai/model-{idx:02}"),
+                display_name: format!("Model {idx:02}"),
+                protocol: WireProtocol::OpenAiChat,
+                context_window: 128_000,
+                max_output_tokens: 8_192,
+                supports_thinking: true,
+                pricing: None,
+                auth_ready: true,
+                auth_tag: Some("auth.json".to_owned()),
+            })
+            .collect();
+
+        let app_state = cx.update(|cx| {
+            cx.set_global(MedalTheme::dark());
+            let st = AppState::create(DesktopPreferences::default(), cx);
+            st.update(cx, |state, cx| {
+                state.set_catalog(catalog, Vec::new(), Vec::new(), cx);
+            });
+            st
+        });
+        let session = cx.update(|cx| {
+            SessionViewModel::create(
+                TabId::new(),
+                PathBuf::from("/tmp/medal-settings-scroll-isolation"),
+                cx,
+            )
+        });
+
+        let app_clone = app_state.clone();
+        let session_clone = session.clone();
+        let (modal, vcx) = cx.add_window_view(|_window, cx| {
+            SettingsModal::new_for_section(
+                app_clone,
+                session_clone,
+                SettingsSection::Models,
+                None,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        // Scroll outer Settings down first so the Enabled Models list box is fully visible inside
+        // the viewport.
+        let body = vcx.debug_bounds("settings-body").unwrap();
+        let initial_content_top = vcx.debug_bounds("settings-content").unwrap().top();
+        vcx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(body.center().x, body.top() + px(40.0)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-280.))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        let outer_after_outer_scroll = vcx.debug_bounds("settings-content").unwrap().top();
+        assert!(
+            outer_after_outer_scroll < initial_content_top,
+            "outer settings scroll should move settings-content"
+        );
+        let list_offset_before = modal.read_with(vcx, |m, _| {
+            m.enabled_models_scroll.0.borrow().base_handle.offset().y
+        });
+        assert_eq!(list_offset_before, px(0.0));
+
+        // Now scroll directly over the Enabled Models list box: ONLY the inner model list should
+        // scroll; the outer Settings body must not move at all.
+        let list_box = vcx
+            .debug_bounds("settings-enabled-models-list-box")
+            .unwrap();
+        let visible_top = list_box.top().max(body.top());
+        let visible_bottom = list_box.bottom().min(body.bottom());
+        assert!(
+            visible_bottom - visible_top > px(40.0),
+            "expected enabled models list box to be visible in settings-body: {list_box:?} vs {body:?}"
+        );
+        let inside_list = gpui::point(list_box.center().x, (visible_top + visible_bottom) * 0.5);
+        vcx.simulate_event(gpui::ScrollWheelEvent {
+            position: inside_list,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-220.))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+
+        let outer_after_list_scroll = vcx.debug_bounds("settings-content").unwrap().top();
+        let list_offset_after = modal.read_with(vcx, |m, _| {
+            m.enabled_models_scroll.0.borrow().base_handle.offset().y
+        });
+        assert!(
+            list_offset_after < list_offset_before,
+            "scrolling inside enabled models list should scroll the model list (before={list_offset_before:?}, after={list_offset_after:?})"
+        );
+        assert_eq!(
+            outer_after_list_scroll, outer_after_outer_scroll,
+            "scrolling inside enabled models list must not simultaneously scroll outer Settings"
+        );
+    }
+
+    #[gpui::test]
+    #[allow(clippy::too_many_lines)]
+    fn custom_model_without_provider_auto_enables_canonically_and_cleans_up_on_edit_and_delete(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::runtime::protocol::BridgeEvent;
+        use crate::state::types::{DesktopPreferences, TabId};
+
+        let app_state = cx.update(|cx| {
+            cx.set_global(MedalTheme::dark());
+            AppState::create(DesktopPreferences::default(), cx)
+        });
+        let session = cx.update(|cx| {
+            SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/medal-custom-ids"), cx)
+        });
+        let mut snap = sample_config_snapshot();
+        snap.custom_models.clear();
+        session.update(cx, |vm, cx| {
+            let _ = vm.apply_event(BridgeEvent::ConfigSnapshot(Box::new(snap)), cx);
+        });
+
+        let app_clone = app_state.clone();
+        let session_clone = session.clone();
+        let (modal, vcx) = cx.add_window_view(|_window, cx| {
+            SettingsModal::new_for_section(
+                app_clone,
+                session_clone,
+                SettingsSection::Models,
+                None,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        // Save a custom model with NO explicit provider: must auto-enable as
+        // `openai-compatible/my-local-llama` matching `build_effective_catalog_entry`.
+        modal.update(vcx, |m, cx| {
+            let ed = m.models_editors.as_ref().expect("models editors");
+            ed.custom_model_id_editor
+                .update(cx, |e, cx| e.set_text("my-local-llama", cx));
+            ed.custom_model_provider_editor
+                .update(cx, TextEditor::clear);
+            m.save_custom_model(cx);
+        });
+        vcx.run_until_parked();
+
+        app_state.read_with(vcx, |s, _| {
+            assert_eq!(
+                s.preferences.enabled_models,
+                vec!["openai-compatible/my-local-llama".to_owned()]
+            );
+        });
+
+        // Simulate backend inserting the catalog entry + config snapshot: Enabled Models cache
+        // must contain ONLY ONE row for `openai-compatible/my-local-llama` (no duplicates!).
+        let mut updated_snap = sample_config_snapshot();
+        updated_snap.custom_models.clear();
+        updated_snap.custom_models.insert(
+            "my-local-llama".to_owned(),
+            CustomModelConfig {
+                provider: None,
+                ..CustomModelConfig::default()
+            },
+        );
+        app_state.update(vcx, |state, cx| {
+            state.set_catalog(
+                vec![CatalogModelChoice {
+                    provider_id: "openai-compatible".to_owned(),
+                    model_id: "my-local-llama".to_owned(),
+                    display_name: "my-local-llama".to_owned(),
+                    protocol: WireProtocol::OpenAiChat,
+                    context_window: 128_000,
+                    max_output_tokens: 8_192,
+                    supports_thinking: false,
+                    pricing: None,
+                    auth_ready: true,
+                    auth_tag: None,
+                }],
+                Vec::new(),
+                Vec::new(),
+                cx,
+            );
+        });
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(BridgeEvent::ConfigSnapshot(Box::new(updated_snap)), cx);
+        });
+        vcx.run_until_parked();
+
+        modal.read_with(vcx, |m, _| {
+            assert_eq!(m.cached_enabled_entries.len(), 1);
+            assert!(matches!(
+                m.cached_enabled_entries[0],
+                EnabledModelEntry::Catalog(0)
+            ));
+        });
+
+        // Editing the model's provider from None -> "ollama" disables the old canonical ID and
+        // enables `ollama/my-local-llama`.
+        modal.update(vcx, |m, cx| {
+            m.load_custom_model_for_edit(
+                "my-local-llama".to_owned(),
+                &CustomModelConfig::default(),
+                cx,
+            );
+            let ed = m.models_editors.as_ref().expect("models editors");
+            ed.custom_model_provider_editor
+                .update(cx, |e, cx| e.set_text("ollama", cx));
+            m.save_custom_model(cx);
+        });
+        vcx.run_until_parked();
+
+        app_state.read_with(vcx, |s, _| {
+            assert_eq!(
+                s.preferences.enabled_models,
+                vec!["ollama/my-local-llama".to_owned()]
+            );
+        });
+
+        // Update snapshot to reflect provider = "ollama", then delete the custom model:
+        // `enabled_models` must be cleaned up with zero ghost entries left behind.
+        let mut ollama_snap = sample_config_snapshot();
+        ollama_snap.custom_models.clear();
+        ollama_snap.custom_models.insert(
+            "my-local-llama".to_owned(),
+            CustomModelConfig {
+                provider: Some("ollama".to_owned()),
+                ..CustomModelConfig::default()
+            },
+        );
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(BridgeEvent::ConfigSnapshot(Box::new(ollama_snap)), cx);
+        });
+        vcx.run_until_parked();
+
+        modal.update(vcx, |m, cx| {
+            m.remove_custom_model("my-local-llama".to_owned(), cx);
+        });
+        vcx.run_until_parked();
+
+        app_state.read_with(vcx, |s, _| {
+            assert_eq!(s.preferences.enabled_models, Vec::<String>::new());
         });
     }
 }

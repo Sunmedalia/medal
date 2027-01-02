@@ -600,6 +600,6 @@ mod tests {
         assert_eq!(under_icons_slash.len(), MedalAssets::asset_count());
 
         let missing = MedalAssets.list("other").unwrap_or_default();
-        assert!(missing.is_empty());
+        assert_eq!(missing, Vec::<SharedString>::new());
     }
 }
