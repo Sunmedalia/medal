@@ -12,6 +12,7 @@ members = [
     "crates/medal-cli",
     "crates/medal-bootstrap",
 ]
+exclude = ["desktop"]
 
 [workspace.package]
 version = "0.0.8"

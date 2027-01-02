@@ -100,7 +100,7 @@ pub(crate) fn sandbox_baseline(
 pub(crate) enum Fallback {
     Strict,
     Configured,
-    Terminal { provider_ready: bool },
+    Interactive { provider_ready: bool },
 }
 
 pub(crate) fn launch_overrides(
@@ -184,7 +184,7 @@ impl ResumeContext<'_> {
         }
         // Keep an exact live binding for an interactive switch. A legacy log without a
         // provider must be resolved again even if its model name matches the current one.
-        let same_binding = matches!(fallback, Fallback::Terminal { .. })
+        let same_binding = matches!(fallback, Fallback::Interactive { .. })
             && settings.model.as_ref() == Some(&base_cfg.model_id)
             && settings.provider.as_deref().is_some_and(|id| {
                 id.trim()
@@ -195,11 +195,11 @@ impl ResumeContext<'_> {
         {
             let base_ready = match fallback {
                 Fallback::Strict
-                | Fallback::Terminal {
+                | Fallback::Interactive {
                     provider_ready: false,
                 } => false,
                 Fallback::Configured
-                | Fallback::Terminal {
+                | Fallback::Interactive {
                     provider_ready: true,
                 } => build_provider(base_cfg).is_ok(),
             };
@@ -215,7 +215,7 @@ impl ResumeContext<'_> {
                     "resumed session model '{target_label}' has no configured credentials; falling back to '{}/{}' (run /login or /model to switch)",
                     base_cfg.catalog_entry.provider_id, base_cfg.model_id
                 )),
-                Err(err) if base_ready || matches!(fallback, Fallback::Terminal { .. }) => {
+                Err(err) if base_ready || matches!(fallback, Fallback::Interactive { .. }) => {
                     warnings.push(format!(
                         "failed to resolve resumed session model '{target_label}' ({err}); falling back to '{}/{}'",
                         base_cfg.catalog_entry.provider_id, base_cfg.model_id
