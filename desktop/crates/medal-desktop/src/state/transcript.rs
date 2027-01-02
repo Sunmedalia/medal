@@ -84,12 +84,27 @@ pub fn hydrate_entries_with_id_start(
         }
     };
 
-    for entry in entries {
+    for (idx, entry) in entries.iter().enumerate() {
         match &entry.payload {
             EntryPayload::UserMessage { content } => {
-                // Flush any open turn before a new user bubble so a cancelled `ToolUse` turn
-                // never leaks its footer below the subsequent turn's user message.
-                flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                // Keep `open_turn` open only for an intra-turn steer whose next assistant message
+                // continues the same `TurnId`; otherwise flush so cancelled `ToolUse` turns never
+                // leak their footer below a subsequent turn's user bubble.
+                let continues_same_turn = open_turn.is_some_and(|(open_id, _)| {
+                    entries[idx + 1..]
+                        .iter()
+                        .take_while(|e| {
+                            !matches!(e.payload, EntryPayload::CompactionCheckpoint { .. })
+                        })
+                        .find_map(|e| match e.payload {
+                            EntryPayload::AssistantMessage { turn_id, .. } => Some(turn_id),
+                            _ => None,
+                        })
+                        == Some(open_id)
+                });
+                if !continues_same_turn {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 hydrate_user_message(&mut out, entry, content, next_id);
             }
             EntryPayload::AssistantMessage {
@@ -1346,5 +1361,162 @@ applied 1 edit(s) to 'src/main.rs':
         assert!(!file_chip.is_image);
         assert_eq!(file_chip.media_type, "application/pdf");
         assert_eq!(file_chip.byte_len, 2048);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hydrates_intra_turn_steer_with_single_footer_and_flushes_cancelled_tool_turn() {
+        let t_steered = TurnId::new();
+        let t_cancelled = TurnId::new();
+        let t_next = TurnId::new();
+        let c1 = ToolCallId::new("c1").unwrap();
+        let c2 = ToolCallId::new("c2").unwrap();
+
+        let entries = vec![
+            // Turn 1: Assistant ToolUse -> ToolResults -> intra-turn steer UserMessage -> same turn EndTurn
+            SessionEntry::new(
+                None,
+                10,
+                EntryPayload::UserMessage {
+                    content: vec![ContentBlock::text("initial prompt")],
+                },
+            ),
+            SessionEntry::new(
+                None,
+                20,
+                EntryPayload::AssistantMessage {
+                    turn_id: t_steered,
+                    content: vec![ContentBlock::ToolUse {
+                        id: c1.clone(),
+                        name: "read_file".to_owned(),
+                        input: json!({"path": "a.rs"}),
+                    }],
+                    usage: TokenUsage {
+                        input_tokens: 100,
+                        output_tokens: 20,
+                        ..TokenUsage::default()
+                    },
+                    stop_reason: StopReason::ToolUse,
+                },
+            ),
+            SessionEntry::new(
+                None,
+                30,
+                EntryPayload::ToolResults {
+                    turn_id: t_steered,
+                    results: vec![ContentBlock::tool_result_text(c1, "ok", false)],
+                    delegated_usage: TokenUsage::default(),
+                },
+            ),
+            SessionEntry::new(
+                None,
+                40,
+                EntryPayload::UserMessage {
+                    content: vec![ContentBlock::text("steer mid-turn")],
+                },
+            ),
+            SessionEntry::new(
+                None,
+                50,
+                EntryPayload::AssistantMessage {
+                    turn_id: t_steered,
+                    content: vec![ContentBlock::text("steered reply")],
+                    usage: TokenUsage {
+                        input_tokens: 150,
+                        output_tokens: 30,
+                        ..TokenUsage::default()
+                    },
+                    stop_reason: StopReason::EndTurn,
+                },
+            ),
+            // Turn 2: Cancelled after ToolUse + ToolResults, followed by Turn 3 UserMessage
+            SessionEntry::new(
+                None,
+                60,
+                EntryPayload::UserMessage {
+                    content: vec![ContentBlock::text("will cancel")],
+                },
+            ),
+            SessionEntry::new(
+                None,
+                70,
+                EntryPayload::AssistantMessage {
+                    turn_id: t_cancelled,
+                    content: vec![ContentBlock::ToolUse {
+                        id: c2.clone(),
+                        name: "read_file".to_owned(),
+                        input: json!({"path": "b.rs"}),
+                    }],
+                    usage: TokenUsage {
+                        input_tokens: 80,
+                        output_tokens: 10,
+                        ..TokenUsage::default()
+                    },
+                    stop_reason: StopReason::ToolUse,
+                },
+            ),
+            SessionEntry::new(
+                None,
+                80,
+                EntryPayload::ToolResults {
+                    turn_id: t_cancelled,
+                    results: vec![ContentBlock::tool_result_text(c2, "ok", false)],
+                    delegated_usage: TokenUsage::default(),
+                },
+            ),
+            // Turn 3
+            SessionEntry::new(
+                None,
+                90,
+                EntryPayload::UserMessage {
+                    content: vec![ContentBlock::text("next turn")],
+                },
+            ),
+            SessionEntry::new(
+                None,
+                100,
+                EntryPayload::AssistantMessage {
+                    turn_id: t_next,
+                    content: vec![ContentBlock::text("done")],
+                    usage: TokenUsage {
+                        input_tokens: 50,
+                        output_tokens: 5,
+                        ..TokenUsage::default()
+                    },
+                    stop_reason: StopReason::EndTurn,
+                },
+            ),
+        ];
+
+        let items = hydrate_entries(&entries, None);
+        let footers: Vec<(usize, TurnId, StopReason, u64)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, item)| match item {
+                DesktopTranscriptItem::TurnFooter {
+                    turn_id,
+                    stop_reason,
+                    usage,
+                    ..
+                } => Some((ix, *turn_id, *stop_reason, usage.input_tokens)),
+                _ => None,
+            })
+            .collect();
+
+        // Steered turn produces exactly ONE footer with merged input_tokens (250).
+        assert_eq!(footers.len(), 3, "unexpected footers: {footers:?}");
+        assert_eq!(footers[0].1, t_steered);
+        assert_eq!(footers[0].2, StopReason::EndTurn);
+        assert_eq!(footers[0].3, 250);
+
+        // Cancelled ToolUse turn flushes BEFORE Turn 3's UserMessage.
+        let next_user_ix = items
+            .iter()
+            .position(|item| matches!(item, DesktopTranscriptItem::UserMessage { text, .. } if text == "next turn"))
+            .expect("next turn user bubble");
+        assert_eq!(footers[1].1, t_cancelled);
+        assert_eq!(footers[1].2, StopReason::Cancelled);
+        assert!(footers[1].0 < next_user_ix);
+        assert_eq!(footers[2].1, t_next);
     }
 }

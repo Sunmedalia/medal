@@ -242,13 +242,11 @@ impl MarkdownCache {
             return Arc::clone(&entry.parsed);
         }
 
+        // Sample syntax-engine readiness BEFORE parsing (monotonic OnceLock) so a prewarm
+        // completing mid-parse cannot poison the cache with unhighlighted code blocks.
+        let syntax_ready = crate::ui::primitives::syntax::is_syntax_engine_ready();
         let parsed = Arc::new(parse_markdown(markdown, theme));
-        // Do not poison the global LRU cache with plain unhighlighted code blocks parsed while
-        // `syntect` is still warming up on a background thread.
-        if !cfg!(test)
-            && !crate::ui::primitives::syntax::is_syntax_engine_ready()
-            && parsed_blocks_contain_code(&parsed.blocks)
-        {
+        if !cfg!(test) && !syntax_ready && parsed_blocks_contain_code(&parsed.blocks) {
             return parsed;
         }
         if self.entries.len() >= self.capacity

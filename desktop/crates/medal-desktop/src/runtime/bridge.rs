@@ -183,6 +183,7 @@ impl SessionBridgeHandle {
                 }
                 ev = self.event_rx.recv() => {
                     if ev.is_err() {
+                        let _ = rx.wait_for(|&closed| closed).await;
                         break;
                     }
                 }

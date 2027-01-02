@@ -1269,10 +1269,11 @@ impl MainShell {
             }
         }
 
-        if let Some(notice) = effects.notify_user
-            && self.app_state.read(cx).should_notify_user()
-        {
-            macos_notify::send_desktop_notification(&notice.title, &notice.body);
+        if let Some(notice) = effects.notify_user {
+            self.sync_shared_preferences_into_window(cx);
+            if self.app_state.read(cx).should_notify_user() {
+                macos_notify::send_desktop_notification(&notice.title, &notice.body);
+            }
         }
 
         !effects.bridge_closed
@@ -1555,6 +1556,7 @@ impl MainShell {
             self.last_persisted_preferences = local.clone();
             return local;
         };
+        let mut notify_peers = false;
         let merged = cx.update_global::<SharedPreferencesRegistry, _>(|reg, _cx| {
             let entry = reg.by_path.entry(path).or_insert_with(|| SharedPathPrefs {
                 preferences: local.clone(),
@@ -1567,6 +1569,7 @@ impl MainShell {
             }
             if local.notifications_enabled != prev.notifications_enabled {
                 shared.notifications_enabled = local.notifications_enabled;
+                notify_peers = true;
             }
             if local.sidebar_visible != prev.sidebar_visible {
                 shared.sidebar_visible = local.sidebar_visible;
@@ -1638,6 +1641,9 @@ impl MainShell {
         self.app_state.update(cx, |state, _cx| {
             state.preferences = merged.clone();
         });
+        if notify_peers {
+            cx.refresh_windows();
+        }
         merged
     }
 

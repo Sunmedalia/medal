@@ -609,7 +609,7 @@ pub fn render_unified_diff(
     let mono_font = font(MedalTheme::mono_font());
     let scroll_id = ElementId::NamedChild(Box::new(root_id.clone()), SharedString::new_static("x"));
 
-    let mut inner_rows = div().min_w_full().flex().flex_col();
+    let mut inner_rows = div().min_w_full().flex_shrink_0().flex().flex_col();
 
     for line in &parsed.lines {
         inner_rows = inner_rows.child(render_diff_row(
