@@ -11,8 +11,8 @@ use medal_core::{
     LiveSetting, PolicyRule, RewindPoint, SessionHandle, SessionSnapshot, SessionStatus,
 };
 use medal_protocol::{
-    AgentEvent, ApprovalDecision, EntryId, PolicyMode, SessionId, ThinkingConfig, ToolCallId,
-    UserQuestionResponse,
+    AgentEvent, ApprovalDecision, ContentBlock, EntryId, PolicyMode, SessionEntry, SessionId,
+    ThinkingConfig, ToolCallId, UserQuestionResponse,
 };
 use tokio::sync::mpsc;
 
@@ -217,6 +217,9 @@ impl<H: SessionHost> AppSession<H> {
     pub const fn host(&self) -> &H {
         &self.host
     }
+    pub fn host_mut(&mut self) -> &mut H {
+        &mut self.host
+    }
     pub fn handle(&self) -> &SessionHandle {
         self.host.handle()
     }
@@ -230,8 +233,29 @@ impl<H: SessionHost> AppSession<H> {
     pub async fn prompt(&self, text: impl Into<String>) -> Result<(), AppError> {
         Ok(self.handle().prompt(text).await?)
     }
+    pub async fn prompt_blocks(&self, content: Vec<ContentBlock>) -> Result<(), AppError> {
+        Ok(self.handle().prompt_blocks(content).await?)
+    }
     pub async fn steer(&self, text: impl Into<String>) -> Result<(), AppError> {
         Ok(self.handle().steer(text).await?)
+    }
+    pub async fn steer_blocks(&self, content: Vec<ContentBlock>) -> Result<(), AppError> {
+        Ok(self.handle().steer_blocks(content).await?)
+    }
+    pub async fn compact(&self, instructions: Option<String>) -> Result<AgentEvent, AppError> {
+        Ok(self.handle().compact_confirmed(instructions).await?)
+    }
+    pub async fn rename(&self, title: impl Into<String>) -> Result<Option<String>, AppError> {
+        Ok(self.handle().rename_confirmed(title).await?)
+    }
+    pub async fn clear_approvals(&self) -> Result<usize, AppError> {
+        Ok(self.handle().clear_approvals_confirmed().await?)
+    }
+    pub async fn active_branch(&self) -> Result<Vec<SessionEntry>, AppError> {
+        Ok(self.handle().active_branch().await?)
+    }
+    pub async fn fork(&self, target: EntryId) -> Result<EntryId, AppError> {
+        Ok(self.handle().fork_confirmed(target).await?)
     }
     pub async fn cancel(&self) -> Result<(), AppError> {
         Ok(self.handle().cancel().await?)

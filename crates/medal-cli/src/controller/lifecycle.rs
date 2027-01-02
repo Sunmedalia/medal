@@ -47,6 +47,7 @@ impl SessionController {
             config,
             options: self.wiring_options(),
             provider: None,
+            allow_unconfigured: false,
         };
         let switch = TerminalSwitch {
             current: &self.wired,

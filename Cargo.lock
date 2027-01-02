@@ -1263,8 +1263,10 @@ name = "medal-bootstrap"
 version = "0.0.9"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "fd-lock",
  "futures",
+ "ignore",
  "medal-app",
  "medal-core",
  "medal-protocol",

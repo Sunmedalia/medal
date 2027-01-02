@@ -267,6 +267,27 @@ impl ConfigEdit {
         self.stage(|path, raw| render_fields(path, raw, &[(key, subkey)], cfg))
     }
 
+    /// Save multiple fields under `.medal-config.lock` with CAS verification and return a locked
+    /// CAS rollback closure restoring the exact pre-edit bytes (or deleting if newly created).
+    pub(crate) fn save_fields_with_rollback(
+        self,
+        edits: &[(&str, Option<&str>)],
+        cfg: &FileConfig,
+    ) -> Result<(FileConfig, impl FnOnce() -> Result<(), CliError> + use<>), CliError> {
+        let before = self.before;
+        let (after, parsed) = render_fields(
+            &self.path,
+            before.as_deref().unwrap_or_default(),
+            edits,
+            cfg,
+        )?;
+        replace_config(&self.path, before.as_deref(), Some(&after))?;
+        let path = self.path;
+        Ok((parsed, move || {
+            replace_config(&path, Some(&after), before.as_deref())
+        }))
+    }
+
     pub(crate) fn stage(
         self,
         render: impl FnOnce(&Path, &str) -> Result<(String, FileConfig), CliError>,

@@ -9,6 +9,7 @@ pub mod reviewer;
 pub mod wiring;
 pub use options::{LaunchOptions, SandboxMode};
 pub mod accounts;
+pub mod attachments;
 pub mod branch;
 pub mod client;
 pub mod lifecycle;

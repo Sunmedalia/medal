@@ -1692,3 +1692,690 @@ async fn lost_provider_ack_reloads_committed_target_and_does_not_revive_revoked_
     client.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn allow_unconfigured_cold_start_and_credential_recovery() -> TestResult {
+    use medal_bootstrap::{
+        accounts::ProviderAuthUpdate,
+        auth::{AuthStore, StoredCredential, default_auth_path, save_auth_store},
+    };
+
+    let ws = tempdir()?;
+    let home = tempdir()?;
+    let dir = tempdir()?;
+    let opts = LaunchOptions {
+        no_sandbox: true,
+        mode: Some(PolicyMode::Standard),
+        model: Some("claude-sonnet-5-6".into()),
+        session_dir: Some(dir.path().into()),
+        no_skills: true,
+        no_memory: true,
+        ..LaunchOptions::new(ws.path())
+    };
+    let mut cfg = resolve_config(&opts, None, None, &ModelCatalog::builtin(), false, |_| None)?;
+    cfg.medal_home = home.path().to_path_buf();
+    cfg.cache_path = home.path().join("cache/models.dev.json");
+
+    // Default Launch::new keeps strict startup and rejects missing credentials.
+    let strict = Launch::new(cfg.clone());
+    assert!(!strict.allow_unconfigured);
+    assert!(Client::new_session(strict).await.is_err());
+
+    // Opting into allow_unconfigured installs UnconfiguredProvider without failing startup.
+    let mut unconfigured = Launch::new(cfg);
+    unconfigured.allow_unconfigured = true;
+    unconfigured.options.interactive = true;
+    unconfigured.options.catalog = Some(ModelCatalog::builtin());
+    unconfigured.options.auth_store = Some(AuthStore::new());
+    let mut client = Client::new_session(unconfigured).await?;
+    assert!(!client.host().provider_ready());
+    assert!(client.host().catalog().is_some());
+    assert!(client.host().auth_store().is_some());
+    assert!(!client.host().sandbox_enabled());
+    assert_eq!(
+        client.host().workspace_root(),
+        client.host().config().workspace_root.as_path()
+    );
+
+    // Prompting while unconfigured fails cleanly rather than panicking.
+    let err = turn(&mut client, None).await.unwrap_err();
+    let lowered = err.to_string().to_ascii_lowercase();
+    assert!(
+        lowered.contains("key") || lowered.contains("login") || lowered.contains("configured"),
+        "unexpected unconfigured prompt error: {err}"
+    );
+
+    // Recovery via save_provider_auth installs a real provider and marks provider_ready() true.
+    client
+        .save_provider_auth(ProviderAuthUpdate {
+            provider_id: "offline-gateway".into(),
+            api_key: Some("offline-test-key".into()),
+            base_url: Some("https://example.invalid/v1".into()),
+            protocol: None,
+            default_model: Some("offline-model".into()),
+            is_custom: true,
+        })
+        .await?;
+    assert!(client.host().provider_ready());
+    assert_eq!(client.branch_state().await?.model, "offline-model");
+    assert!(
+        client
+            .host()
+            .auth_store()
+            .and_then(|store| store.get("offline-gateway"))
+            .is_some()
+    );
+
+    // Removing credentials degrades cleanly back to UnconfiguredProvider; reload_config succeeds
+    // while unconfigured and also recovers once credentials reappear on disk.
+    assert!(client.remove_provider_auth("offline-gateway").await?);
+    assert!(!client.host().provider_ready());
+    client.reload_config(None).await?;
+    assert!(!client.host().provider_ready());
+
+    let mut disk_auth = AuthStore::new();
+    disk_auth.insert(
+        "offline-gateway",
+        StoredCredential::ApiKey {
+            key: "reloaded-offline-key".into(),
+            base_url: Some("https://example.invalid/v1".into()),
+            protocol: None,
+        },
+    );
+    save_auth_store(&default_auth_path(home.path()), &disk_auth)?;
+    client.reload_config(None).await?;
+    assert!(client.host().provider_ready());
+    client.shutdown().await;
+    Ok(())
+}
+
+struct RecordingProvider {
+    queue: Mutex<VecDeque<Vec<Result<ModelStreamEvent, ProviderError>>>>,
+    requests: Mutex<Vec<Vec<medal_protocol::Message>>>,
+}
+
+#[async_trait]
+impl ModelProvider for RecordingProvider {
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::claude_5_6()
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+    ) -> Result<BoxStream<'static, Result<ModelStreamEvent, ProviderError>>, ProviderError> {
+        self.requests.lock().await.push(request.messages);
+        let events = self.queue.lock().await.pop_front().unwrap_or_else(|| {
+            vec![
+                Ok(ModelStreamEvent::TextDelta("summary".to_owned())),
+                Ok(ModelStreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ]
+        });
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+fn messages_have_text_and_png(msgs: &[medal_protocol::Message], needle: &str, b64: &str) -> bool {
+    use medal_protocol::{ContentBlock, MediaSource};
+    msgs.iter().any(|m| {
+        let has_text = m
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text { text } if text == needle));
+        let has_img = m.content.iter().any(|b| {
+            matches!(
+                b,
+                ContentBlock::Image {
+                    media_type,
+                    source: MediaSource::Base64 { data },
+                    ..
+                } if media_type == "image/png" && data == b64
+            )
+        });
+        has_text && has_img
+    })
+}
+
+#[tokio::test]
+async fn multimodal_prompt_blocks_steer_blocks_and_session_wrappers() -> TestResult {
+    use medal_protocol::ContentBlock;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let provider = Arc::new(RecordingProvider {
+        queue: Mutex::new(
+            vec![
+                single_tool_step(
+                    "steer-write",
+                    "write_file",
+                    &json!({"path": "mm.txt", "content": "ok"}),
+                )?,
+                text_step("steered-response"),
+                text_step("compacted-summary"),
+            ]
+            .into(),
+        ),
+        requests: Mutex::new(Vec::new()),
+    });
+    let mut client = Client::new_session(launch(ws.path(), dir.path(), provider.clone())?).await?;
+
+    let initial_blocks = vec![
+        ContentBlock::text("inspect initial screenshot"),
+        ContentBlock::image_base64("image/png", "aW1nMQ=="),
+    ];
+    let steer_blocks = vec![
+        ContentBlock::text("follow-up steer image"),
+        ContentBlock::image_base64("image/png", "aW1nMg=="),
+    ];
+
+    client.prompt_blocks(initial_blocks).await?;
+    let mut output = String::new();
+    let mut steered = false;
+    timeout(Duration::from_secs(10), async {
+        while let Some(event) = client.events().recv().await {
+            match event {
+                AgentEvent::ModelTextDelta { delta, .. } => output.push_str(&delta),
+                AgentEvent::ApprovalRequested { call_id, .. } => {
+                    client.steer_blocks(steer_blocks.clone()).await?;
+                    client
+                        .approve(call_id, ApprovalDecision::ApproveForSession)
+                        .await?;
+                    steered = true;
+                }
+                AgentEvent::TurnCompleted { stop_reason, .. } => {
+                    assert_eq!(stop_reason, StopReason::EndTurn);
+                    return TestResult::Ok(());
+                }
+                AgentEvent::Error { message, .. } => return Err(message.into()),
+                _ => {}
+            }
+        }
+        Err("event stream ended before turn completion".into())
+    })
+    .await??;
+
+    assert!(steered);
+    assert_eq!(output, "steered-response");
+
+    let recorded = provider.requests.lock().await.clone();
+    assert_eq!(recorded.len(), 2);
+    assert!(messages_have_text_and_png(
+        &recorded[0],
+        "inspect initial screenshot",
+        "aW1nMQ=="
+    ));
+    assert!(messages_have_text_and_png(
+        &recorded[1],
+        "follow-up steer image",
+        "aW1nMg=="
+    ));
+
+    // Exercise the remaining AppSession convenience wrappers.
+    assert_eq!(client.clear_approvals().await?, 1);
+    assert_eq!(
+        client.rename("Multimodal Session").await?.as_deref(),
+        Some("Multimodal Session")
+    );
+    let branch = client.active_branch().await?;
+    assert!(branch.len() >= 3);
+    let root = branch[0].id;
+
+    let compacted = client.compact(Some("be brief".into())).await?;
+    assert!(matches!(compacted, AgentEvent::ContextCompacted { .. }));
+
+    let forked = client.fork(root).await?;
+    assert_eq!(forked, root);
+    assert_eq!(client.status().await?.head_entry_id, Some(root));
+
+    client.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn attachments_expand_at_mentions_rejects_traversal_and_expands_multimodal() -> TestResult {
+    use medal_bootstrap::attachments::expand_at_mentions;
+    use medal_protocol::ContentBlock;
+
+    let root = tempdir()?;
+    let ws = root.path().join("ws");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(ws.join("src"))?;
+    std::fs::create_dir_all(&outside)?;
+
+    std::fs::write(ws.join("src/lib.rs"), "line 1\nline 2\nline 3\nline 4\n")?;
+    std::fs::write(outside.join("secret.txt"), "top-secret-outside")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("secret.txt"), ws.join("escape_link.txt"))?;
+
+    // Minimal valid PNG header (16x8), minimal PDF header, and minimal Jupyter notebook.
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x10\x00\x00\x00\x08";
+    std::fs::write(ws.join("shot.png"), png_bytes)?;
+    std::fs::write(ws.join("paper.pdf"), b"%PDF-1.4\n(Hello PDF)\n%%EOF\n")?;
+    std::fs::write(
+        ws.join("demo.ipynb"),
+        json!({
+            "cells": [
+                {"cell_type": "markdown", "source": ["# Demo Notebook\n"]},
+                {"cell_type": "code", "source": ["print('hi')\n"], "outputs": []}
+            ],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5
+        })
+        .to_string(),
+    )?;
+
+    let prompt = "Check @src/lib.rs:2-3, @src, @shot.png, @paper.pdf, @demo.ipynb, \
+                  ignore dev@example.com, block @../outside/secret.txt and @escape_link.txt";
+    let expanded = expand_at_mentions(prompt, &ws);
+
+    assert!(
+        expanded
+            .final_prompt
+            .contains("<file path=\"src/lib.rs\" lines=\"2-3\">")
+    );
+    assert!(expanded.final_prompt.contains("   2 | line 2"));
+    assert!(expanded.final_prompt.contains("   3 | line 3"));
+    assert!(!expanded.final_prompt.contains("   1 | line 1"));
+    assert!(expanded.final_prompt.contains("<directory path=\"src\">"));
+    assert!(
+        expanded
+            .final_prompt
+            .contains("<image path=\"shot.png\" media_type=\"image/png\" 16x8")
+    );
+    assert!(
+        expanded
+            .final_prompt
+            .contains("<document path=\"paper.pdf\" media_type=\"application/pdf\"")
+    );
+    assert!(
+        expanded
+            .final_prompt
+            .contains("<notebook path=\"demo.ipynb\">")
+    );
+    assert!(!expanded.final_prompt.contains("top-secret-outside"));
+    assert!(
+        expanded
+            .warnings
+            .iter()
+            .any(|w| w.contains("blocked") && w.contains("secret.txt"))
+    );
+    #[cfg(unix)]
+    assert!(
+        expanded
+            .warnings
+            .iter()
+            .any(|w| w.contains("blocked") && w.contains("escape_link.txt"))
+    );
+    assert_eq!(expanded.attachments.len(), 5);
+    assert_eq!(expanded.media_blocks.len(), 2);
+
+    let blocks = expanded.into_content_blocks();
+    assert_eq!(blocks.len(), 3);
+    assert!(matches!(blocks[0], ContentBlock::Text { .. }));
+    assert!(matches!(
+        &blocks[1],
+        ContentBlock::Image { media_type, .. } if media_type == "image/png"
+    ));
+    assert!(matches!(
+        &blocks[2],
+        ContentBlock::Document { media_type, .. } if media_type == "application/pdf"
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn native_host_config_approver_custom_model_defaults_and_runtime_prefs() -> TestResult {
+    use medal_bootstrap::{
+        client::{ApproverTestTarget, DefaultSettingsPatch, RuntimePreferencesPatch},
+        config::{CustomModelConfig, ResumeFileConfig, SandboxPolicyConfig, load_toml_file},
+        reviewer::{ApprovalConfig, Fallback, Reviewer},
+    };
+    use medal_core::CacheTtl;
+    use medal_protocol::WireProtocol;
+
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let home = tempdir()?;
+    let mut start = launch(
+        ws.path(),
+        dir.path(),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )?;
+    start.config.medal_home = home.path().to_path_buf();
+    start.config.cache_path = home.path().join("cache/models.dev.json");
+    start.config.load_skills = true;
+    start.config.load_project_memory = true;
+    let mut client = Client::new_session(start).await?;
+
+    // bg_shells() and global_config() accessors work cleanly.
+    assert_eq!(client.host().bg_shells().active_count().await, 0);
+    assert!(client.host().global_config().is_none());
+
+    // 1. Approval config validation & persistence.
+    let bad_timeout = ApprovalConfig {
+        timeout_secs: 0,
+        ..ApprovalConfig::default()
+    };
+    assert!(
+        client
+            .host_mut()
+            .save_approval_config(bad_timeout)
+            .await
+            .is_err()
+    );
+    let over_timeout = ApprovalConfig {
+        timeout_secs: 301,
+        ..ApprovalConfig::default()
+    };
+    assert!(
+        client
+            .host_mut()
+            .save_approval_config(over_timeout)
+            .await
+            .is_err()
+    );
+
+    let mut approval = ApprovalConfig {
+        provider: "human".into(),
+        timeout_secs: 45,
+        on_timeout: Fallback::Human,
+        on_error: Fallback::Deny,
+        on_escalate: Fallback::Human,
+        on_restricted: Fallback::Deny,
+        ..ApprovalConfig::default()
+    };
+    let script = r#"read -r req
+id=$(printf '%s' "$req" | sed 's/.*"approval_id":"\([^"]*\)".*/\1/')
+printf '{"version":1,"approval_id":"%s","decision":"approve_once","reason":"native test ok"}' "$id""#;
+    approval.providers.insert(
+        "local_cli".into(),
+        Reviewer::Cli {
+            command: std::path::PathBuf::from("sh"),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "--".into(),
+                "{system_prompt}".into(),
+            ],
+            pass_env: Vec::new(),
+            instructions_file: None,
+        },
+    );
+
+    let msg = client
+        .host_mut()
+        .save_approval_config(approval.clone())
+        .await?;
+    assert!(msg.contains("human"), "{msg}");
+    assert_eq!(client.host().config().approval.timeout_secs, 45);
+    assert_eq!(client.host().config().approval.on_timeout, Fallback::Human);
+    assert!(
+        client
+            .host()
+            .global_config()
+            .and_then(|g| g.approval.as_ref())
+            .is_some_and(|a| a.providers.contains_key("local_cli"))
+    );
+
+    // Delegated active approver is rejected when sandbox is disabled.
+    let mut active_without_sandbox = approval.clone();
+    active_without_sandbox.provider = "local_cli".into();
+    assert!(
+        client
+            .host_mut()
+            .save_approval_config(active_without_sandbox)
+            .await
+            .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        let saved_report = client
+            .host()
+            .test_approver(ApproverTestTarget::Saved("local_cli".into()))
+            .await?;
+        assert!(saved_report.contains("native test ok"), "{saved_report}");
+
+        let draft_report = client
+            .host()
+            .test_approver(ApproverTestTarget::CliDraft {
+                name: "draft_cli".into(),
+                command: std::path::PathBuf::from("sh"),
+                args: vec![
+                    "-c".into(),
+                    script.into(),
+                    "--".into(),
+                    "{system_prompt}".into(),
+                ],
+                pass_env: Vec::new(),
+                instructions_file: None,
+            })
+            .await?;
+        assert!(draft_report.contains("native test ok"), "{draft_report}");
+    }
+
+    assert!(
+        client
+            .host_mut()
+            .remove_approver_profile("local_cli")
+            .await?
+    );
+    assert!(
+        !client
+            .host_mut()
+            .remove_approver_profile("local_cli")
+            .await?
+    );
+    assert!(
+        !client
+            .host()
+            .config()
+            .approval
+            .providers
+            .contains_key("local_cli")
+    );
+
+    // 2. Custom model upsert, catalog visibility, reload survival, and removal.
+    let custom_cfg = CustomModelConfig {
+        provider: Some("MyGateway".into()),
+        protocol: Some(WireProtocol::OpenAiChat),
+        base_url: Some("https://gw.example.invalid/v1".into()),
+        context_window: Some(131_072),
+        max_output_tokens: Some(8_192),
+        supports_thinking: Some(true),
+        preserve_reasoning_content: Some(true),
+        ..CustomModelConfig::default()
+    };
+    let upsert_msg = client
+        .host_mut()
+        .upsert_custom_model("my-local-model".into(), custom_cfg)
+        .await?;
+    assert!(upsert_msg.contains("my-local-model"), "{upsert_msg}");
+    let entry = client
+        .host()
+        .catalog()
+        .and_then(|c| c.lookup(Some("mygateway"), "my-local-model"))
+        .ok_or("custom model missing from catalog")?;
+    assert_eq!(entry.capabilities.context_window, 131_072);
+    assert!(entry.preserve_reasoning_content);
+
+    // 3. Default settings persistence and validation.
+    assert!(
+        client
+            .host_mut()
+            .save_default_settings(DefaultSettingsPatch {
+                effort: Some("bogus".into()),
+                ..DefaultSettingsPatch::default()
+            })
+            .await
+            .is_err()
+    );
+    let defaults_msg = client
+        .host_mut()
+        .save_default_settings(DefaultSettingsPatch {
+            provider: Some("openai".into()),
+            model: Some("gpt-6.3-astra".into()),
+            effort: Some("high".into()),
+            policy_mode: Some("auto-edit".into()),
+            cache_ttl: Some(CacheTtl::Extended),
+        })
+        .await?;
+    assert!(defaults_msg.contains("5 default setting"), "{defaults_msg}");
+    assert_eq!(client.host().config().cache_ttl, CacheTtl::Extended);
+    // Custom model survived reload triggered by cache_ttl.
+    assert!(
+        client
+            .host()
+            .catalog()
+            .and_then(|c| c.lookup(Some("mygateway"), "my-local-model"))
+            .is_some()
+    );
+
+    assert!(
+        client
+            .host_mut()
+            .remove_custom_model("my-local-model")
+            .await?
+    );
+    assert!(
+        !client
+            .host_mut()
+            .remove_custom_model("my-local-model")
+            .await?
+    );
+    assert!(
+        client
+            .host()
+            .catalog()
+            .and_then(|c| c.lookup(Some("mygateway"), "my-local-model"))
+            .is_none()
+    );
+
+    // Atomic custom model rename: failed rename preserves original entry; valid rename replaces it.
+    client
+        .host_mut()
+        .upsert_custom_model(
+            "rename-src".to_owned(),
+            CustomModelConfig {
+                provider: Some("mygateway".to_owned()),
+                context_window: Some(64_000),
+                ..CustomModelConfig::default()
+            },
+        )
+        .await?;
+    assert!(
+        client
+            .host_mut()
+            .upsert_custom_model_with_rename(
+                "rename-dst".to_owned(),
+                Some("rename-src"),
+                CustomModelConfig {
+                    base_url: Some("ftp://invalid-scheme".to_owned()),
+                    ..CustomModelConfig::default()
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .host()
+            .global_config()
+            .is_some_and(|g| g.models.contains_key("rename-src")),
+        "failed atomic rename must preserve original custom model"
+    );
+    client
+        .host_mut()
+        .upsert_custom_model_with_rename(
+            "rename-dst".to_owned(),
+            Some("rename-src"),
+            CustomModelConfig {
+                provider: Some("mygateway".to_owned()),
+                context_window: Some(128_000),
+                ..CustomModelConfig::default()
+            },
+        )
+        .await?;
+    assert!(
+        client.host().global_config().is_some_and(|g| {
+            !g.models.contains_key("rename-src") && g.models.contains_key("rename-dst")
+        }),
+        "atomic rename must remove old model and persist new model"
+    );
+    assert!(client.host_mut().remove_custom_model("rename-dst").await?);
+
+    // Reject persisting unsafe sandbox paths (e.g. '/') into config.toml.
+    assert!(
+        client
+            .host_mut()
+            .save_runtime_preferences(RuntimePreferencesPatch {
+                sandbox_policy: Some(SandboxPolicyConfig {
+                    extra_writable_paths: vec![std::path::PathBuf::from("/")],
+                    ..SandboxPolicyConfig::default()
+                }),
+                ..RuntimePreferencesPatch::default()
+            })
+            .await
+            .is_err()
+    );
+
+    // 4. Runtime preferences persistence + live reload.
+    let prefs_msg = client
+        .host_mut()
+        .save_runtime_preferences(RuntimePreferencesPatch {
+            load_skills: Some(false),
+            load_project_memory: Some(false),
+            strict_read_before_edit: Some(false),
+            synthesize_on_max_steps: Some(false),
+            max_tokens: Some(Some(4_096)),
+            max_turn_steps: Some(Some(40)),
+            max_subagent_steps: Some(Some(12)),
+            max_provider_retries: Some(7),
+            subagent_timeout_secs: Some(Some(180)),
+            resume: Some(ResumeFileConfig {
+                restore_model: Some(false),
+                restore_effort: Some(true),
+                restore_mode: Some(false),
+                restore_bypass_modes: Some(false),
+            }),
+            sandbox_policy: Some(SandboxPolicyConfig {
+                allow_git_write: Some(true),
+                include_dev_caches: Some(false),
+                scrub_secrets: Some(true),
+                ..SandboxPolicyConfig::default()
+            }),
+        })
+        .await?;
+    assert!(prefs_msg.contains("reloaded"), "{prefs_msg}");
+    let live = client.host().config();
+    assert!(!live.load_skills);
+    assert!(!live.load_project_memory);
+    assert!(!live.strict_read_before_edit);
+    assert!(!live.synthesize_on_max_steps);
+    assert_eq!(live.max_tokens, 4_096);
+    assert_eq!(live.max_turn_steps, Some(40));
+    assert_eq!(live.max_subagent_steps, Some(12));
+    assert_eq!(live.max_provider_retries, 7);
+    assert_eq!(live.subagent_timeout_secs, Some(180));
+    assert!(!live.resume.restore_model);
+    assert!(!live.resume.restore_mode);
+    assert!(live.sandbox_prefs.allow_git_write);
+    assert!(!live.sandbox_prefs.include_dev_caches);
+
+    // Verify TOML on disk contains all persisted keys cleanly.
+    let on_disk =
+        load_toml_file(&home.path().join("config.toml"))?.ok_or("expected config.toml on disk")?;
+    assert_eq!(on_disk.provider.as_deref(), Some("openai"));
+    assert_eq!(on_disk.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(on_disk.max_tokens, Some(4_096));
+    assert_eq!(on_disk.max_provider_retries, Some(7));
+
+    client.shutdown().await;
+    Ok(())
+}
