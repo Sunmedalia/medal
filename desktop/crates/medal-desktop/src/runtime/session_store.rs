@@ -13,7 +13,7 @@ use medal_app::sessions::history::{
     delete_persisted_session, list_filter, rename_persisted_session,
 };
 use medal_core::StoreError;
-use medal_protocol::SessionId;
+use medal_protocol::{SessionId, SessionMeta};
 use medal_store::JsonlSessionStore;
 
 use crate::runtime::protocol::SessionListItem;
@@ -156,8 +156,7 @@ impl DesktopSessionStore {
                 if !ws_ok {
                     return false;
                 }
-                let item = SessionListItem::from(meta.clone());
-                session_item_matches_lower(&item, &needle)
+                session_meta_matches_lower(meta, &needle)
             })
             .await?;
         Ok(metas.into_iter().map(SessionListItem::from).collect())
@@ -233,8 +232,55 @@ pub fn filter_session_items(items: &[SessionListItem], query: &str) -> Vec<Sessi
         .collect()
 }
 
+fn session_meta_matches_lower(meta: &SessionMeta, needle_lower: &str) -> bool {
+    if let Some(title) = meta.title.as_deref().filter(|t| !t.trim().is_empty()) {
+        if contains_ascii_case_insensitive(title, needle_lower) {
+            return true;
+        }
+    } else {
+        let short_id = meta.id.to_string();
+        let fallback = format!("session {}", &short_id[..short_id.len().min(8)]);
+        if fallback.contains(needle_lower) {
+            return true;
+        }
+    }
+    if contains_ascii_case_insensitive(&meta.model, needle_lower) {
+        return true;
+    }
+    if meta
+        .id
+        .to_string()
+        .to_ascii_lowercase()
+        .contains(needle_lower)
+    {
+        return true;
+    }
+    meta.workspace_root
+        .as_deref()
+        .is_some_and(|ws| contains_ascii_case_insensitive(ws, needle_lower))
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb.windows(nb.len()).any(|win| {
+            win.iter()
+                .zip(nb)
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        });
+    }
+    haystack.to_ascii_lowercase().contains(needle_lower)
+}
+
 fn session_item_matches_lower(item: &SessionListItem, needle_lower: &str) -> bool {
-    if item.title.to_ascii_lowercase().contains(needle_lower) {
+    if contains_ascii_case_insensitive(&item.title, needle_lower) {
         return true;
     }
     if item
@@ -245,15 +291,12 @@ fn session_item_matches_lower(item: &SessionListItem, needle_lower: &str) -> boo
     {
         return true;
     }
-    if item.model.to_ascii_lowercase().contains(needle_lower) {
+    if contains_ascii_case_insensitive(&item.model, needle_lower) {
         return true;
     }
-    item.workspace_root.as_ref().is_some_and(|ws| {
-        ws.display()
-            .to_string()
-            .to_ascii_lowercase()
-            .contains(needle_lower)
-    })
+    item.workspace_root
+        .as_ref()
+        .is_some_and(|ws| contains_ascii_case_insensitive(&ws.display().to_string(), needle_lower))
 }
 
 fn normalize_workspace_string(workspace_root: &Path) -> String {

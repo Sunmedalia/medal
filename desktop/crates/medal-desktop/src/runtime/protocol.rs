@@ -520,6 +520,35 @@ pub struct GitOverviewView {
     pub pr_state: GhPrState,
 }
 
+impl GitOverviewView {
+    /// Infer a likely default base branch from the local branch list (`"main"` then `"master"`).
+    pub fn infer_default_base_branch(&self) -> Option<&str> {
+        ["main", "master"]
+            .into_iter()
+            .find(|&candidate| self.branches.iter().any(|b| b == candidate))
+    }
+}
+
+/// Coalesced tool-call argument streaming delta chunk for a single tool invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallDeltaChunk {
+    /// Protocol tool call identifier.
+    pub call_id: ToolCallId,
+    /// Registered tool name, when present on the initial or early delta.
+    pub name: Option<String>,
+    /// Coalesced raw JSON argument delta fragment.
+    pub args_delta: String,
+}
+
+/// Coalesced live progress output update for a running tool invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolProgressChunk {
+    /// Protocol tool call identifier.
+    pub call_id: ToolCallId,
+    /// Bounded coalesced progress lines joined by `\n`.
+    pub message: String,
+}
+
 /// Target diff scope for an AI code review launched from the Git inspector tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewScope {
@@ -748,6 +777,15 @@ pub enum UiCommand {
         /// 1-based index of the change row.
         index: usize,
     },
+    /// Load a unified diff preview tagged with a caller `request_id` for stale-response rejection.
+    PreviewChangeDiffWithId {
+        /// Monotonic caller request identifier.
+        request_id: u64,
+        /// Inclusive starting turn number (`>= 1`).
+        from_turn: usize,
+        /// 1-based index of the change row.
+        index: usize,
+    },
     /// Restore a single tracked file (`Some(index)`) or all tracked files (`None`).
     RestoreChange {
         /// Inclusive starting turn number (`>= 1`).
@@ -861,6 +899,8 @@ pub enum UiCommand {
     },
     /// Refresh Git branch, working-tree status, recent commits, and `gh pr` status for the workspace.
     RefreshGitOverview,
+    /// Force-refresh Git overview and bypass the `gh pr view` TTL / negative cache.
+    RefreshGitOverviewForce,
     /// Switch to a local branch, optionally creating it from HEAD.
     SwitchGitBranch {
         /// Local branch name.
@@ -875,11 +915,60 @@ pub enum UiCommand {
         /// `true` to diff staged index changes; `false` for working-tree or untracked preview.
         staged: bool,
     },
+    /// Load a unified diff for a Git file tagged with a caller `request_id`.
+    LoadGitFileDiffWithId {
+        /// Monotonic caller request identifier.
+        request_id: u64,
+        /// Workspace-relative file path.
+        path: String,
+        /// `true` to diff staged index changes; `false` for working-tree or untracked preview.
+        staged: bool,
+    },
     /// Load `git show --stat --patch` for a commit SHA or ref.
     LoadGitCommitDiff {
         /// Commit SHA or Git ref.
         sha: String,
     },
+    /// Load `git show --stat --patch` for a commit tagged with a caller `request_id`.
+    LoadGitCommitDiffWithId {
+        /// Monotonic caller request identifier.
+        request_id: u64,
+        /// Commit SHA or Git ref.
+        sha: String,
+    },
+    /// Load `git diff --stat --patch <base_ref>...HEAD` for branch/PR diff inspection.
+    LoadGitBranchDiff {
+        /// Monotonic caller request identifier.
+        request_id: u64,
+        /// Target base branch or Git ref.
+        base_ref: String,
+    },
+    /// Stage a single workspace-relative path (`git add -- <path>`).
+    GitStageFile {
+        /// Workspace-relative file path.
+        path: String,
+    },
+    /// Unstage a single workspace-relative path (`git restore --staged -- <path>`).
+    GitUnstageFile {
+        /// Workspace-relative file path.
+        path: String,
+    },
+    /// Stage all working-tree and untracked changes (`git add -A`).
+    GitStageAll,
+    /// Unstage all staged index changes.
+    GitUnstageAll,
+    /// Discard unstaged working-tree edits or remove an untracked file.
+    GitDiscardFile {
+        /// Workspace-relative file path.
+        path: String,
+    },
+    /// Create a local Git commit with the staged changes.
+    GitCommit {
+        /// Non-empty commit message.
+        message: String,
+    },
+    /// Push the current branch to its upstream remote (setting upstream on `origin` if absent).
+    GitPush,
     /// Create a GitHub pull request for the current branch via `gh pr create`.
     CreateGitHubPr {
         /// Pull request title.
@@ -897,6 +986,24 @@ pub enum UiCommand {
         scope: ReviewScope,
         /// Optional extra review focus instructions.
         instructions: Option<String>,
+    },
+    /// Build and submit a Git code-review prompt tagged with a caller `request_seq`.
+    RunCodeReviewWithSeq {
+        /// Git diff scope to review.
+        scope: ReviewScope,
+        /// Optional extra review focus instructions.
+        instructions: Option<String>,
+        /// Monotonic caller review request sequence number.
+        request_seq: u64,
+    },
+    /// Build and submit an AI code review for a specific commit SHA with optional focus instructions.
+    ReviewCommit {
+        /// Target commit SHA or ref.
+        sha: String,
+        /// Optional extra review focus instructions.
+        instructions: Option<String>,
+        /// Monotonic caller review request sequence number.
+        request_seq: u64,
     },
     /// Refresh the list of session background shell jobs (`BackgroundShellManager`).
     RefreshBgJobs,
@@ -970,6 +1077,16 @@ impl fmt::Debug for UiCommand {
                 .finish(),
             Self::PreviewChangeDiff { from_turn, index } => f
                 .debug_struct("PreviewChangeDiff")
+                .field("from_turn", from_turn)
+                .field("index", index)
+                .finish(),
+            Self::PreviewChangeDiffWithId {
+                request_id,
+                from_turn,
+                index,
+            } => f
+                .debug_struct("PreviewChangeDiffWithId")
+                .field("request_id", request_id)
                 .field("from_turn", from_turn)
                 .field("index", index)
                 .finish(),
@@ -1071,8 +1188,19 @@ impl fmt::Debug for UiCommand {
                 .field("create", create)
                 .finish(),
             Self::RefreshGitOverview => f.write_str("RefreshGitOverview"),
+            Self::RefreshGitOverviewForce => f.write_str("RefreshGitOverviewForce"),
             Self::LoadGitFileDiff { path, staged } => f
                 .debug_struct("LoadGitFileDiff")
+                .field("path", path)
+                .field("staged", staged)
+                .finish(),
+            Self::LoadGitFileDiffWithId {
+                request_id,
+                path,
+                staged,
+            } => f
+                .debug_struct("LoadGitFileDiffWithId")
+                .field("request_id", request_id)
                 .field("path", path)
                 .field("staged", staged)
                 .finish(),
@@ -1080,6 +1208,37 @@ impl fmt::Debug for UiCommand {
                 .debug_struct("LoadGitCommitDiff")
                 .field("sha", sha)
                 .finish(),
+            Self::LoadGitCommitDiffWithId { request_id, sha } => f
+                .debug_struct("LoadGitCommitDiffWithId")
+                .field("request_id", request_id)
+                .field("sha", sha)
+                .finish(),
+            Self::LoadGitBranchDiff {
+                request_id,
+                base_ref,
+            } => f
+                .debug_struct("LoadGitBranchDiff")
+                .field("request_id", request_id)
+                .field("base_ref", base_ref)
+                .finish(),
+            Self::GitStageFile { path } => {
+                f.debug_struct("GitStageFile").field("path", path).finish()
+            }
+            Self::GitUnstageFile { path } => f
+                .debug_struct("GitUnstageFile")
+                .field("path", path)
+                .finish(),
+            Self::GitStageAll => f.write_str("GitStageAll"),
+            Self::GitUnstageAll => f.write_str("GitUnstageAll"),
+            Self::GitDiscardFile { path } => f
+                .debug_struct("GitDiscardFile")
+                .field("path", path)
+                .finish(),
+            Self::GitCommit { message } => f
+                .debug_struct("GitCommit")
+                .field("message_len", &message.len())
+                .finish(),
+            Self::GitPush => f.write_str("GitPush"),
             Self::CreateGitHubPr {
                 title, base, draft, ..
             } => f
@@ -1095,6 +1254,26 @@ impl fmt::Debug for UiCommand {
                 .debug_struct("RunCodeReview")
                 .field("scope", scope)
                 .field("has_instructions", &instructions.is_some())
+                .finish(),
+            Self::RunCodeReviewWithSeq {
+                scope,
+                instructions,
+                request_seq,
+            } => f
+                .debug_struct("RunCodeReviewWithSeq")
+                .field("scope", scope)
+                .field("has_instructions", &instructions.is_some())
+                .field("request_seq", request_seq)
+                .finish(),
+            Self::ReviewCommit {
+                sha,
+                instructions,
+                request_seq,
+            } => f
+                .debug_struct("ReviewCommit")
+                .field("sha", sha)
+                .field("has_instructions", &instructions.is_some())
+                .field("request_seq", request_seq)
                 .finish(),
             Self::RefreshBgJobs => f.write_str("RefreshBgJobs"),
             Self::PeekBgJob { job_id, max_bytes } => f
@@ -1149,8 +1328,24 @@ pub enum BridgeEvent {
         /// Accumulated assistant reasoning/thinking delta.
         thinking_delta: String,
     },
+    /// Coalesced (~16ms) streaming tool-call argument deltas.
+    ToolCallDeltaBatch {
+        /// Active turn identifier.
+        turn_id: TurnId,
+        /// Coalesced per-call argument delta chunks.
+        deltas: Vec<ToolCallDeltaChunk>,
+    },
+    /// Coalesced (~16ms) live progress lines for running tool invocations.
+    ToolProgressBatch {
+        /// Coalesced per-call progress chunks.
+        updates: Vec<ToolProgressChunk>,
+    },
     /// Raw protocol [`AgentEvent`] forwarded verbatim at semantic boundaries.
     Agent(AgentEvent),
+    /// Emitted immediately when a manual context compaction task begins executing.
+    CompactionStarted,
+    /// Emitted when an async manual compaction task finishes (`Ok(())` or `Err(diagnostic)`).
+    CompactionFinished(Result<(), String>),
     /// Fresh [`SessionStatus`] snapshot (context breakdown, cumulative usage, todos).
     StatusUpdated(SessionStatus),
     /// Fresh catalog model options, sanitized saved credentials, and configured permission rules.
@@ -1175,6 +1370,16 @@ pub enum BridgeEvent {
         path: String,
         /// Unified diff payload.
         diff_text: String,
+    },
+    /// Request-tagged result of loading a tracked workspace file diff (supports error display &
+    /// stale-response rejection).
+    ChangeDiffResult {
+        /// Caller request ID (`0` for untagged legacy requests).
+        request_id: u64,
+        /// Display path of the inspected file.
+        path: String,
+        /// Unified diff text on success, or user-facing error diagnostic.
+        result: Result<String, String>,
     },
     /// Updated list of active-branch rewind anchors for inline chat rewind actions.
     RewindPointsUpdated(Vec<RewindPoint>),
@@ -1202,10 +1407,19 @@ pub enum BridgeEvent {
     ModelsDevSynced(Result<usize, String>),
     /// Fresh workspace Git overview (branch, files, commits, and GitHub PR state).
     GitOverviewUpdated(GitOverviewView),
+    /// Detected default base branch (from `origin/HEAD` or local `main`/`master`).
+    GitBaseBranchDetected(Option<String>),
     /// Pull request status arriving after the local snapshot.
     GitPrUpdated(GhPrState),
     /// Updated local snapshot after switching branches, or Git's diagnostic.
     GitBranchFinished(Result<GitOverviewView, String>),
+    /// Result of a working-tree Git action (stage, unstage, discard, commit, push).
+    GitActionFinished {
+        /// Short human-readable action label (e.g. `"stage"`, `"commit"`, `"push"`).
+        action: String,
+        /// Fresh local Git overview on success, or Git diagnostic on failure.
+        result: Result<GitOverviewView, String>,
+    },
     /// Loaded unified diff for a Git working-tree file or commit.
     GitDiffLoaded {
         /// Display heading (file path or commit SHA).
@@ -1213,12 +1427,30 @@ pub enum BridgeEvent {
         /// Unified diff payload.
         diff_text: String,
     },
+    /// Request-tagged result of loading a Git file, commit, or branch diff.
+    GitDiffResult {
+        /// Caller request ID (`0` for untagged legacy requests).
+        request_id: u64,
+        /// Display heading (file path, commit SHA, or branch range).
+        title: String,
+        /// `Some(true)` for staged index diff, `Some(false)` for unstaged/untracked, `None` for commit/branch.
+        staged: Option<bool>,
+        /// Unified diff payload on success, or user-facing error diagnostic.
+        result: Result<String, String>,
+    },
     /// Result of creating a GitHub pull request (`Ok(pr_url)` or `Err(diagnostic)`).
     PrCreated(Result<String, String>),
     /// Emitted when `UiCommand::RunCodeReview` submits a review prompt into the chat session.
     CodeReviewSubmitted {
         /// Concise user-facing summary label (e.g. `"Code review: uncommitted changes"`).
         label: String,
+    },
+    /// Emitted when preparing or submitting a code review fails (unblocks review button reliably).
+    CodeReviewFailed {
+        /// Caller review request sequence number (`0` for untagged legacy requests).
+        request_seq: u64,
+        /// User-facing diagnostic message.
+        error: String,
     },
     /// Refreshed list of session background shell jobs.
     BgJobsUpdated(Vec<BgJobView>),

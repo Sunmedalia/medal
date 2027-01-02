@@ -17,9 +17,147 @@ pub use crate::runtime::protocol::{
     ApproverProfileDraft, ApproverTestTarget, BgJobView, ConfigSnapshot, DefaultSettingsPatch,
     GhAvailability, GhPrState, GitCommitEntry, GitCommitSummary, GitFileChangeKind, GitFileEntry,
     GitFileStatus, GitOverviewView, MemoryFileSummary, PullRequestView, ReviewScope,
-    RuntimePreferencesPatch, RuntimePrefsView, SkillSummary,
+    RuntimePreferencesPatch, RuntimePrefsView, SkillSummary, TabStatus, ToolCallDeltaChunk,
+    ToolProgressChunk,
 };
 use crate::theme::metrics;
+
+/// Per-domain monotonic revision counters on [`crate::state::reducer::SessionModel`].
+///
+/// GPUI views observing `Entity<SessionViewModel>` compare only the counter(s) relevant to their
+/// slice and skip `cx.notify()` on unrelated updates (such as 60Hz streaming chunks), eliminating
+/// full-window re-render cascades.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionRevisions {
+    /// Committed transcript rows (`SessionModel::items`) or item expansion state changed.
+    pub transcript: u64,
+    /// Uncommitted streaming text/thinking/tool-arg draft changed.
+    pub streaming: u64,
+    /// Window/titlebar metadata (title, branch, model, policy mode, status, badges) changed.
+    pub header: u64,
+    /// Sidebar session metadata (title, status, attention, busy error, provider readiness) changed.
+    pub sidebar_meta: u64,
+    /// Composer-relevant state (busy, policy mode, thinking, attachments, prefill, compacting) changed.
+    pub composer: u64,
+    /// Pending tool approval card or approval queue changed.
+    pub approval: u64,
+    /// Pending `ask_user` question card or question queue changed.
+    pub question: u64,
+    /// Tracked workspace changes list, selection, or change diff preview changed.
+    pub changes: u64,
+    /// Git overview, branch state, PR state, Git actions, Git diff, or code review state changed.
+    pub git: u64,
+    /// Context budget, session status, todos, usage, cost, or compaction state changed.
+    pub context: u64,
+    /// Background shell jobs list or peeked background job output changed.
+    pub terminal: u64,
+    /// Live `ConfigSnapshot`, catalog models, auth summaries, or permission rules changed.
+    pub config: u64,
+    /// Modal-relevant state (catalog, auth save/probe, approver test, models.dev sync, config) changed.
+    pub modals: u64,
+}
+
+impl SessionRevisions {
+    /// Increment every revision counter (used on full session open/reset).
+    pub fn bump_all(&mut self) {
+        self.transcript = self.transcript.wrapping_add(1);
+        self.streaming = self.streaming.wrapping_add(1);
+        self.header = self.header.wrapping_add(1);
+        self.sidebar_meta = self.sidebar_meta.wrapping_add(1);
+        self.composer = self.composer.wrapping_add(1);
+        self.approval = self.approval.wrapping_add(1);
+        self.question = self.question.wrapping_add(1);
+        self.changes = self.changes.wrapping_add(1);
+        self.git = self.git.wrapping_add(1);
+        self.context = self.context.wrapping_add(1);
+        self.terminal = self.terminal.wrapping_add(1);
+        self.config = self.config.wrapping_add(1);
+        self.modals = self.modals.wrapping_add(1);
+    }
+
+    /// Increment `transcript`.
+    pub fn bump_transcript(&mut self) {
+        self.transcript = self.transcript.wrapping_add(1);
+    }
+
+    /// Increment `streaming`.
+    pub fn bump_streaming(&mut self) {
+        self.streaming = self.streaming.wrapping_add(1);
+    }
+
+    /// Increment `header`.
+    pub fn bump_header(&mut self) {
+        self.header = self.header.wrapping_add(1);
+    }
+
+    /// Increment `sidebar_meta`.
+    pub fn bump_sidebar_meta(&mut self) {
+        self.sidebar_meta = self.sidebar_meta.wrapping_add(1);
+    }
+
+    /// Increment `composer`.
+    pub fn bump_composer(&mut self) {
+        self.composer = self.composer.wrapping_add(1);
+    }
+
+    /// Increment `approval`.
+    pub fn bump_approval(&mut self) {
+        self.approval = self.approval.wrapping_add(1);
+    }
+
+    /// Increment `question`.
+    pub fn bump_question(&mut self) {
+        self.question = self.question.wrapping_add(1);
+    }
+
+    /// Increment `changes`.
+    pub fn bump_changes(&mut self) {
+        self.changes = self.changes.wrapping_add(1);
+    }
+
+    /// Increment `git`.
+    pub fn bump_git(&mut self) {
+        self.git = self.git.wrapping_add(1);
+    }
+
+    /// Increment `context`.
+    pub fn bump_context(&mut self) {
+        self.context = self.context.wrapping_add(1);
+    }
+
+    /// Increment `terminal`.
+    pub fn bump_terminal(&mut self) {
+        self.terminal = self.terminal.wrapping_add(1);
+    }
+
+    /// Increment `config`.
+    pub fn bump_config(&mut self) {
+        self.config = self.config.wrapping_add(1);
+    }
+
+    /// Increment `modals`.
+    pub fn bump_modals(&mut self) {
+        self.modals = self.modals.wrapping_add(1);
+    }
+}
+
+/// Lightweight tab/window metadata snapshot extracted from [`crate::state::reducer::SessionModel`]
+/// without cloning the transcript, tool outputs, catalog, or diffs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabMetaSnapshot {
+    /// Active persisted session ID, if opened.
+    pub session_id: Option<SessionId>,
+    /// Canonical workspace root directory bound to this session.
+    pub workspace_root: PathBuf,
+    /// Derived display title for tab/window chrome.
+    pub display_title: String,
+    /// Active Git branch name, if detected.
+    pub git_branch: Option<String>,
+    /// High-level execution / attention indicator.
+    pub tab_status: TabStatus,
+    /// Number of pending human-in-the-loop approvals and questions.
+    pub pending_attention_count: usize,
+}
 
 /// Unique identifier for an open workspace tab in the desktop shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -135,6 +273,15 @@ impl ToolCardState {
     /// Whether this tool card carries a unified diff payload.
     pub fn has_diff(&self) -> bool {
         self.diff_text.as_deref().is_some_and(|d| !d.is_empty())
+    }
+
+    /// Return the primary textual output payload without duplicating diff and output buffers.
+    pub fn effective_output(&self) -> Option<&str> {
+        self.diff_text
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .or(self.output.as_deref())
+            .or(self.output_preview.as_deref())
     }
 }
 

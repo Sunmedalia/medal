@@ -33,7 +33,10 @@ use medal_app::{
 };
 use medal_core::{CacheTtl, ModelProvider, PolicyRule, SessionHandle};
 use medal_protocol::{AgentEvent, SessionId};
-use medal_provider::{ModelCatalog, WireProtocol, gateway::discover_gateway_model};
+use medal_provider::{
+    CatalogModelEntry, ModelCatalog, WireProtocol, gateway::discover_gateway_model,
+};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 pub async fn resolve_model(
@@ -138,6 +141,59 @@ pub fn plan_policy_change(
 }
 
 pub type Client = AppSession<NativeHost>;
+
+/// Detached handle for running read-only change inspection or restore operations off a caller's
+/// actor loop without borrowing [`NativeHost`].
+#[derive(Debug, Clone)]
+pub struct DetachedChangesInspector {
+    config: ResolvedConfig,
+    handle: SessionHandle,
+    tracker: Arc<medal_tools::FileReadTracker>,
+}
+
+impl DetachedChangesInspector {
+    /// Inspect tracked workspace changes starting from 1-based user turn `from`.
+    pub async fn changes(&self, from: usize) -> Result<Report, CliError> {
+        let mode = self.handle.policy_mode().await?;
+        crate::workspace::inspect(
+            &self.config,
+            mode,
+            &self.handle,
+            &self.tracker,
+            from,
+            Operation::List,
+        )
+        .await
+    }
+
+    /// Load a unified diff preview for a single 1-based change row `index`.
+    pub async fn preview_restore(&self, from: usize, index: usize) -> Result<Report, CliError> {
+        let mode = self.handle.policy_mode().await?;
+        crate::workspace::inspect(
+            &self.config,
+            mode,
+            &self.handle,
+            &self.tracker,
+            from,
+            Operation::Diff(index),
+        )
+        .await
+    }
+
+    /// Restore a single tracked file (`Some(index)`) or all tracked files (`None`).
+    pub async fn restore(&self, from: usize, index: Option<usize>) -> Result<Report, CliError> {
+        let mode = self.handle.policy_mode().await?;
+        crate::workspace::inspect(
+            &self.config,
+            mode,
+            &self.handle,
+            &self.tracker,
+            from,
+            Operation::Restore(index),
+        )
+        .await
+    }
+}
 
 /// Target for [`NativeHost::test_approver`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,6 +311,26 @@ impl NativeHost {
         self.wired.bg_shells()
     }
 
+    /// Build a cloneable, detached inspector so background actors can run `changes`,
+    /// `preview_restore`, and `restore` off their command loop.
+    pub fn detached_changes_inspector(&self) -> DetachedChangesInspector {
+        DetachedChangesInspector {
+            config: self.launch.config.clone(),
+            handle: self.wired.handle.clone(),
+            tracker: self.wired.file_tracker(),
+        }
+    }
+
+    /// Merge a discovered model catalog entry into the host's live catalog (used after off-loop
+    /// gateway model discovery so `select_model` does not stall on HTTP).
+    pub fn insert_catalog_entry(&mut self, entry: CatalogModelEntry) {
+        self.launch
+            .options
+            .catalog
+            .get_or_insert_with(ModelCatalog::builtin)
+            .insert(entry);
+    }
+
     pub const fn global_config(&self) -> Option<&FileConfig> {
         self.launch.options.global_cfg.as_ref()
     }
@@ -302,15 +378,24 @@ impl NativeHost {
         let (saved_cfg, write) = if self.launch.config.ephemeral {
             (None, None)
         } else {
-            let store = ConfigStore {
-                global_config_path: &global_config_path,
-                global_cfg: &mut self.launch.options.global_cfg,
-                project_cfg: &mut self.launch.options.project_cfg,
-                startup_issues: &self.issues,
-            };
-            let (mut file_cfg, edit) = store.writable_edit(&self.launch.config)?;
-            file_cfg.approval = Some(config.clone());
-            let (saved, write) = edit.field("approval", None, &file_cfg)?;
+            let cfg_snap = self.launch.config.clone();
+            let issues = self.issues.clone();
+            let approval_cfg = config.clone();
+            let (saved, write) = tokio::task::spawn_blocking(move || {
+                let mut g = None;
+                let mut p = None;
+                let store = ConfigStore {
+                    global_config_path: &global_config_path,
+                    global_cfg: &mut g,
+                    project_cfg: &mut p,
+                    startup_issues: &issues,
+                };
+                let (mut file_cfg, edit) = store.writable_edit(&cfg_snap)?;
+                file_cfg.approval = Some(approval_cfg);
+                edit.field("approval", None, &file_cfg)
+            })
+            .await
+            .map_err(|err| CliError::Config(format!("config edit task failed: {err}")))??;
             (Some(saved), Some(write))
         };
 
@@ -324,6 +409,7 @@ impl NativeHost {
         self.launch.config.explicit_cli_approver = None;
 
         if let Some(saved) = saved_cfg {
+            let global_config_path = self.launch.config.medal_home.join("config.toml");
             let mut store = ConfigStore {
                 global_config_path: &global_config_path,
                 global_cfg: &mut self.launch.options.global_cfg,
@@ -377,28 +463,36 @@ impl NativeHost {
         }
 
         let global_config_path = self.launch.config.medal_home.join("config.toml");
-        let (mut file_cfg, edit) = {
+        let cfg_snap = self.launch.config.clone();
+        let issues = self.issues.clone();
+        let trimmed_owned = trimmed.to_owned();
+        let (file_cfg, edit, removed_disk, reset_disk) = tokio::task::spawn_blocking(move || {
+            let mut g = None;
+            let mut p = None;
             let store = ConfigStore {
                 global_config_path: &global_config_path,
-                global_cfg: &mut self.launch.options.global_cfg,
-                project_cfg: &mut self.launch.options.project_cfg,
-                startup_issues: &self.issues,
+                global_cfg: &mut g,
+                project_cfg: &mut p,
+                startup_issues: &issues,
             };
-            store.writable_edit(&self.launch.config)?
-        };
-        let (removed_disk, reset_disk) = match file_cfg.approval.as_mut() {
-            Some(approval) => {
-                let removed = approval.providers.remove(trimmed).is_some();
-                let reset = if approval.provider == trimmed {
-                    approval.provider = "human".into();
-                    true
-                } else {
-                    false
-                };
-                (removed, reset)
-            }
-            None => (false, false),
-        };
+            let (mut file_cfg, edit) = store.writable_edit(&cfg_snap)?;
+            let (removed_disk, reset_disk) = match file_cfg.approval.as_mut() {
+                Some(approval) => {
+                    let removed = approval.providers.remove(&trimmed_owned).is_some();
+                    let reset = if approval.provider == trimmed_owned {
+                        approval.provider = "human".into();
+                        true
+                    } else {
+                        false
+                    };
+                    (removed, reset)
+                }
+                None => (false, false),
+            };
+            Ok::<_, CliError>((file_cfg, edit, removed_disk, reset_disk))
+        })
+        .await
+        .map_err(|err| CliError::Config(format!("config edit task failed: {err}")))??;
         if !removed_disk && !reset_disk && !removed_live && !was_active_live {
             return Ok(false);
         }
@@ -414,9 +508,12 @@ impl NativeHost {
             self.launch.config.explicit_cli_approver = None;
             saved
         } else {
-            edit.save_fields(&[("approval", None)], &file_cfg)?
+            tokio::task::spawn_blocking(move || edit.save_fields(&[("approval", None)], &file_cfg))
+                .await
+                .map_err(|err| CliError::Config(format!("config save task failed: {err}")))??
         };
         self.launch.config.approval = next_approval;
+        let global_config_path = self.launch.config.medal_home.join("config.toml");
         let mut store = ConfigStore {
             global_config_path: &global_config_path,
             global_cfg: &mut self.launch.options.global_cfg,
@@ -499,19 +596,36 @@ impl NativeHost {
         }
 
         let global_config_path = self.launch.config.medal_home.join("config.toml");
-        let saved_path = {
+        let cfg_snap = self.launch.config.clone();
+        let issues = self.issues.clone();
+        let model_id_for_save = model_id.clone();
+        let (saved, saved_path) = tokio::task::spawn_blocking(move || {
+            let mut g = None;
+            let mut p = None;
+            let store = ConfigStore {
+                global_config_path: &global_config_path,
+                global_cfg: &mut g,
+                project_cfg: &mut p,
+                startup_issues: &issues,
+            };
+            let saved_path = store.settings_path(&cfg_snap).to_path_buf();
+            let (mut file_cfg, edit) = store.writable_edit(&cfg_snap)?;
+            file_cfg.models.insert(model_id_for_save.clone(), cfg);
+            let saved = edit.save_fields(&[("models", Some(&model_id_for_save))], &file_cfg)?;
+            Ok::<_, CliError>((saved, saved_path))
+        })
+        .await
+        .map_err(|err| CliError::Config(format!("config save task failed: {err}")))??;
+        {
+            let global_config_path = self.launch.config.medal_home.join("config.toml");
             let mut store = ConfigStore {
                 global_config_path: &global_config_path,
                 global_cfg: &mut self.launch.options.global_cfg,
                 project_cfg: &mut self.launch.options.project_cfg,
                 startup_issues: &self.issues,
             };
-            let (mut file_cfg, edit) = store.writable_edit(&self.launch.config)?;
-            file_cfg.models.insert(model_id.clone(), cfg);
-            let saved = edit.save_fields(&[("models", Some(&model_id))], &file_cfg)?;
             store.store_saved(&self.launch.config, saved);
-            store.settings_path(&self.launch.config).to_path_buf()
-        };
+        }
         self.sync_custom_models_into_catalog();
         if self.launch.config.model_id == model_id {
             let _ = medal_app::session::ConfigurationHost::reload_config(self, None).await?;
@@ -545,18 +659,40 @@ impl NativeHost {
         }
 
         let global_config_path = self.launch.config.medal_home.join("config.toml");
-        let mut store = ConfigStore {
-            global_config_path: &global_config_path,
-            global_cfg: &mut self.launch.options.global_cfg,
-            project_cfg: &mut self.launch.options.project_cfg,
-            startup_issues: &self.issues,
-        };
-        let (mut file_cfg, edit) = store.writable_edit(&self.launch.config)?;
-        if file_cfg.models.remove(model_id).is_none() {
+        let cfg_snap = self.launch.config.clone();
+        let issues = self.issues.clone();
+        let model_id_owned = model_id.to_owned();
+        let saved_opt = tokio::task::spawn_blocking(move || {
+            let mut g = None;
+            let mut p = None;
+            let store = ConfigStore {
+                global_config_path: &global_config_path,
+                global_cfg: &mut g,
+                project_cfg: &mut p,
+                startup_issues: &issues,
+            };
+            let (mut file_cfg, edit) = store.writable_edit(&cfg_snap)?;
+            if file_cfg.models.remove(&model_id_owned).is_none() {
+                return Ok::<_, CliError>(None);
+            }
+            let saved = edit.save_fields(&[("models", Some(&model_id_owned))], &file_cfg)?;
+            Ok(Some(saved))
+        })
+        .await
+        .map_err(|err| CliError::Config(format!("config save task failed: {err}")))??;
+        let Some(saved) = saved_opt else {
             return Ok(false);
+        };
+        {
+            let global_config_path = self.launch.config.medal_home.join("config.toml");
+            let mut store = ConfigStore {
+                global_config_path: &global_config_path,
+                global_cfg: &mut self.launch.options.global_cfg,
+                project_cfg: &mut self.launch.options.project_cfg,
+                startup_issues: &self.issues,
+            };
+            store.store_saved(&self.launch.config, saved);
         }
-        let saved = edit.save_fields(&[("models", Some(model_id))], &file_cfg)?;
-        store.store_saved(&self.launch.config, saved);
         self.launch.options.catalog = Some(default_reload_catalog(&self.launch.config));
         self.sync_custom_models_into_catalog();
         if self.launch.config.model_id == model_id {
@@ -590,15 +726,21 @@ impl NativeHost {
         }
 
         let global_config_path = self.launch.config.medal_home.join("config.toml");
-        let mut edits: Vec<(&str, Option<&str>)> = Vec::new();
-        {
-            let mut store = ConfigStore {
-                global_config_path: &global_config_path,
-                global_cfg: &mut self.launch.options.global_cfg,
-                project_cfg: &mut self.launch.options.project_cfg,
-                startup_issues: &self.issues,
+        let cfg_snap = self.launch.config.clone();
+        let issues = self.issues.clone();
+        let reload_cache_ttl = patch.cache_ttl.is_some();
+        let gcp_for_save = global_config_path.clone();
+        let (saved_opt, edit_count) = tokio::task::spawn_blocking(move || {
+            let mut g = None;
+            let mut p = None;
+            let store = ConfigStore {
+                global_config_path: &gcp_for_save,
+                global_cfg: &mut g,
+                project_cfg: &mut p,
+                startup_issues: &issues,
             };
-            let (mut file_cfg, edit) = store.writable_edit(&self.launch.config)?;
+            let (mut file_cfg, edit) = store.writable_edit(&cfg_snap)?;
+            let mut edits: Vec<(&str, Option<&str>)> = Vec::new();
 
             if let Some(ref raw) = patch.provider {
                 let norm = normalize_provider_id(raw);
@@ -626,18 +768,32 @@ impl NativeHost {
             }
 
             if edits.is_empty() {
-                return Ok("No default settings changed.".to_owned());
+                return Ok::<_, CliError>((None, 0));
             }
             let saved = edit.save_fields(&edits, &file_cfg)?;
+            Ok((Some(saved), edits.len()))
+        })
+        .await
+        .map_err(|err| CliError::Config(format!("config save task failed: {err}")))??;
+
+        let Some(saved) = saved_opt else {
+            return Ok("No default settings changed.".to_owned());
+        };
+        {
+            let mut store = ConfigStore {
+                global_config_path: &global_config_path,
+                global_cfg: &mut self.launch.options.global_cfg,
+                project_cfg: &mut self.launch.options.project_cfg,
+                startup_issues: &self.issues,
+            };
             store.store_saved(&self.launch.config, saved);
         }
 
-        if patch.cache_ttl.is_some() {
+        if reload_cache_ttl {
             let _ = medal_app::session::ConfigurationHost::reload_config(self, None).await?;
         }
         Ok(format!(
-            "Saved {} default setting(s) to {}",
-            edits.len(),
+            "Saved {edit_count} default setting(s) to {}",
             self.launch
                 .config
                 .explicit_config_path
@@ -669,6 +825,7 @@ impl NativeHost {
 
     /// Persist runtime guardrails, discovery toggles, `[resume]`, and `[sandbox_policy]` defaults
     /// and hot-reload disk configuration.
+    #[allow(clippy::too_many_lines)]
     pub async fn save_runtime_preferences(
         &mut self,
         patch: RuntimePreferencesPatch,
@@ -686,92 +843,118 @@ impl NativeHost {
         let global_config_path = self.launch.config.medal_home.join("config.toml");
         let prev_global = self.launch.options.global_cfg.clone();
         let prev_project = self.launch.options.project_cfg.clone();
-        let mut edits: Vec<(&str, Option<&str>)> = Vec::new();
-        let (settings_path, prev_bytes) = {
+        let load_project_memory_override = patch.load_project_memory;
+        let cfg_snap = self.launch.config.clone();
+        let issues = self.issues.clone();
+        let gcp_for_save = global_config_path.clone();
+
+        let (saved_opt, edit_count, settings_path, prev_bytes) =
+            tokio::task::spawn_blocking(move || {
+                let mut g = None;
+                let mut p = None;
+                let store = ConfigStore {
+                    global_config_path: &gcp_for_save,
+                    global_cfg: &mut g,
+                    project_cfg: &mut p,
+                    startup_issues: &issues,
+                };
+                let settings_path = store.settings_path(&cfg_snap).to_path_buf();
+                let prev_bytes = std::fs::read(&settings_path).ok();
+                let (mut file_cfg, edit) = store.writable_edit(&cfg_snap)?;
+                let mut edits: Vec<(&str, Option<&str>)> = Vec::new();
+
+                if let Some(v) = patch.load_skills {
+                    file_cfg.load_skills = Some(v);
+                    edits.push(("load_skills", None));
+                }
+                if let Some(v) = patch.load_project_memory {
+                    file_cfg.load_project_memory = Some(v);
+                    edits.push(("load_project_memory", None));
+                }
+                if let Some(v) = patch.strict_read_before_edit {
+                    file_cfg.strict_read_before_edit = Some(v);
+                    edits.push(("strict_read_before_edit", None));
+                }
+                if let Some(v) = patch.synthesize_on_max_steps {
+                    file_cfg.synthesize_on_max_steps = Some(v);
+                    edits.push(("synthesize_on_max_steps", None));
+                }
+                if let Some(v) = patch.max_tokens {
+                    file_cfg.max_tokens = v;
+                    edits.push(("max_tokens", None));
+                }
+                if let Some(v) = patch.max_turn_steps {
+                    file_cfg.max_turn_steps = v.filter(|&n| n > 0);
+                    edits.push(("max_turn_steps", None));
+                }
+                if let Some(v) = patch.max_subagent_steps {
+                    file_cfg.max_subagent_steps = v.filter(|&n| n > 0);
+                    edits.push(("max_subagent_steps", None));
+                }
+                if let Some(v) = patch.max_provider_retries {
+                    file_cfg.max_provider_retries = Some(v);
+                    edits.push(("max_provider_retries", None));
+                }
+                if let Some(v) = patch.subagent_timeout_secs {
+                    file_cfg.subagent_timeout_secs = v;
+                    edits.push(("subagent_timeout_secs", None));
+                }
+                if let Some(v) = patch.resume {
+                    file_cfg.resume = Some(v);
+                    edits.push(("resume", None));
+                }
+                if let Some(v) = patch.sandbox_policy {
+                    file_cfg.sandbox_policy = Some(v);
+                    edits.push(("sandbox_policy", None));
+                }
+
+                if edits.is_empty() {
+                    return Ok::<_, CliError>((None, 0, settings_path, prev_bytes));
+                }
+                let saved = edit.save_fields(&edits, &file_cfg)?;
+                Ok((Some(saved), edits.len(), settings_path, prev_bytes))
+            })
+            .await
+            .map_err(|err| CliError::Config(format!("config save task failed: {err}")))??;
+
+        let Some(saved) = saved_opt else {
+            return Ok("No runtime preferences changed.".to_owned());
+        };
+        {
             let mut store = ConfigStore {
                 global_config_path: &global_config_path,
                 global_cfg: &mut self.launch.options.global_cfg,
                 project_cfg: &mut self.launch.options.project_cfg,
                 startup_issues: &self.issues,
             };
-            let settings_path = store.settings_path(&self.launch.config).to_path_buf();
-            let prev_bytes = std::fs::read(&settings_path).ok();
-            let (mut file_cfg, edit) = store.writable_edit(&self.launch.config)?;
-
-            if let Some(v) = patch.load_skills {
-                file_cfg.load_skills = Some(v);
-                edits.push(("load_skills", None));
-            }
-            if let Some(v) = patch.load_project_memory {
-                file_cfg.load_project_memory = Some(v);
-                edits.push(("load_project_memory", None));
-            }
-            if let Some(v) = patch.strict_read_before_edit {
-                file_cfg.strict_read_before_edit = Some(v);
-                edits.push(("strict_read_before_edit", None));
-            }
-            if let Some(v) = patch.synthesize_on_max_steps {
-                file_cfg.synthesize_on_max_steps = Some(v);
-                edits.push(("synthesize_on_max_steps", None));
-            }
-            if let Some(v) = patch.max_tokens {
-                file_cfg.max_tokens = v;
-                edits.push(("max_tokens", None));
-            }
-            if let Some(v) = patch.max_turn_steps {
-                file_cfg.max_turn_steps = v.filter(|&n| n > 0);
-                edits.push(("max_turn_steps", None));
-            }
-            if let Some(v) = patch.max_subagent_steps {
-                file_cfg.max_subagent_steps = v.filter(|&n| n > 0);
-                edits.push(("max_subagent_steps", None));
-            }
-            if let Some(v) = patch.max_provider_retries {
-                file_cfg.max_provider_retries = Some(v);
-                edits.push(("max_provider_retries", None));
-            }
-            if let Some(v) = patch.subagent_timeout_secs {
-                file_cfg.subagent_timeout_secs = v;
-                edits.push(("subagent_timeout_secs", None));
-            }
-            if let Some(v) = patch.resume {
-                file_cfg.resume = Some(v);
-                edits.push(("resume", None));
-            }
-            if let Some(v) = patch.sandbox_policy {
-                file_cfg.sandbox_policy = Some(v);
-                edits.push(("sandbox_policy", None));
-            }
-
-            if edits.is_empty() {
-                return Ok("No runtime preferences changed.".to_owned());
-            }
-            let saved = edit.save_fields(&edits, &file_cfg)?;
             store.store_saved(&self.launch.config, saved);
-            (settings_path, prev_bytes)
-        };
+        }
 
         let prev_load_memory = self.launch.config.load_project_memory;
-        if let Some(enabled) = patch.load_project_memory {
+        if let Some(enabled) = load_project_memory_override {
             self.launch.config.load_project_memory = enabled;
         }
         if let Err(err) = medal_app::session::ConfigurationHost::reload_config(self, None).await {
             self.launch.config.load_project_memory = prev_load_memory;
             self.launch.options.global_cfg = prev_global;
             self.launch.options.project_cfg = prev_project;
-            match prev_bytes {
-                Some(bytes) => {
-                    let _ = std::fs::write(&settings_path, bytes);
+            let rollback_path = settings_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(rb_err) =
+                    rollback_config_file_atomic(&rollback_path, prev_bytes.as_deref())
+                {
+                    tracing::warn!(
+                        path = %rollback_path.display(),
+                        error = %rb_err,
+                        "failed to atomically roll back config file after reload error"
+                    );
                 }
-                None => {
-                    let _ = std::fs::remove_file(&settings_path);
-                }
-            }
+            })
+            .await;
             return Err(err);
         }
         Ok(format!(
-            "Saved {} runtime preference(s) and reloaded configuration.",
-            edits.len()
+            "Saved {edit_count} runtime preference(s) and reloaded configuration."
         ))
     }
 
@@ -1001,7 +1184,11 @@ impl SessionHost for NativeHost {
         if self.launch.config.policy_mode == medal_protocol::PolicyMode::Yolo {
             self.yolo_confirmed = true;
         }
-        self.warnings.extend(result.warnings);
+        for warn in result.warnings {
+            if !self.warnings.contains(&warn) {
+                self.warnings.push(warn);
+            }
+        }
         Ok(())
     }
     async fn close(&self) {
@@ -1283,4 +1470,27 @@ fn validate_sandbox_policy_paths(
         }
     }
     Ok(())
+}
+
+fn rollback_config_file_atomic(path: &Path, prev_bytes: Option<&[u8]>) -> std::io::Result<()> {
+    match prev_bytes {
+        Some(bytes) => {
+            let parent = path
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".config.toml.rollback.")
+                .tempfile_in(parent)?;
+            tmp.write_all(bytes)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(path).map_err(|err| err.error)?;
+            Ok(())
+        }
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
 }
