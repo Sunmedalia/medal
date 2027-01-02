@@ -102,9 +102,23 @@ pub async fn reload_from_disk(
     request: ReloadRequest<'_>,
     build_catalog: impl FnOnce(&ResolvedConfig, &AuthStore) -> ModelCatalog,
 ) -> Result<ReloadedState, CliError> {
+    let live = wired.handle.ordered_runtime_state().await?;
+    // A lost model/credential acknowledgement can leave the host pointing at a
+    // replaced (possibly revoked) provider. Resolve the actor's target from disk.
+    let replaced = wired.provider_was_replaced(&live);
+    let target = if replaced {
+        Some(wired.handle.branch_state().await?)
+    } else {
+        None
+    };
+    let request = ReloadRequest {
+        live_policy_mode: live.policy_mode,
+        live_thinking: &live.thinking,
+        ..request
+    };
     let disk = load_disk_inputs(cfg, &request)?;
     let (next_cfg, baseline_mode, baseline_thinking, trust_changed) =
-        build_candidate_config(cfg, catalog_base, &disk, &request)?;
+        build_candidate_config(cfg, catalog_base, &disk, &request, target.as_ref())?;
 
     let candidate_catalog = build_catalog(&next_cfg, &disk.auth);
     let candidate_opts = SessionWiringOptions {
@@ -115,9 +129,14 @@ pub async fn reload_from_disk(
         global_cfg: disk.glob.clone(),
         project_cfg: disk.next_proj.clone(),
     };
-    let provider_update = select_provider_update(request.provider_policy);
-    let change =
-        RuntimeChange::new(next_cfg, ChangeKind::Reload, provider_update).with_prompt_refresh();
+    let provider_update = if replaced {
+        ProviderUpdate::AllowPlaceholder
+    } else {
+        select_provider_update(request.provider_policy)
+    };
+    let change = RuntimeChange::new(next_cfg, ChangeKind::Reload, provider_update)
+        .with_prompt_refresh()
+        .recover_from_disk(live.revision);
     let applied = Box::pin(change.apply(wired, cfg, &candidate_opts)).await?;
 
     persist_project_trust(cfg, &disk.trust_write);
@@ -163,17 +182,23 @@ pub async fn apply_context_refresh(
     next: ResolvedConfig,
     opts: &SessionWiringOptions,
 ) -> Result<ContextRefreshReport, CliError> {
+    let live = wired.checked_runtime()?;
+    let mut next = next;
+    next.policy_mode = live.policy_mode;
+    next.thinking = live.thinking;
     let memory_files = next.memory_files.len();
     let skills = next.skills.len();
     if next.skills == current.skills {
-        wired
+        let receipt = wired
             .handle
-            .update_system_prompt(next.system_prompt.clone())
+            .update_system_prompt_checked(next.system_prompt.clone(), Some(live.revision))
             .await?;
+        wired.acknowledge_adapters(receipt.revision);
         *current = next;
     } else {
         let change = RuntimeChange::new(next, ChangeKind::RestoreBranch, ProviderUpdate::Keep)
-            .with_prompt_refresh();
+            .with_prompt_refresh()
+            .at_revision(live.revision);
         Box::pin(change.apply(wired, current, opts)).await?;
     }
     Ok(ContextRefreshReport {
@@ -277,6 +302,7 @@ fn build_candidate_config(
     catalog_base: &ModelCatalog,
     disk: &DiskInputs,
     request: &ReloadRequest<'_>,
+    target: Option<&medal_core::BranchState>,
 ) -> Result<(ResolvedConfig, PolicyMode, ThinkingConfig, bool), CliError> {
     let mut current = cfg.clone();
     current.policy_mode = request.live_policy_mode;
@@ -289,8 +315,12 @@ fn build_candidate_config(
         disk.glob.as_ref(),
         disk.next_proj.as_ref(),
         catalog_base,
-        Some(&current.catalog_entry.provider_id),
-        &current.catalog_entry.model_id,
+        target.map_or(Some(current.catalog_entry.provider_id.as_str()), |t| {
+            t.provider.as_deref()
+        }),
+        target.map_or(current.catalog_entry.model_id.as_str(), |t| {
+            t.model.as_str()
+        }),
         current.thinking.effort,
         &disk.auth,
         |k| std::env::var(k).ok(),

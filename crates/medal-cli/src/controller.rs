@@ -589,7 +589,8 @@ impl SessionController {
         target: PolicyMode,
         renderer: &mut S,
     ) -> Result<(), CliError> {
-        for event in Box::pin(self.commit_policy_mode(target, None)).await? {
+        let revision = self.wired.sync_live_settings(&mut self.cfg).await?;
+        for event in Box::pin(self.commit_policy_mode(target, None, revision)).await? {
             renderer.render_event(&event)?;
         }
         Ok(())
@@ -599,7 +600,9 @@ impl SessionController {
         &mut self,
         target: PolicyMode,
         write: Option<medal_core::RuntimeWrite>,
+        revision: medal_core::RuntimeRevision,
     ) -> Result<Vec<medal_protocol::AgentEvent>, CliError> {
+        self.policy_mode = self.cfg.policy_mode;
         let previous = self.policy_mode;
         if let medal_app::settings::PolicyChange::Reconfigure {
             sandbox_enabled,
@@ -614,7 +617,8 @@ impl SessionController {
             next.policy_mode = target;
             next.sandbox_enabled = sandbox_enabled;
             let mut change =
-                RuntimeChange::new(next, medal_app::ChangeKind::Reload, ProviderUpdate::Keep);
+                RuntimeChange::new(next, medal_app::ChangeKind::Reload, ProviderUpdate::Keep)
+                    .at_revision(revision);
             if let Some(write) = write {
                 change = change.with_write(write);
             }
@@ -632,13 +636,14 @@ impl SessionController {
             });
             return Ok(events);
         }
-        let event = medal_app::settings::apply_policy_mode_with_write(
+        let event = medal_app::settings::apply_policy_mode_checked(
             &self.wired.handle,
             target,
             &mut self.cfg.policy_mode,
             &mut self.policy_mode,
             &mut self.previous_non_plan_mode,
             write,
+            Some(revision),
         )
         .await?;
         Ok(vec![event])
@@ -650,8 +655,16 @@ impl SessionController {
         thinking: ThinkingConfig,
         renderer: &mut S,
     ) -> Result<(), CliError> {
-        let event =
-            medal_app::apply_thinking(&self.wired.handle, thinking, &mut self.cfg.thinking).await?;
+        let revision = self.wired.sync_live_settings(&mut self.cfg).await?;
+        self.policy_mode = self.cfg.policy_mode;
+        let event = medal_app::settings::apply_thinking_checked(
+            &self.wired.handle,
+            thinking,
+            &mut self.cfg.thinking,
+            None,
+            Some(revision),
+        )
+        .await?;
         renderer.render_event(&event)
     }
 

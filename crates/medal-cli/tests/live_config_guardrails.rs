@@ -1243,3 +1243,130 @@ async fn staged_setting_detects_a_config_edit_after_validation() -> TestResult {
     ctrl.wired.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn lost_mode_ack_does_not_undo_plan_on_unrelated_save() -> TestResult {
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
+    let mut sink = TerminalRenderer::new(Vec::new(), Theme::new(false), None);
+    let handle = ctrl.wired.handle.clone();
+    let mut request = Box::pin(ctrl.apply_and_save_setting("policy_mode", "plan", &mut sink));
+    assert!(futures::poll!(&mut request).is_pending());
+    handle.ordered_runtime_state().await?;
+    assert!(futures::poll!(&mut request).is_pending());
+    // The query is a FIFO barrier. Drop the caller before it consumes the receipt.
+    assert_eq!(handle.policy_mode().await?, PolicyMode::Plan);
+    drop(request);
+    ctrl.apply_and_save_setting("max_tokens", "1024", &mut sink)
+        .await?;
+    assert_eq!(handle.policy_mode().await?, PolicyMode::Plan);
+    assert_eq!(ctrl.policy_mode, PolicyMode::Plan);
+    assert_eq!(ctrl.cfg.policy_mode, PolicyMode::Plan);
+    let saved = load_toml_file(&root.path().join("config.toml"))?.ok_or("missing config")?;
+    assert_eq!(saved.policy_mode.as_deref(), Some("plan"));
+    assert_eq!(saved.max_tokens, Some(1024));
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_reconfigure_ack_activates_editor_protection_and_requires_recovery() -> TestResult {
+    let root = tempdir()?;
+    let path = root.path().join("config.toml");
+    fs::write(&path, "strict_read_before_edit = false\n")?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
+    let handle = ctrl.wired.handle.clone();
+    let tracker = ctrl.wired.file_tracker();
+    fs::write(
+        &path,
+        "strict_read_before_edit = true\npolicy_mode = \"plan\"\n",
+    )?;
+    let mut next = ctrl.cfg.clone();
+    next.strict_read_before_edit = true;
+    next.policy_mode = PolicyMode::Plan;
+    let mut request = Box::pin(ctrl.reconfigure_live(next));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            assert!(futures::poll!(&mut request).is_pending());
+            if handle.policy_mode().await? == PolicyMode::Plan {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    drop(request);
+    assert!(tracker.require_read_before_edit());
+    assert!(ctrl.reconfigure_live(ctrl.cfg.clone()).await.is_err());
+    assert!(tracker.require_read_before_edit());
+    ctrl.reload_from_disk(None).await?;
+    assert!(ctrl.cfg.strict_read_before_edit);
+    assert_eq!(ctrl.cfg.policy_mode, PolicyMode::Plan);
+    ctrl.reconfigure_live(ctrl.cfg.clone()).await?;
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_candidate_cannot_replace_an_acknowledged_update_or_run_its_write() -> TestResult {
+    use medal_bootstrap::wiring::{ProviderUpdate, RuntimeChange, SessionWiringOptions};
+
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox"]).await?;
+    let old = ctrl.wired.checked_runtime()?;
+    let (started, mut called) = tokio::sync::oneshot::channel();
+    let write = medal_core::RuntimeWrite::new(move || {
+        started.send(()).unwrap();
+        Ok(|| Ok(()))
+    });
+    let stale = RuntimeChange::new(
+        ctrl.cfg.clone(),
+        medal_app::ChangeKind::Reload,
+        ProviderUpdate::Keep,
+    )
+    .at_revision(old.revision)
+    .with_write(write);
+    let mut next = ctrl.cfg.clone();
+    next.strict_read_before_edit = !next.strict_read_before_edit;
+    ctrl.reconfigure_live(next).await?;
+    let committed = ctrl.wired.checked_runtime()?;
+    let err = stale
+        .apply(
+            &mut ctrl.wired,
+            &mut ctrl.cfg,
+            &SessionWiringOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("stale runtime revision"));
+    assert_eq!(ctrl.wired.checked_runtime()?.revision, committed.revision);
+    assert_eq!(
+        ctrl.wired.file_tracker().require_read_before_edit(),
+        ctrl.cfg.strict_read_before_edit
+    );
+    assert_eq!(
+        called.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
+    ctrl.wired.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn selecting_a_model_preserves_an_independent_live_mode_change() -> TestResult {
+    let root = tempdir()?;
+    let mut ctrl = controller(root.path(), &["--no-sandbox", "--ephemeral"]).await?;
+    let mut sink = TerminalRenderer::new(Vec::new(), Theme::new(false), None);
+    ctrl.wired
+        .handle
+        .apply_setting(medal_core::LiveSetting::PolicyMode(PolicyMode::Plan))
+        .await?;
+    ctrl.switch_model_interactive("gpt-6.3-astra", &mut sink)
+        .await?;
+    assert_eq!(ctrl.wired.handle.policy_mode().await?, PolicyMode::Plan);
+    assert_eq!(ctrl.cfg.policy_mode, PolicyMode::Plan);
+    assert_eq!(ctrl.policy_mode, PolicyMode::Plan);
+    ctrl.wired.shutdown().await;
+    Ok(())
+}

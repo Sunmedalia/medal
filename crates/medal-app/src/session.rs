@@ -220,6 +220,10 @@ impl<H: SessionHost> AppSession<H> {
     pub fn handle(&self) -> &SessionHandle {
         self.host.handle()
     }
+    /// Latest committed runtime, including changes whose caller dropped its reply.
+    pub fn runtime_state(&self) -> medal_core::RuntimeState {
+        self.handle().runtime_state()
+    }
     pub fn events(&mut self) -> &mut mpsc::Receiver<AgentEvent> {
         self.host.events()
     }

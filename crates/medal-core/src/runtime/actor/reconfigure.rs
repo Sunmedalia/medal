@@ -244,7 +244,9 @@ impl SessionActor {
         spec: ModelSwitchSpec,
     ) -> Result<(), CoreError> {
         let prepared = self.prepare_switch_model(spec)?;
-        self.commit_prepared_update(prepared, None).await.map(drop)
+        self.commit_prepared_update(prepared, None, None)
+            .await
+            .map(drop)
     }
 
     pub(super) async fn handle_reconfigure(
@@ -253,11 +255,12 @@ impl SessionActor {
         delivery: ReconfigureEvents,
         system_prompt: Option<String>,
         write: Option<crate::RuntimeWrite>,
+        guard: Option<crate::RuntimeGuard>,
     ) -> Result<Vec<AgentEvent>, CoreError> {
         let prepared = self
             .prepare_reconfigure(spec, delivery, system_prompt)
             .await?;
-        self.commit_prepared_update(prepared, write).await
+        self.commit_prepared_update(prepared, write, guard).await
     }
 
     // -------------------------------------------------------------------------
@@ -395,6 +398,7 @@ impl SessionActor {
         &mut self,
         prepared: PreparedUpdate,
         write: Option<crate::RuntimeWrite>,
+        guard: Option<crate::RuntimeGuard>,
     ) -> Result<Vec<AgentEvent>, CoreError> {
         // 先预留全部通知容量，避免已写入审计却因前端等待确认而背压死锁。
         let tx = self.event_tx.clone();
@@ -410,8 +414,18 @@ impl SessionActor {
         })
         .await?;
         // Phase 3: Apply。不可失败的内存提交与通知发送。
+        let provider = match &prepared.payload {
+            PreparedPayload::SwitchModel(spec) => &spec.provider,
+            PreparedPayload::Reconfigure { spec, .. } => &spec.provider,
+        };
+        let change = if Arc::ptr_eq(&self.deps.provider, provider) {
+            super::RuntimeChange::Adapters
+        } else {
+            super::RuntimeChange::Provider
+        };
         self.apply_prepared_payload(prepared.provider_id, prepared.payload)
             .await;
+        self.publish_runtime(change, guard).await;
         Ok(publish_events(permits, prepared.events, prepared.delivery))
     }
 

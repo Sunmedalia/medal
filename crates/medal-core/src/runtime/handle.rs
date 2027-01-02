@@ -8,7 +8,7 @@ use medal_protocol::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::error::CoreError;
+use crate::{CoreError, RuntimeCommit, RuntimeGuard, RuntimeRevision, RuntimeState};
 
 use super::config::{
     BranchState, ModelSwitchSpec, RuntimeReconfigSpec, SessionSnapshot, SessionStatus,
@@ -19,6 +19,7 @@ use super::config::{
 #[derive(Clone)]
 pub struct SessionHandle {
     pub(super) session_id: SessionId,
+    pub(super) runtime: tokio::sync::watch::Receiver<RuntimeState>,
     pub(super) cmd_tx: mpsc::Sender<ActorMessage>,
 }
 
@@ -65,7 +66,8 @@ pub(super) enum ActorMessage {
     SetReviewer {
         router: Option<crate::approval::ApprovalRouter>,
         write: Option<crate::RuntimeWrite>,
-        reply: Reply<()>,
+        expected: Option<RuntimeRevision>,
+        reply: Reply<RuntimeCommit<()>>,
     },
     Fork {
         target: EntryId,
@@ -88,7 +90,8 @@ pub(super) enum ActorMessage {
     ApplySetting {
         setting: LiveSetting,
         write: Option<crate::RuntimeWrite>,
-        reply: oneshot::Sender<Result<AgentEvent, CoreError>>,
+        expected: Option<RuntimeRevision>,
+        reply: Reply<RuntimeCommit<AgentEvent>>,
     },
     Command(Command),
     Cancel(std::time::Instant),
@@ -101,11 +104,13 @@ pub(super) enum ActorMessage {
         delivery: ReconfigureEvents,
         system_prompt: Option<String>,
         write: Option<crate::RuntimeWrite>,
-        reply: oneshot::Sender<Result<Vec<AgentEvent>, CoreError>>,
+        guard: Option<RuntimeGuard>,
+        reply: Reply<RuntimeCommit<Vec<AgentEvent>>>,
     },
     UpdateSystemPrompt {
         system_prompt: String,
-        reply: oneshot::Sender<Result<(), CoreError>>,
+        expected: Option<RuntimeRevision>,
+        reply: Reply<RuntimeCommit<()>>,
     },
     RewindPoints {
         reply: Reply<Vec<crate::RewindPoint>>,
@@ -113,8 +118,8 @@ pub(super) enum ActorMessage {
     BranchState {
         reply: Reply<BranchState>,
     },
-    PolicyMode {
-        reply: Reply<PolicyMode>,
+    RuntimeState {
+        reply: Reply<RuntimeState>,
     },
     ToolPolicy {
         reply: Reply<SessionToolPolicy>,
@@ -149,6 +154,11 @@ impl fmt::Debug for SessionHandle {
 }
 
 impl SessionHandle {
+    /// Last published runtime state. The actor rechecks a submitted revision at admission.
+    pub fn runtime_state(&self) -> RuntimeState {
+        self.runtime.borrow().clone()
+    }
+
     /// Read only turn boundaries and successful call identities.
     pub async fn tool_history(&self) -> Result<crate::snapshots::ToolHistory, CoreError> {
         self.request(|reply| ActorMessage::ToolHistory {
@@ -216,9 +226,21 @@ impl SessionHandle {
         router: Option<crate::approval::ApprovalRouter>,
         write: Option<crate::RuntimeWrite>,
     ) -> Result<(), CoreError> {
+        self.set_reviewer_checked(router, write, None).await?;
+        Ok(())
+    }
+
+    /// Optionally require a matching actor revision before any side effects.
+    pub async fn set_reviewer_checked(
+        &self,
+        router: Option<crate::approval::ApprovalRouter>,
+        write: Option<crate::RuntimeWrite>,
+        expected: Option<RuntimeRevision>,
+    ) -> Result<RuntimeCommit<()>, CoreError> {
         self.request(|reply| ActorMessage::SetReviewer {
             router,
             write,
+            expected,
             reply,
         })
         .await
@@ -274,9 +296,23 @@ impl SessionHandle {
         setting: LiveSetting,
         write: Option<crate::RuntimeWrite>,
     ) -> Result<AgentEvent, CoreError> {
+        Ok(self
+            .apply_setting_checked(setting, write, None)
+            .await?
+            .value)
+    }
+
+    /// Optionally require a matching actor revision before any side effects.
+    pub async fn apply_setting_checked(
+        &self,
+        setting: LiveSetting,
+        write: Option<crate::RuntimeWrite>,
+        expected: Option<RuntimeRevision>,
+    ) -> Result<RuntimeCommit<AgentEvent>, CoreError> {
         self.request(|reply| ActorMessage::ApplySetting {
             setting,
             write,
+            expected,
             reply,
         })
         .await
@@ -471,11 +507,27 @@ impl SessionHandle {
         system_prompt: Option<String>,
         write: Option<crate::RuntimeWrite>,
     ) -> Result<Vec<AgentEvent>, CoreError> {
+        Ok(self
+            .apply_runtime_update_checked(spec, delivery, system_prompt, write, None)
+            .await?
+            .value)
+    }
+
+    /// Optionally require a matching actor revision before any side effects.
+    pub async fn apply_runtime_update_checked(
+        &self,
+        spec: RuntimeReconfigSpec,
+        delivery: ReconfigureEvents,
+        system_prompt: Option<String>,
+        write: Option<crate::RuntimeWrite>,
+        guard: Option<RuntimeGuard>,
+    ) -> Result<RuntimeCommit<Vec<AgentEvent>>, CoreError> {
         self.request(|reply| ActorMessage::Reconfigure {
             spec: Box::new(spec),
             delivery,
             system_prompt,
             write,
+            guard,
             reply,
         })
         .await
@@ -483,20 +535,23 @@ impl SessionHandle {
 
     /// 在空闲时热更新当前会话的系统提示词（用于 `/memory reload` 或 `/settings load_project_memory` 立即生效）。
     pub async fn update_system_prompt(&self, system_prompt: String) -> Result<(), CoreError> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(ActorMessage::UpdateSystemPrompt {
-                system_prompt,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| CoreError::Config {
-                message: "session runtime channel is closed".to_owned(),
-            })?;
-        rx.await.map_err(|_| CoreError::Config {
-            message: "session runtime terminated before acknowledging system prompt update"
-                .to_owned(),
-        })?
+        self.update_system_prompt_checked(system_prompt, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Optionally require a matching actor revision before any side effects.
+    pub async fn update_system_prompt_checked(
+        &self,
+        system_prompt: String,
+        expected: Option<RuntimeRevision>,
+    ) -> Result<RuntimeCommit<()>, CoreError> {
+        self.request(|reply| ActorMessage::UpdateSystemPrompt {
+            system_prompt,
+            expected,
+            reply,
+        })
+        .await
     }
 
     /// Read the current branch settings and todos without estimating context or building rewind points.
@@ -507,7 +562,12 @@ impl SessionHandle {
 
     /// Read the effective mode without cloning tools or session grants.
     pub async fn policy_mode(&self) -> Result<PolicyMode, CoreError> {
-        self.request(|reply| ActorMessage::PolicyMode { reply })
+        Ok(self.ordered_runtime_state().await?.policy_mode)
+    }
+
+    /// Read committed settings in FIFO order after all previously enqueued commands.
+    pub async fn ordered_runtime_state(&self) -> Result<RuntimeState, CoreError> {
+        self.request(|reply| ActorMessage::RuntimeState { reply })
             .await
     }
 

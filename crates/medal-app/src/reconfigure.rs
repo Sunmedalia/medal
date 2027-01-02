@@ -67,6 +67,22 @@ impl RuntimeServices {
         system_prompt: Option<String>,
         write: Option<medal_core::RuntimeWrite>,
     ) -> Result<Vec<AgentEvent>, CoreError> {
+        Ok(self
+            .apply_checked(handle, cfg, kind, system_prompt, write, None)
+            .await?
+            .value)
+    }
+
+    /// Commit against the revision used to prepare the adapters.
+    pub async fn apply_checked(
+        self,
+        handle: &SessionHandle,
+        cfg: &RuntimeConfig,
+        kind: ChangeKind,
+        system_prompt: Option<String>,
+        write: Option<medal_core::RuntimeWrite>,
+        guard: Option<medal_core::RuntimeGuard>,
+    ) -> Result<medal_core::RuntimeCommit<Vec<AgentEvent>>, CoreError> {
         let Self {
             provider,
             compactor,
@@ -87,7 +103,7 @@ impl RuntimeServices {
             ChangeKind::Reload | ChangeKind::RestoreBranch => medal_core::ReconfigureEvents::Stream,
         };
         handle
-            .apply_runtime_update_with_write(spec, delivery, system_prompt, write)
+            .apply_runtime_update_checked(spec, delivery, system_prompt, write, guard)
             .await
     }
 }

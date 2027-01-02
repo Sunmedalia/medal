@@ -28,6 +28,12 @@ use super::turn::TurnRunner;
 mod reconfigure;
 mod status;
 
+enum RuntimeChange {
+    Live,
+    Adapters,
+    Provider,
+}
+
 enum ActiveTask {
     Turn(ActiveTurn),
     Compaction(ActiveCompaction),
@@ -57,6 +63,7 @@ struct ActiveCompaction {
 }
 
 pub(super) struct SessionActor {
+    pub(super) runtime: watch::Sender<crate::RuntimeState>,
     pub(super) config: RuntimeConfig,
     pub(super) deps: RuntimeDeps,
     pub(super) journal: SessionJournal,
@@ -110,11 +117,17 @@ impl SessionActor {
             None
         };
         let initial_policy_mode = deps.policy.mode();
+        let (runtime, _) = watch::channel(crate::RuntimeState::new(
+            journal.session_id,
+            initial_policy_mode,
+            config.projection.thinking.clone(),
+        ));
         let policy = Arc::new(RwLock::new(deps.policy.clone()));
         let (policy_revision_tx, _policy_revision_rx) = watch::channel(0_u64);
         let thinking = Arc::new(RwLock::new(config.projection.thinking.clone()));
         let hooks = Arc::new(deps.hooks.clone());
         Self {
+            runtime,
             config,
             deps,
             journal,
@@ -268,6 +281,48 @@ impl SessionActor {
         None
     }
 
+    fn admit<T>(
+        &self,
+        reply: Reply<T>,
+        expected: Option<crate::RuntimeRevision>,
+    ) -> Option<Reply<T>> {
+        if reply.is_closed() {
+            return None;
+        }
+        if let Some(revision) = expected
+            && let Err(err) = revision.check(self.runtime.borrow().revision)
+        {
+            let _ = reply.send(Err(err));
+            return None;
+        }
+        Some(reply)
+    }
+
+    async fn publish_runtime(&self, change: RuntimeChange, guard: Option<crate::RuntimeGuard>) {
+        let mode = self.policy.read().await.mode();
+        if let Some(activate) = guard.and_then(|guard| guard.activate) {
+            activate();
+        }
+        self.runtime.send_modify(|state| {
+            state.revision.generation += 1;
+            if matches!(change, RuntimeChange::Provider) {
+                state.provider_generation = state.revision.generation;
+            }
+            if !matches!(change, RuntimeChange::Live) {
+                state.adapters = state.revision;
+            }
+            state.policy_mode = mode;
+            state.thinking.clone_from(&self.config.projection.thinking);
+        });
+    }
+
+    fn receipt<T>(&self, value: T) -> crate::RuntimeCommit<T> {
+        crate::RuntimeCommit {
+            revision: self.runtime.borrow().revision,
+            value,
+        }
+    }
+
     async fn dispatch_control(&mut self, msg: ActorMessage) {
         match msg {
             ActorMessage::Fork { target, reply } => {
@@ -280,10 +335,12 @@ impl SessionActor {
             ActorMessage::SetReviewer {
                 router,
                 write,
+                expected,
                 reply,
             } => {
-                if !reply.is_closed() {
-                    let _ = reply.send(self.set_reviewer(router, write).await);
+                if let Some(reply) = self.admit(reply, expected) {
+                    let result = self.set_reviewer(router, write).await;
+                    let _ = reply.send(result.map(|value| self.receipt(value)));
                 }
             }
             ActorMessage::ClearApprovals { reply } => {
@@ -304,10 +361,12 @@ impl SessionActor {
             ActorMessage::ApplySetting {
                 setting,
                 write,
+                expected,
                 reply,
             } => {
-                if !reply.is_closed() {
-                    let _ = reply.send(self.apply_setting(setting, write).await);
+                if let Some(reply) = self.admit(reply, expected) {
+                    let result = self.apply_setting(setting, write).await;
+                    let _ = reply.send(result.map(|value| self.receipt(value)));
                 }
             }
             ActorMessage::SwitchModel { spec, reply } => {
@@ -320,22 +379,24 @@ impl SessionActor {
                 delivery,
                 system_prompt,
                 write,
+                guard,
                 reply,
             } => {
-                // A queued candidate can be abandoned up to the start of the commit.
-                if !reply.is_closed() {
-                    let _ = reply.send(
-                        self.handle_reconfigure(*spec, delivery, system_prompt, write)
-                            .await,
-                    );
+                if let Some(reply) = self.admit(reply, guard.as_ref().map(|guard| guard.expected)) {
+                    let result = self
+                        .handle_reconfigure(*spec, delivery, system_prompt, write, guard)
+                        .await;
+                    let _ = reply.send(result.map(|value| self.receipt(value)));
                 }
             }
             ActorMessage::UpdateSystemPrompt {
                 system_prompt,
+                expected,
                 reply,
             } => {
-                if !reply.is_closed() {
-                    let _ = reply.send(self.handle_update_system_prompt(system_prompt).await);
+                if let Some(reply) = self.admit(reply, expected) {
+                    let result = self.handle_update_system_prompt(system_prompt).await;
+                    let _ = reply.send(result.map(|value| self.receipt(value)));
                 }
             }
             query => self.dispatch_query(query).await,
@@ -355,8 +416,8 @@ impl SessionActor {
             ActorMessage::BranchState { reply } => {
                 let _ = reply.send(Ok(self.branch_state().await));
             }
-            ActorMessage::PolicyMode { reply } => {
-                let _ = reply.send(Ok(self.policy.read().await.mode()));
+            ActorMessage::RuntimeState { reply } => {
+                let _ = reply.send(Ok(self.runtime.borrow().clone()));
             }
             ActorMessage::ToolPolicy { reply } => {
                 let _ = reply.send(Ok(self.tool_policy().await));

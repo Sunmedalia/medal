@@ -42,6 +42,9 @@ impl SessionActor {
         super::super::persistence::persist(write, async { Ok(()) }).await?;
         policy.clear_session_approvals();
         self.approvals.router = router;
+        drop(policy);
+        self.publish_runtime(super::RuntimeChange::Adapters, None)
+            .await;
         Ok(())
     }
 
@@ -228,6 +231,7 @@ impl SessionActor {
         .await?;
         self.apply_prepared_setting(prepared.defer, prepared.target)
             .await;
+        self.publish_runtime(super::RuntimeChange::Live, None).await;
         Ok(prepared.event)
     }
 
@@ -265,6 +269,8 @@ impl SessionActor {
             });
         }
         self.install_system_prompt(system_prompt);
+        self.publish_runtime(super::RuntimeChange::Adapters, None)
+            .await;
         self.invalidate_usage_anchor().await;
         Ok(())
     }

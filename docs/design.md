@@ -48,7 +48,7 @@ The CLI and native client consult `medal_app::settings::PolicyConstraints` befor
 changing modes. Transitions into or out of YOLO replace the sandbox, policy and default
 system prompt together. `medal_bootstrap::wiring::RuntimeChange` stages candidate
 skills, adapters and prompts in isolation and publishes them only after Core accepts
-the update via `SessionHandle::apply_runtime_update`. Inside Core, runtime updates and
+the update via `SessionHandle::apply_runtime_update_checked`. Inside Core, runtime updates and
 live setting changes execute in three explicit phases (`Prepare → Persist → Apply`):
 read-only validation and audit planning run first, event reservation and journal writes
 run before any in-memory mutation, and state installation is infallible. Queued
@@ -80,9 +80,24 @@ update on acknowledgement. This does not guarantee atomic recovery across a proc
 crash. Project trust and active model defaults remain best-effort follow-up writes.
 
 Dropping a queued request skips its write. Once admitted, the actor finishes the commit.
-Await changes to completion, or reload the host before relying on its cached state after
-losing an acknowledgement. Save settings between turns. Live-only mode and thinking
-changes can still defer their audit until the turn ends.
+The actor activates the editor's read-before-edit rule with the new tools before
+publishing the revision or events. Save settings between turns. Live-only mode and
+thinking changes can still defer their audit until the turn ends.
+
+`AppSession::runtime_state()` reads the latest committed snapshot without consuming
+events. Use `handle().ordered_runtime_state().await` to include earlier queued commands.
+Capture its `revision` before resolving a candidate asynchronously and bind it with
+`RuntimeChange::at_revision`. Core checks the revision before any write. Checked calls
+return the exact commit revision even if another request has already completed.
+Revisions are local to one actor lifetime. Prompt and reviewer changes advance them
+even when the journal head stays fixed. Reopening the same session invalidates old tokens.
+
+After a lost acknowledgement, the CLI and native host recover mode and thinking from
+Core before editing settings. A missed adapter or prompt change blocks further cached
+updates until an explicit configuration reload (`client.reload_config(None)` for native
+clients). If the provider changed, reload resolves the committed target with current
+credentials. Missing credentials leave a placeholder and `provider_ready() == false`.
+An unchanged caller-injected provider survives a prompt-only reload.
 
 Each client owns a single event receiver. Drain it during turns, respond to approvals and
 questions, confirm file restores with the user and call `shutdown` before dropping

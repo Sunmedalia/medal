@@ -241,7 +241,11 @@ impl SessionHost for NativeHost {
         &mut self,
         mode: medal_protocol::PolicyMode,
     ) -> Result<AgentEvent, CliError> {
-        let prev_mode = self.handle().policy_mode().await?;
+        let revision = self
+            .wired
+            .sync_live_settings(&mut self.launch.config)
+            .await?;
+        let prev_mode = self.launch.config.policy_mode;
         if let PolicyChange::Reconfigure {
             sandbox_enabled,
             sandbox_before_yolo,
@@ -254,7 +258,8 @@ impl SessionHost for NativeHost {
             let mut next = self.launch.config.clone();
             next.policy_mode = mode;
             next.sandbox_enabled = sandbox_enabled;
-            let update = RuntimeChange::new(next, ChangeKind::SelectModel, ProviderUpdate::Keep);
+            let update = RuntimeChange::new(next, ChangeKind::SelectModel, ProviderUpdate::Keep)
+                .at_revision(revision);
             let events = Box::pin(update.apply(
                 &mut self.wired,
                 &mut self.launch.config,
@@ -277,8 +282,13 @@ impl SessionHost for NativeHost {
         }
         let event = self
             .handle()
-            .apply_setting(medal_core::LiveSetting::PolicyMode(mode))
-            .await?;
+            .apply_setting_checked(
+                medal_core::LiveSetting::PolicyMode(mode),
+                None,
+                Some(revision),
+            )
+            .await?
+            .value;
         self.launch.config.policy_mode = mode;
         if mode == medal_protocol::PolicyMode::Yolo {
             self.yolo_confirmed = true;
@@ -289,22 +299,28 @@ impl SessionHost for NativeHost {
         &mut self,
         thinking: medal_protocol::ThinkingConfig,
     ) -> Result<AgentEvent, medal_app::error::AppError> {
-        Ok(medal_app::apply_thinking(
+        let revision = self
+            .wired
+            .sync_live_settings(&mut self.launch.config)
+            .await?;
+        Ok(medal_app::settings::apply_thinking_checked(
             &self.wired.handle,
             thinking,
             &mut self.launch.config.thinking,
+            None,
+            Some(revision),
         )
         .await?)
     }
     async fn select_model(&mut self, model: &str) -> Result<Vec<AgentEvent>, CliError> {
-        let status = self.handle().branch_state().await?;
+        let revision = self
+            .wired
+            .sync_live_settings(&mut self.launch.config)
+            .await?;
         let opts = &mut self.launch.options;
         let cfg = &mut self.launch.config;
-        let mut base = cfg.clone();
-        base.policy_mode = status.policy_mode;
-        base.thinking = status.thinking;
         let next = resolve_model(
-            &base,
+            cfg,
             opts.global_cfg.as_ref(),
             opts.project_cfg.as_ref(),
             opts.catalog.get_or_insert_with(ModelCatalog::builtin),
@@ -317,7 +333,8 @@ impl SessionHost for NativeHost {
             next,
             ChangeKind::SelectModel,
             ProviderUpdate::RequireConfigured,
-        );
+        )
+        .at_revision(revision);
         let events = Box::pin(update.apply(&mut self.wired, cfg, opts))
             .await?
             .events;
@@ -362,7 +379,7 @@ impl medal_app::session::ConfigurationHost for NativeHost {
         &mut self,
         trust_project: Option<bool>,
     ) -> Result<ReloadReport, CliError> {
-        let branch = self.handle().branch_state().await?;
+        let live = self.handle().runtime_state();
         let global_config_path = self.launch.config.medal_home.join("config.toml");
         let auth_path = default_auth_path(&self.launch.config.medal_home);
         let catalog_base = self
@@ -380,8 +397,8 @@ impl medal_app::session::ConfigurationHost for NativeHost {
             global_config_path: &global_config_path,
             auth_path: &auth_path,
             trust_project,
-            live_policy_mode: branch.policy_mode,
-            live_thinking: &branch.thinking,
+            live_policy_mode: live.policy_mode,
+            live_thinking: &live.thinking,
             yolo_confirmed: self.yolo_confirmed,
             baseline_thinking: &self.baseline_thinking,
             pending_memory_reload: None,

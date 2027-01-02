@@ -197,9 +197,11 @@ cargo doc --workspace --no-deps --open
 - 分叉或回退后，`medal-app` 根据当前分支规划策略和沙箱恢复，`medal-bootstrap` 更新适配器，不重复记录配置变更。模型无法初始化时，终端可安装占位适配器并提示登录或切换模型，原生客户端会关闭会话。若所需的运行时配置无法应用，两端都会停止会话。
 - 终端和原生客户端通过 `SessionChange` 区分新建、切换和同 ID 重载。恢复会话时，应用层根据 `PreparedSwitch` 中的状态解析模型、策略与沙箱配置。装配层等待 Core 就绪后，客户端一起更新事件接收端和代际号。准备失败时，原会话和代际号保持不变。
 - 同 ID 重载要求持久会话目录和工作区保持不变。空闲 Actor 用 `SessionRevision` 同时核对会话 ID、分支头和日志长度。即使回退到原分支头，日志长度也能识别这期间的变化。写锁交接成功会终止旧 Actor，此后若启动失败，需重新恢复磁盘会话。参见[跨客户端测试](../crates/medal-cli/tests/live_config_guardrails.rs)。
-- 终端和原生客户端通过 `RuntimeChange` 隔离构建候选技能、适配器和系统提示词，由 `SessionHandle::apply_runtime_update` 在单次空闲命令中整体提交。Core 内部按 `Prepare → Persist → Apply` 三阶段处理运行时配置更新与实时设置变更：先只读校验启动锁、委托审批兼容性、忙碌状态并规划审计记录与事件，再预留事件容量并写入日志，确认落盘后再不可失败地替换内存态；调用方已取消的排队控制请求会被直接跳过，任何前置失败均保持原有配置、技能、会话审批和提示词不变。
+- 终端和原生客户端通过 `RuntimeChange` 隔离构建候选技能、适配器和系统提示词，由 `SessionHandle::apply_runtime_update_checked` 在单次空闲命令中整体提交。Core 内部按 `Prepare → Persist → Apply` 三阶段处理运行时配置更新与实时设置变更：先只读校验启动锁、委托审批兼容性、忙碌状态并规划审计记录与事件，再预留事件容量并写入日志，确认落盘后再不可失败地替换内存态；调用方已取消的排队控制请求会被直接跳过，任何前置失败均保持原有配置、技能、会话审批和提示词不变。
 - 磁盘配置重载、项目信任校验、记忆/技能刷新、权限规则与会话级沙箱边界调整、以及 `auth.json` 凭据管理分别由 `medal-bootstrap::{reload, settings, accounts}` 统一提供，原生客户端通过 `Client::{reload_config, refresh_context, add_permission_rule, remove_permission_rule, update_sandbox_policy, save_provider_auth, remove_provider_auth}` 与 CLI 共用同一实现。
 - 宿主可以分别实现 `ConfigurationHost` 和 `CredentialHost`。客户端可用 `configuration()` 与 `credentials()` 判断是否显示对应操作，已有的直接调用接口继续可用。运行 `cargo run --locked -p medal-bootstrap --example headless` 可验证[离线客户端](../crates/medal-bootstrap/examples/headless.rs)。
 - 持久化运行时设置时，Core 先校验请求并预留事件容量，再在阻塞线程上执行宿主提供的 `RuntimeWrite`。宿主在锁内核对文件快照。写入失败时保留原运行时。审计追加失败时按相反顺序恢复文件，若其他写入者已修改文件则报告冲突。成功后发布运行时和事件，宿主收到确认后更新缓存。进程崩溃时不保证多个文件原子恢复。项目信任记录和默认模型仍在提交后尽力保存。
-- 排队时取消会跳过写入，进入提交后由 Actor 完成操作。客户端应等待确认，丢失确认后应重新加载宿主再使用缓存。需要写盘的设置请在回合间保存，临时调整权限模式或思考配置仍可在回合中生效并延迟记录审计。
+- 排队时取消会跳过写入，进入提交后由 Actor 完成操作。Actor 在发布版本和事件前让文件编辑的先读后写规则随新工具一起生效。需要写盘的设置请在回合间保存，临时调整权限模式或思考配置仍可在回合中生效并延迟记录审计。
+- `AppSession::runtime_state()` 可直接读取最近一次提交的状态，不消费事件。需要等待之前已入队的命令时，使用 `handle().ordered_runtime_state().await`。异步构建候选配置前记录 `revision`，通过 `RuntimeChange::at_revision` 绑定。Core 在写盘前核对版本，确认中返回本次提交的准确版本。版本仅在当前 Actor 生命周期内有效。只改提示词或审批器也会推进版本，即使日志头没有移动。重新打开同一会话后旧版本失效。
+- 若调用方丢失确认，CLI 和原生客户端在修改设置前从 Core 同步权限模式和思考配置。若丢失适配器或提示词变更的确认，继续使用缓存更新配置会被拒绝，需显式重载配置。原生客户端可调用 `client.reload_config(None)`。若 Provider 已更换，重载时使用当前凭据重新解析 Core 已提交的目标。缺少凭据时使用占位实现，`provider_ready()` 返回 `false`。仅刷新提示词时仍保留调用方注入的 Provider。
 - Core 的 Actor 主循环负责消息与任务完成顺序，生命周期、实时设置、分支、标题分别处理。回合主循环保留工具执行、审计落盘和用户纠偏顺序，续写和恢复计数由 `TurnProgress` 管理。

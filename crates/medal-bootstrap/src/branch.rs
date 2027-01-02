@@ -1,13 +1,13 @@
 //! Bind a shared branch restoration plan to production adapters.
 use crate::{
     auth::AuthStore,
-    client::{commit_runtime, resolve_model},
+    client::resolve_model,
     config::{ApiKeySource, FileConfig, ResolvedConfig, build_effective_catalog_entry},
     error::CliError,
     prompt::rebuild_default_system_prompt,
     wiring::{
         SessionWiringOptions, WiredSession, build_provider_for_interactive_with_shared,
-        build_provider_with_shared_client,
+        build_provider_with_shared_client, commit_runtime_at,
     },
 };
 use medal_app::{
@@ -74,7 +74,9 @@ async fn sync_inner(
     sandbox_before_yolo: Option<bool>,
     host: Host<'_>,
 ) -> Result<BranchUpdate, CliError> {
+    let revision = wired.checked_runtime()?.revision;
     let state = wired.handle.branch_state().await?;
+    revision.check(wired.handle.runtime_state().revision)?;
     let mut plan = BranchSettings {
         model: &cfg.model_id,
         provider: &cfg.catalog_entry.provider_id,
@@ -94,7 +96,7 @@ async fn sync_inner(
     let mut provider_ready = None;
     if plan.needs_reconfigure() {
         provider_ready = match host {
-            Host::Native(opts) => install(wired, cfg, &mut plan, opts, false).await?,
+            Host::Native(opts) => install(wired, cfg, &mut plan, opts, false, revision).await?,
             Host::Terminal {
                 catalog,
                 auth,
@@ -109,7 +111,7 @@ async fn sync_inner(
                     global_cfg: global.cloned(),
                     project_cfg: project.cloned(),
                 };
-                let ready = install(wired, cfg, &mut plan, &mut opts, true).await?;
+                let ready = install(wired, cfg, &mut plan, &mut opts, true, revision).await?;
                 if let Some(updated) = opts.catalog {
                     *catalog = updated;
                 }
@@ -209,6 +211,7 @@ async fn install(
     plan: &mut BranchPlan,
     opts: &mut SessionWiringOptions,
     interactive: bool,
+    revision: medal_core::RuntimeRevision,
 ) -> Result<Option<bool>, CliError> {
     let target = match resolve_target(wired, cfg, plan, opts, interactive).await {
         Ok(target) => target,
@@ -246,7 +249,16 @@ async fn install(
     if plan.sandbox_changed {
         rebuild_default_system_prompt(&mut next);
     }
-    commit_runtime(wired, cfg, &next, ChangeKind::RestoreBranch, provider, opts).await?;
+    commit_runtime_at(
+        wired,
+        cfg,
+        &next,
+        ChangeKind::RestoreBranch,
+        provider,
+        opts,
+        revision,
+    )
+    .await?;
     *cfg = next;
     Ok(ready)
 }

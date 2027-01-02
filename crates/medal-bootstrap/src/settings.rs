@@ -485,6 +485,7 @@ pub async fn set_default_approver(
     name: &str,
     profile: Option<Reviewer>,
 ) -> Result<(), CliError> {
+    let revision = wired.sync_live_settings(cfg).await?;
     let mut next = cfg.clone();
     name.clone_into(&mut next.approval.provider);
     if let Some(choice) = &profile {
@@ -502,7 +503,11 @@ pub async fn set_default_approver(
         })?;
         (Some(saved), Some(write))
     };
-    wired.handle.set_reviewer_with_write(router, write).await?;
+    let receipt = wired
+        .handle
+        .set_reviewer_checked(router, write, Some(revision))
+        .await?;
+    wired.acknowledge_adapters(receipt.revision);
     cfg.approval = next.approval;
     cfg.explicit_cli_approver = None;
     if let Some(saved) = saved {

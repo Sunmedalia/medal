@@ -176,6 +176,7 @@ impl SessionActor {
         if !has_user_msg_after_fork {
             self.auto_title_triggered = false;
         }
+        self.publish_runtime(super::RuntimeChange::Live, None).await;
         Ok(new_head_id)
     }
 }
