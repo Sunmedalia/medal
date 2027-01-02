@@ -3,17 +3,19 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
 };
 
 use crate::runtime::protocol::{BgJobView, UiCommand};
 use crate::runtime::pty::{DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS, Shell};
 use crate::state::types::InspectorTab;
 use crate::theme::MedalTheme;
-use crate::ui::inspector::{InspectorEvent, InspectorView, disabled_button};
-use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, chrome};
+use crate::ui::inspector::{
+    InspectorEvent, InspectorView, disabled_icon_label_button, icon_label_button,
+};
+use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, IconName, chrome, icons};
 
 /// Maximum trailing bytes requested per stream when peeking a background job's output.
 pub const BG_JOB_PEEK_MAX_BYTES: usize = 16_384;
@@ -26,7 +28,6 @@ pub(super) struct TerminalTabState {
     spawn_task: Option<gpui::Task<()>>,
     spawn_root: Option<PathBuf>,
     spawn_generation: u64,
-    copied_bg_job_id: Option<String>,
 }
 
 impl TerminalTabState {
@@ -36,14 +37,12 @@ impl TerminalTabState {
             .is_some_and(|t| t.read(cx).is_composing())
     }
 
-    #[allow(dead_code)]
     pub(super) fn is_focused(&self, window: &Window, cx: &App) -> bool {
         self.shell
             .as_ref()
             .is_some_and(|t| t.read(cx).is_focused(window))
     }
 
-    #[allow(dead_code)]
     pub(super) fn set_visible(&self, visible: bool, cx: &App) {
         if let Some(shell) = &self.shell {
             shell.read(cx).set_visible(visible);
@@ -64,7 +63,6 @@ impl TerminalTabState {
         }
     }
 
-    #[allow(dead_code)]
     pub(super) fn close(&mut self, cx: &mut Context<InspectorView>) {
         self.spawn_generation = self.spawn_generation.wrapping_add(1);
         self.spawn_task = None;
@@ -105,7 +103,8 @@ impl TerminalTabState {
                 Err(_) => Err("shell startup cancelled".to_owned()),
             };
             let _ = weak.update_in(cx, |this, window, cx| {
-                let is_terminal_active = this.active_tab() == InspectorTab::Terminal;
+                let is_terminal_visible =
+                    this.is_drawer_visible() && this.active_tab() == InspectorTab::Terminal;
                 let state = &mut this.terminal_state;
                 if state.spawn_generation != spawn_gen {
                     if let Ok((mut shell, _)) = result {
@@ -118,7 +117,7 @@ impl TerminalTabState {
                     Ok((shell, output)) => {
                         let terminal =
                             cx.new(|cx| super::pty::Terminal::new(shell, output, owner, cx));
-                        if is_terminal_active {
+                        if is_terminal_visible {
                             terminal.read(cx).focus(window);
                         } else {
                             terminal.read(cx).set_visible(false);
@@ -187,6 +186,7 @@ pub(super) fn render_terminal_tab(
     window: &mut Window,
     cx: &mut Context<InspectorView>,
 ) -> AnyElement {
+    let drawer_visible = view.is_drawer_visible();
     let root = view.session().read(cx).model.workspace_root.clone();
     let state = &mut view.terminal_state;
 
@@ -199,7 +199,7 @@ pub(super) fn render_terminal_tab(
         state.start_shell_async(root.clone(), window, cx);
     }
     if let Some(shell) = &state.shell {
-        shell.read(cx).set_visible(true);
+        shell.read(cx).set_visible(drawer_visible);
     }
 
     let terminal = state.shell.clone();
@@ -294,7 +294,8 @@ fn render_terminal_header(
         .flex()
         .items_center()
         .gap(px(6.0))
-        .overflow_hidden();
+        .overflow_hidden()
+        .child(icons::icon_xs(IconName::Terminal, theme.text_muted));
 
     if let Some(title) = osc_title {
         left = left
@@ -342,6 +343,53 @@ fn render_terminal_header(
         .child(actions)
 }
 
+fn render_scroll_offset_controls(
+    scroll_offset: usize,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(3.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(MedalTheme::radius_sm())
+                .bg(theme.accent_subtle)
+                .border_1()
+                .border_color(theme.accent_border)
+                .text_color(theme.accent)
+                .text_size(MedalTheme::text_xs())
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .child(icons::icon_xs(IconName::ArrowUp, theme.accent))
+                .child(SharedString::from(scroll_offset.to_string())),
+        )
+        .child(
+            icon_label_button(
+                "shell-scroll-bottom",
+                IconName::ArrowDown,
+                "Bottom",
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                theme,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                if let Some(shell) = this.terminal_state.shell.clone() {
+                    shell.update(cx, super::pty::Terminal::scroll_to_bottom);
+                    shell.read(cx).focus(window);
+                }
+            })),
+        )
+}
+
 fn render_terminal_header_actions(
     root: &Path,
     scroll_offset: usize,
@@ -353,35 +401,16 @@ fn render_terminal_header_actions(
     let mut actions = div().flex_shrink_0().flex().items_center().gap(px(4.0));
 
     if scroll_offset > 0 {
-        actions = actions
-            .child(chrome::badge(
-                format!("↑{scroll_offset}"),
-                BadgeTone::Accent,
-                theme,
-            ))
-            .child(
-                chrome::button(
-                    "shell-scroll-bottom",
-                    "Bottom",
-                    ButtonVariant::Secondary,
-                    ButtonSize::Sm,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if let Some(shell) = this.terminal_state.shell.clone() {
-                        shell.update(cx, super::pty::Terminal::scroll_to_bottom);
-                        shell.read(cx).focus(window);
-                    }
-                })),
-            );
+        actions = actions.child(render_scroll_offset_controls(scroll_offset, theme, cx));
     }
 
     if is_running {
         let root_for_restart = root.to_path_buf();
         actions = actions
             .child(
-                chrome::button(
+                icon_label_button(
                     "shell-clear",
+                    IconName::Trash2,
                     "Clear",
                     ButtonVariant::Ghost,
                     ButtonSize::Sm,
@@ -395,8 +424,9 @@ fn render_terminal_header_actions(
                 })),
             )
             .child(
-                chrome::button(
+                icon_label_button(
                     "shell-restart",
+                    IconName::RotateCcw,
                     "Restart",
                     ButtonVariant::Ghost,
                     ButtonSize::Sm,
@@ -408,8 +438,9 @@ fn render_terminal_header_actions(
                 })),
             )
             .child(
-                chrome::button(
+                icon_label_button(
                     "shell-kill",
+                    IconName::Square,
                     "Kill",
                     ButtonVariant::Ghost,
                     ButtonSize::Sm,
@@ -425,8 +456,9 @@ fn render_terminal_header_actions(
     } else if show_new_shell {
         let root_for_new = root.to_path_buf();
         actions = actions.child(
-            chrome::button(
+            icon_label_button(
                 "shell-new",
+                IconName::Play,
                 "New shell",
                 ButtonVariant::Secondary,
                 ButtonSize::Sm,
@@ -498,10 +530,7 @@ fn render_bg_jobs_section(
     }
 
     if let Some((job_id, stdout, stderr)) = bg_job_output {
-        let is_copied = view.terminal_state().copied_bg_job_id.as_deref() == Some(job_id.as_str());
-        body = body.child(render_bg_job_output_card(
-            job_id, stdout, stderr, is_copied, theme, cx,
-        ));
+        body = body.child(render_bg_job_output_card(job_id, stdout, stderr, theme, cx));
     }
 
     section = section.child(body);
@@ -526,12 +555,14 @@ fn render_bg_jobs_header(
         .on_click(cx.listener(|this, _ev, _window, cx| {
             this.toggle_bg_jobs_expanded(cx);
         }))
-        .child(
-            div()
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.text_muted)
-                .child(if expanded { "▾" } else { "▸" }),
-        )
+        .child(icons::icon_xs(
+            if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            },
+            theme.text_muted,
+        ))
         .child(
             div()
                 .text_size(MedalTheme::text_xs())
@@ -554,9 +585,9 @@ fn render_bg_jobs_header(
         ));
     }
 
-    let refresh_btn = chrome::icon_button(
+    let refresh_btn = chrome::svg_icon_button(
         "inspector-bg-jobs-refresh",
-        "↻",
+        IconName::RefreshCw,
         ButtonVariant::Ghost,
         theme,
     )
@@ -625,15 +656,15 @@ fn render_bg_job_row(
     let peek_job_id = job.id.clone();
     let stop_job_id = job.id.clone();
 
-    let peek_btn = chrome::button(
+    let peek_btn = icon_label_button(
         ("inspector-bg-job-peek", idx),
+        IconName::Eye,
         "Peek",
         ButtonVariant::Secondary,
         ButtonSize::Sm,
         theme,
     )
-    .on_click(cx.listener(move |this, _ev, _window, cx| {
-        this.terminal_state.copied_bg_job_id = None;
+    .on_click(cx.listener(move |_this, _ev, _window, cx| {
         cx.emit(InspectorEvent::SendCommand(UiCommand::PeekBgJob {
             job_id: peek_job_id.clone(),
             max_bytes: BG_JOB_PEEK_MAX_BYTES,
@@ -641,8 +672,9 @@ fn render_bg_job_row(
     }));
 
     let stop_btn: AnyElement = if job.running {
-        chrome::button(
+        icon_label_button(
             ("inspector-bg-job-stop", idx),
+            IconName::Square,
             "Stop",
             ButtonVariant::Danger,
             ButtonSize::Sm,
@@ -655,7 +687,8 @@ fn render_bg_job_row(
         }))
         .into_any_element()
     } else {
-        disabled_button("Stop", ButtonSize::Sm, theme).into_any_element()
+        disabled_icon_label_button(IconName::Square, "Stop", ButtonSize::Sm, theme)
+            .into_any_element()
     };
 
     div()
@@ -759,40 +792,30 @@ fn render_bg_job_output_card(
     job_id: &str,
     stdout: &str,
     stderr: &str,
-    is_copied: bool,
     theme: &MedalTheme,
     cx: &Context<InspectorView>,
 ) -> Div {
     let has_output = !stdout.is_empty() || !stderr.is_empty();
-    let close_btn = chrome::icon_button(
+    let close_btn = chrome::svg_icon_button(
         "inspector-bg-job-output-close",
-        "×",
+        IconName::X,
         ButtonVariant::Ghost,
         theme,
     )
     .on_click(cx.listener(|this, _ev, _window, cx| {
-        this.terminal_state.copied_bg_job_id = None;
         this.clear_bg_job_output(cx);
     }));
 
     let mut header_actions = div().flex().items_center().gap(px(4.0));
     if has_output {
         let copy_payload = format_bg_job_copy_payload(stdout, stderr);
-        let copy_job_id = job_id.to_owned();
-        header_actions = header_actions.child(
-            chrome::button(
-                "inspector-bg-job-output-copy",
-                if is_copied { "Copied" } else { "Copy" },
-                ButtonVariant::Ghost,
-                ButtonSize::Sm,
-                theme,
-            )
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
-                this.terminal_state.copied_bg_job_id = Some(copy_job_id.clone());
-                cx.notify();
-            })),
-        );
+        header_actions = header_actions.child(chrome::copy_button_with_feedback(
+            "inspector-bg-job-output-copy",
+            "Copy",
+            copy_payload,
+            theme,
+            cx,
+        ));
     }
     header_actions = header_actions.child(close_btn);
 
