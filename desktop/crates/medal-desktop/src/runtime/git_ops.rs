@@ -1148,18 +1148,39 @@ pub(crate) fn parse_gh_pr_json(raw: &str) -> Result<PullRequestView, String> {
     })
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn resolve_gh_program() -> PathBuf {
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join("gh");
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return candidate;
             }
         }
     }
     for fallback in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"] {
         let candidate = Path::new(fallback);
-        if candidate.is_file() {
+        if is_executable_file(candidate) {
             return candidate.to_path_buf();
         }
     }
@@ -1167,11 +1188,11 @@ fn resolve_gh_program() -> PathBuf {
 }
 
 fn validate_relative_git_path(path: &str) -> Result<String, String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.starts_with(":(") {
-        return Err(format!("invalid git path '{trimmed}'"));
+    let cleaned = path.trim_matches(['\r', '\n']);
+    if cleaned.trim().is_empty() || cleaned.contains('\0') || cleaned.starts_with(":(") {
+        return Err(format!("invalid git path '{cleaned}'"));
     }
-    let has_unsafe = Path::new(trimmed).components().any(|c| {
+    let has_unsafe = Path::new(cleaned).components().any(|c| {
         matches!(
             c,
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
@@ -1179,10 +1200,10 @@ fn validate_relative_git_path(path: &str) -> Result<String, String> {
     });
     if has_unsafe {
         return Err(format!(
-            "unsafe git path '{trimmed}' (only workspace-relative paths are allowed)"
+            "unsafe git path '{cleaned}' (only workspace-relative paths are allowed)"
         ));
     }
-    Ok(trimmed.to_owned())
+    Ok(cleaned.to_owned())
 }
 
 fn validate_git_ref(git_ref: &str) -> Result<String, String> {

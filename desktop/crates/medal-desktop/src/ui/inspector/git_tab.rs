@@ -127,6 +127,7 @@ pub(super) enum PrFormMode {
 pub(super) struct GitTabState {
     pub(super) sub_section: GitSubSection,
     pub(super) review_scope: GitReviewScopeChoice,
+    pub(super) pr_submit_error_seq: u64,
     pub(super) pr_form_mode: PrFormMode,
     pub(super) pr_draft: bool,
     pub(super) selected_diff: Option<GitDiffSelection>,
@@ -149,6 +150,7 @@ impl GitTabState {
         Self {
             sub_section: GitSubSection::Files,
             review_scope: GitReviewScopeChoice::Uncommitted,
+            pr_submit_error_seq: 0,
             pr_form_mode: PrFormMode::Closed,
             pr_draft: false,
             selected_diff: None,
@@ -201,6 +203,7 @@ impl GitTabState {
         self.commit_requested = false;
         self.sub_section = GitSubSection::Files;
         self.review_scope = GitReviewScopeChoice::Uncommitted;
+        self.pr_submit_error_seq = 0;
         self.pr_form_mode = PrFormMode::Closed;
         self.pr_draft = false;
         self.selected_diff = None;

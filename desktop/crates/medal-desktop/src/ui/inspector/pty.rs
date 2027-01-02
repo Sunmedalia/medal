@@ -1396,8 +1396,12 @@ impl Terminal {
                 }
             });
 
-            let preedit_cursor_pos = if focused && !self.preedit.is_empty() {
-                cursor_visual_row.map(|vrow| (vrow, cursor.point.column.0))
+            let preedit_cursor_pos = if focused && !self.preedit.is_empty() && screen_lines > 0 {
+                let raw_row = cursor.point.line.0 + i32::try_from(display_offset).unwrap_or(0);
+                let clamped_row = usize::try_from(raw_row.max(0))
+                    .unwrap_or(0)
+                    .min(screen_lines.saturating_sub(1));
+                Some((clamped_row, cursor.point.column.0))
             } else {
                 None
             };
@@ -1737,7 +1741,7 @@ impl Terminal {
         }
 
         // Paint active IME preedit on top of the cursor with an opaque background so CJK
-        // composition never collides with underlying terminal cells.
+        // composition never collides with underlying terminal cells, clamped to visible rows.
         if let Some((vrow, col)) = preedit_cursor_pos {
             let preedit_origin = self.origin + point(cell_w * col as f32, line_h * vrow as f32);
             let run = TextRun {
@@ -1933,6 +1937,12 @@ impl EntityInputHandler for Terminal {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !text.is_empty() {
+            let mut guard = self.term.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.grid.grid().display_offset() > 0 {
+                guard.grid.scroll_display(Scroll::Bottom);
+            }
+        }
         text.clone_into(&mut self.preedit);
         cx.notify();
     }
@@ -1945,19 +1955,17 @@ impl EntityInputHandler for Terminal {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let (p, offset) = {
+        let (p, offset, max_row) = {
             let guard = self.term.lock().unwrap_or_else(PoisonError::into_inner);
             (
                 guard.grid.grid().cursor.point,
                 guard.grid.grid().display_offset() as f32,
+                guard.grid.screen_lines().saturating_sub(1) as f32,
             )
         };
+        let row_y = (p.line.0 as f32 + offset).clamp(0.0, max_row);
         Some(Bounds::new(
-            self.origin
-                + point(
-                    self.width * p.column.0 as f32,
-                    LINE_HEIGHT * (p.line.0 as f32 + offset),
-                ),
+            self.origin + point(self.width * p.column.0 as f32, LINE_HEIGHT * row_y),
             size(self.width, LINE_HEIGHT),
         ))
     }

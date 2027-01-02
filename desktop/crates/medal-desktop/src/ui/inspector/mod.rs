@@ -212,6 +212,8 @@ impl InspectorView {
                 hydration_gen,
                 revs,
                 is_busy,
+                bridge_closed,
+                error_seq,
                 has_pending_restore,
                 pr_result_outcome,
                 branch_pending,
@@ -227,6 +229,8 @@ impl InspectorView {
                     model.hydration_generation,
                     vm.revisions(),
                     model.is_busy,
+                    model.bridge_closed,
+                    model.error_seq,
                     model.changes.has_pending_restore,
                     model.last_pr_result.as_ref().map(Result::is_ok),
                     model.branch_pending,
@@ -276,13 +280,21 @@ impl InspectorView {
                 this.git_state.diff_expanded = false;
             }
 
-            if this.git_state.pr_form_mode == PrFormMode::Submitting
-                && let Some(succeeded) = pr_result_outcome
-            {
-                if succeeded {
-                    this.git_state.close_and_clear_pr_form(cx);
-                } else {
+            let mut pr_form_changed = false;
+            if this.git_state.pr_form_mode == PrFormMode::Submitting {
+                if let Some(succeeded) = pr_result_outcome {
+                    if succeeded {
+                        this.git_state.close_and_clear_pr_form(cx);
+                    } else {
+                        this.git_state.pr_form_mode = PrFormMode::Open;
+                    }
+                    pr_form_changed = true;
+                } else if bridge_closed
+                    || branch_pending
+                    || error_seq != this.git_state.pr_submit_error_seq
+                {
                     this.git_state.pr_form_mode = PrFormMode::Open;
+                    pr_form_changed = true;
                 }
             }
 
@@ -293,7 +305,7 @@ impl InspectorView {
 
             let relevant_rev_changed = match this.active_tab {
                 InspectorTab::Changes => revs.changes != prev.changes,
-                InspectorTab::Git => revs.git != prev.git,
+                InspectorTab::Git => revs.git != prev.git || pr_form_changed,
                 InspectorTab::Terminal => revs.terminal != prev.terminal,
             } || revs.header != prev.header
                 || revs.context != prev.context
@@ -311,7 +323,7 @@ impl InspectorView {
         self.changes_diff_expanded = false;
         self.git_state.reset_for_session(cx);
         if self.session.read(cx).model.workspace_root != session.read(cx).model.workspace_root {
-            self.terminal_state.close(cx);
+            self.close_terminal(cx);
         }
 
         let (hydration_gen, revs, is_busy) = {
@@ -596,6 +608,7 @@ impl InspectorView {
         let draft = self.git_state.pr_draft;
 
         self.git_state.pr_form_mode = PrFormMode::Submitting;
+        self.git_state.pr_submit_error_seq = self.session.read(cx).model.error_seq;
         self.session.update(cx, |vm, cx| {
             vm.model.last_pr_result = None;
             vm.model.revisions.bump_git();

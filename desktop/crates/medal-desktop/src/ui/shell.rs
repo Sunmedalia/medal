@@ -748,6 +748,20 @@ impl MainShell {
             this.sync_inspector_live_width(window, cx);
         }));
 
+        if !cfg!(test) && !crate::ui::primitives::syntax::is_syntax_engine_ready() {
+            crate::ui::primitives::syntax::prewarm_syntax_highlighter();
+            let mut syntax_rx = crate::ui::primitives::syntax::subscribe_syntax_ready();
+            cx.spawn(async move |_weak, cx| {
+                while !*syntax_rx.borrow() {
+                    if syntax_rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+                let _ = cx.update(App::refresh_windows);
+            })
+            .detach();
+        }
+
         let weak_for_should_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_for_should_close.update(cx, |this, cx| {
@@ -1076,6 +1090,13 @@ impl MainShell {
         }
     }
 
+    /// Return whether this window still owns a live or still-draining session bridge, pruning
+    /// bridges that have already finished shutting down.
+    pub fn has_live_bridges(&mut self) -> bool {
+        self.prune_closing_bridges();
+        self.runtime.is_some() || !self.closing_bridges.is_empty()
+    }
+
     fn unregister_window(&self, cx: &mut Context<Self>) {
         if cx.try_global::<WindowRegistry>().is_some() {
             let wid = self.window_id;
@@ -1338,10 +1359,11 @@ impl MainShell {
             }
         }
 
-        if let Some(notice) = effects.notify_user
-            && self.app_state.read(cx).should_notify_user()
-        {
-            macos_notify::send_desktop_notification(&notice.title, &notice.body);
+        if let Some(notice) = effects.notify_user {
+            self.sync_shared_preferences_into_window(cx);
+            if self.app_state.read(cx).should_notify_user() {
+                macos_notify::send_desktop_notification(&notice.title, &notice.body);
+            }
         }
 
         !effects.bridge_closed
@@ -1628,6 +1650,7 @@ impl MainShell {
             self.last_persisted_prefs_rev = local_prefs_rev;
             return local;
         };
+        let mut notify_peers = false;
         let merged = cx.update_global::<SharedPreferencesRegistry, _>(|reg, _cx| {
             let entry = reg.by_path.entry(path).or_insert_with(|| SharedPathPrefs {
                 preferences: local.clone(),
@@ -1640,6 +1663,7 @@ impl MainShell {
             }
             if local.notifications_enabled != prev.notifications_enabled {
                 shared.notifications_enabled = local.notifications_enabled;
+                notify_peers = true;
             }
             if local.sidebar_visible != prev.sidebar_visible {
                 shared.sidebar_visible = local.sidebar_visible;
@@ -1660,22 +1684,49 @@ impl MainShell {
                 shared.window_geometry = local.window_geometry;
             }
             if local.recent_workspaces != prev.recent_workspaces {
-                for ws in local.recent_workspaces.iter().rev() {
-                    if !ws.as_os_str().is_empty() {
-                        shared.recent_workspaces.retain(|e| e != ws);
-                        shared.recent_workspaces.insert(0, ws.clone());
-                    }
+                let mut promoted: Vec<PathBuf> = local
+                    .recent_workspaces
+                    .iter()
+                    .filter(|ws| !ws.as_os_str().is_empty() && !prev.recent_workspaces.contains(ws))
+                    .cloned()
+                    .collect();
+                if let Some(head) = local.recent_workspaces.first()
+                    && !head.as_os_str().is_empty()
+                    && prev.recent_workspaces.first() != Some(head)
+                    && !promoted.contains(head)
+                {
+                    promoted.insert(0, head.clone());
+                }
+                for ws in promoted.into_iter().rev() {
+                    shared.recent_workspaces.retain(|e| e != &ws);
+                    shared.recent_workspaces.insert(0, ws);
                 }
                 shared.recent_workspaces.truncate(20);
             }
             if local.collapsed_workspaces != prev.collapsed_workspaces {
-                shared
-                    .collapsed_workspaces
-                    .clone_from(&local.collapsed_workspaces);
+                for added in &local.collapsed_workspaces {
+                    if !prev.collapsed_workspaces.contains(added)
+                        && !shared.collapsed_workspaces.contains(added)
+                    {
+                        shared.collapsed_workspaces.push(added.clone());
+                    }
+                }
+                for removed in &prev.collapsed_workspaces {
+                    if !local.collapsed_workspaces.contains(removed) {
+                        shared.collapsed_workspaces.retain(|p| p != removed);
+                    }
+                }
             }
             if local.last_session_by_workspace != prev.last_session_by_workspace {
                 for (ws, sid) in &local.last_session_by_workspace {
-                    shared.last_session_by_workspace.insert(ws.clone(), *sid);
+                    if prev.last_session_by_workspace.get(ws) != Some(sid) {
+                        shared.last_session_by_workspace.insert(ws.clone(), *sid);
+                    }
+                }
+                for ws in prev.last_session_by_workspace.keys() {
+                    if !local.last_session_by_workspace.contains_key(ws) {
+                        shared.last_session_by_workspace.remove(ws);
+                    }
                 }
             }
             shared.clone()
@@ -1685,6 +1736,9 @@ impl MainShell {
         self.app_state.update(cx, |state, _cx| {
             state.preferences = merged.clone();
         });
+        if notify_peers {
+            cx.refresh_windows();
+        }
         merged
     }
 
@@ -2849,10 +2903,36 @@ impl MainShell {
 
         body_row
     }
+    fn sync_shared_preferences_into_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.preferences_path.as_ref()
+            && let Some((shared_theme, shared_notif)) = cx
+                .try_global::<SharedPreferencesRegistry>()
+                .and_then(|reg| reg.by_path.get(path))
+                .map(|entry| {
+                    (
+                        entry.preferences.theme,
+                        entry.preferences.notifications_enabled,
+                    )
+                })
+        {
+            let local_prefs = &self.app_state.read(cx).preferences;
+            if local_prefs.theme != shared_theme
+                || local_prefs.notifications_enabled != shared_notif
+            {
+                self.app_state.update(cx, |state, _cx| {
+                    state.preferences.theme = shared_theme;
+                    state.preferences.notifications_enabled = shared_notif;
+                });
+                self.last_persisted_preferences.theme = shared_theme;
+                self.last_persisted_preferences.notifications_enabled = shared_notif;
+            }
+        }
+    }
 }
 
 impl Render for MainShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_shared_preferences_into_window(cx);
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or(self.theme);
         self.theme = theme;
         let body_row = self.render_body_row(&theme, cx);

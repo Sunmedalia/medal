@@ -36,7 +36,6 @@ use medal_protocol::{AgentEvent, SessionId};
 use medal_provider::{
     CatalogModelEntry, ModelCatalog, WireProtocol, gateway::discover_gateway_model,
 };
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 pub async fn resolve_model(
@@ -565,16 +564,31 @@ impl NativeHost {
         }
     }
 
-    /// Create or update `[models.<id>]` in global config and merge it into the active catalog.
+    /// Create or update `[models.<id>]` in global config and merge into the active catalog.
     pub async fn upsert_custom_model(
         &mut self,
         id: String,
+        cfg: CustomModelConfig,
+    ) -> Result<String, CliError> {
+        self.upsert_custom_model_with_rename(id, None, cfg).await
+    }
+
+    /// Atomically create or update `[models.<id>]`, optionally removing `previous_id` in the
+    /// same locked config write so a failed rename never deletes the original model entry.
+    pub async fn upsert_custom_model_with_rename(
+        &mut self,
+        id: String,
+        previous_id: Option<&str>,
         mut cfg: CustomModelConfig,
     ) -> Result<String, CliError> {
         let model_id = id.trim().to_owned();
         if model_id.is_empty() {
             return Err(CliError::Parse("model id must not be empty".into()));
         }
+        let rename_old = previous_id
+            .map(str::trim)
+            .filter(|old| !old.is_empty() && *old != model_id)
+            .map(str::to_owned);
         cfg.base_url = validate_http_url(cfg.base_url.as_deref())?;
         cfg.provider = cfg
             .provider
@@ -583,12 +597,19 @@ impl NativeHost {
             .filter(|s| !s.is_empty());
 
         if self.launch.config.ephemeral {
-            self.launch
+            let models = &mut self
+                .launch
                 .options
                 .global_cfg
                 .get_or_insert_with(FileConfig::default)
-                .models
-                .insert(model_id.clone(), cfg);
+                .models;
+            if let Some(ref old_id) = rename_old {
+                models.remove(old_id);
+            }
+            models.insert(model_id.clone(), cfg);
+            if rename_old.is_some() {
+                self.launch.options.catalog = Some(default_reload_catalog(&self.launch.config));
+            }
             self.sync_custom_models_into_catalog();
             return Ok(format!(
                 "Registered custom model '{model_id}' live (--ephemeral: not written to config.toml)"
@@ -599,6 +620,7 @@ impl NativeHost {
         let cfg_snap = self.launch.config.clone();
         let issues = self.issues.clone();
         let model_id_for_save = model_id.clone();
+        let rename_old_for_save = rename_old.clone();
         let (saved, saved_path) = tokio::task::spawn_blocking(move || {
             let mut g = None;
             let mut p = None;
@@ -610,8 +632,14 @@ impl NativeHost {
             };
             let saved_path = store.settings_path(&cfg_snap).to_path_buf();
             let (mut file_cfg, edit) = store.writable_edit(&cfg_snap)?;
+            let mut edits: Vec<(&str, Option<&str>)> = Vec::with_capacity(2);
+            if let Some(ref old_id) = rename_old_for_save {
+                file_cfg.models.remove(old_id);
+                edits.push(("models", Some(old_id.as_str())));
+            }
             file_cfg.models.insert(model_id_for_save.clone(), cfg);
-            let saved = edit.save_fields(&[("models", Some(&model_id_for_save))], &file_cfg)?;
+            edits.push(("models", Some(model_id_for_save.as_str())));
+            let saved = edit.save_fields(&edits, &file_cfg)?;
             Ok::<_, CliError>((saved, saved_path))
         })
         .await
@@ -626,8 +654,15 @@ impl NativeHost {
             };
             store.store_saved(&self.launch.config, saved);
         }
+        if rename_old.is_some() {
+            self.launch.options.catalog = Some(default_reload_catalog(&self.launch.config));
+        }
         self.sync_custom_models_into_catalog();
-        if self.launch.config.model_id == model_id {
+        if self.launch.config.model_id == model_id
+            || rename_old
+                .as_deref()
+                .is_some_and(|old| self.launch.config.model_id == old)
+        {
             let _ = medal_app::session::ConfigurationHost::reload_config(self, None).await?;
         }
         Ok(format!(
@@ -848,74 +883,71 @@ impl NativeHost {
         let issues = self.issues.clone();
         let gcp_for_save = global_config_path.clone();
 
-        let (saved_opt, edit_count, settings_path, prev_bytes) =
-            tokio::task::spawn_blocking(move || {
-                let mut g = None;
-                let mut p = None;
-                let store = ConfigStore {
-                    global_config_path: &gcp_for_save,
-                    global_cfg: &mut g,
-                    project_cfg: &mut p,
-                    startup_issues: &issues,
-                };
-                let settings_path = store.settings_path(&cfg_snap).to_path_buf();
-                let prev_bytes = std::fs::read(&settings_path).ok();
-                let (mut file_cfg, edit) = store.writable_edit(&cfg_snap)?;
-                let mut edits: Vec<(&str, Option<&str>)> = Vec::new();
+        let (saved_opt, edit_count, rollback_opt) = tokio::task::spawn_blocking(move || {
+            let mut g = None;
+            let mut p = None;
+            let store = ConfigStore {
+                global_config_path: &gcp_for_save,
+                global_cfg: &mut g,
+                project_cfg: &mut p,
+                startup_issues: &issues,
+            };
+            let (mut file_cfg, edit) = store.writable_edit(&cfg_snap)?;
+            let mut edits: Vec<(&str, Option<&str>)> = Vec::new();
 
-                if let Some(v) = patch.load_skills {
-                    file_cfg.load_skills = Some(v);
-                    edits.push(("load_skills", None));
-                }
-                if let Some(v) = patch.load_project_memory {
-                    file_cfg.load_project_memory = Some(v);
-                    edits.push(("load_project_memory", None));
-                }
-                if let Some(v) = patch.strict_read_before_edit {
-                    file_cfg.strict_read_before_edit = Some(v);
-                    edits.push(("strict_read_before_edit", None));
-                }
-                if let Some(v) = patch.synthesize_on_max_steps {
-                    file_cfg.synthesize_on_max_steps = Some(v);
-                    edits.push(("synthesize_on_max_steps", None));
-                }
-                if let Some(v) = patch.max_tokens {
-                    file_cfg.max_tokens = v;
-                    edits.push(("max_tokens", None));
-                }
-                if let Some(v) = patch.max_turn_steps {
-                    file_cfg.max_turn_steps = v.filter(|&n| n > 0);
-                    edits.push(("max_turn_steps", None));
-                }
-                if let Some(v) = patch.max_subagent_steps {
-                    file_cfg.max_subagent_steps = v.filter(|&n| n > 0);
-                    edits.push(("max_subagent_steps", None));
-                }
-                if let Some(v) = patch.max_provider_retries {
-                    file_cfg.max_provider_retries = Some(v);
-                    edits.push(("max_provider_retries", None));
-                }
-                if let Some(v) = patch.subagent_timeout_secs {
-                    file_cfg.subagent_timeout_secs = v;
-                    edits.push(("subagent_timeout_secs", None));
-                }
-                if let Some(v) = patch.resume {
-                    file_cfg.resume = Some(v);
-                    edits.push(("resume", None));
-                }
-                if let Some(v) = patch.sandbox_policy {
-                    file_cfg.sandbox_policy = Some(v);
-                    edits.push(("sandbox_policy", None));
-                }
+            if let Some(v) = patch.load_skills {
+                file_cfg.load_skills = Some(v);
+                edits.push(("load_skills", None));
+            }
+            if let Some(v) = patch.load_project_memory {
+                file_cfg.load_project_memory = Some(v);
+                edits.push(("load_project_memory", None));
+            }
+            if let Some(v) = patch.strict_read_before_edit {
+                file_cfg.strict_read_before_edit = Some(v);
+                edits.push(("strict_read_before_edit", None));
+            }
+            if let Some(v) = patch.synthesize_on_max_steps {
+                file_cfg.synthesize_on_max_steps = Some(v);
+                edits.push(("synthesize_on_max_steps", None));
+            }
+            if let Some(v) = patch.max_tokens {
+                file_cfg.max_tokens = v;
+                edits.push(("max_tokens", None));
+            }
+            if let Some(v) = patch.max_turn_steps {
+                file_cfg.max_turn_steps = v.filter(|&n| n > 0);
+                edits.push(("max_turn_steps", None));
+            }
+            if let Some(v) = patch.max_subagent_steps {
+                file_cfg.max_subagent_steps = v.filter(|&n| n > 0);
+                edits.push(("max_subagent_steps", None));
+            }
+            if let Some(v) = patch.max_provider_retries {
+                file_cfg.max_provider_retries = Some(v);
+                edits.push(("max_provider_retries", None));
+            }
+            if let Some(v) = patch.subagent_timeout_secs {
+                file_cfg.subagent_timeout_secs = v;
+                edits.push(("subagent_timeout_secs", None));
+            }
+            if let Some(v) = patch.resume {
+                file_cfg.resume = Some(v);
+                edits.push(("resume", None));
+            }
+            if let Some(v) = patch.sandbox_policy {
+                file_cfg.sandbox_policy = Some(v);
+                edits.push(("sandbox_policy", None));
+            }
 
-                if edits.is_empty() {
-                    return Ok::<_, CliError>((None, 0, settings_path, prev_bytes));
-                }
-                let saved = edit.save_fields(&edits, &file_cfg)?;
-                Ok((Some(saved), edits.len(), settings_path, prev_bytes))
-            })
-            .await
-            .map_err(|err| CliError::Config(format!("config save task failed: {err}")))??;
+            if edits.is_empty() {
+                return Ok::<_, CliError>((None, 0, None));
+            }
+            let (saved, rollback) = edit.save_fields_with_rollback(&edits, &file_cfg)?;
+            Ok((Some(saved), edits.len(), Some(rollback)))
+        })
+        .await
+        .map_err(|err| CliError::Config(format!("config save task failed: {err}")))??;
 
         let Some(saved) = saved_opt else {
             return Ok("No runtime preferences changed.".to_owned());
@@ -938,19 +970,17 @@ impl NativeHost {
             self.launch.config.load_project_memory = prev_load_memory;
             self.launch.options.global_cfg = prev_global;
             self.launch.options.project_cfg = prev_project;
-            let rollback_path = settings_path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(rb_err) =
-                    rollback_config_file_atomic(&rollback_path, prev_bytes.as_deref())
-                {
-                    tracing::warn!(
-                        path = %rollback_path.display(),
-                        error = %rb_err,
-                        "failed to atomically roll back config file after reload error"
-                    );
-                }
-            })
-            .await;
+            if let Some(rollback) = rollback_opt {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(rb_err) = rollback() {
+                        tracing::warn!(
+                            error = %rb_err,
+                            "failed to roll back config file after reload error"
+                        );
+                    }
+                })
+                .await;
+            }
             return Err(err);
         }
         Ok(format!(
@@ -1470,27 +1500,4 @@ fn validate_sandbox_policy_paths(
         }
     }
     Ok(())
-}
-
-fn rollback_config_file_atomic(path: &Path, prev_bytes: Option<&[u8]>) -> std::io::Result<()> {
-    match prev_bytes {
-        Some(bytes) => {
-            let parent = path
-                .parent()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let mut tmp = tempfile::Builder::new()
-                .prefix(".config.toml.rollback.")
-                .tempfile_in(parent)?;
-            tmp.write_all(bytes)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(path).map_err(|err| err.error)?;
-            Ok(())
-        }
-        None => match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
-        },
-    }
 }

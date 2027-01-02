@@ -695,13 +695,16 @@ impl AuthModal {
         };
         summaries
             .iter()
-            .find(|s| {
-                let candidate = normalize_provider_id(&s.provider_id);
-                candidate == norm
-                    || (norm == "gemini" && candidate == "google")
-                    || (norm == "google" && candidate == "gemini")
-            })
+            .find(|s| Self::provider_ids_match(&s.provider_id, &norm))
             .cloned()
+    }
+
+    fn provider_ids_match(a: &str, b: &str) -> bool {
+        let left = normalize_provider_id(a);
+        let right = normalize_provider_id(b);
+        left == right
+            || (left == "gemini" && right == "google")
+            || (left == "google" && right == "gemini")
     }
 
     fn select_provider(
@@ -775,7 +778,7 @@ impl AuthModal {
         let has_existing_credential = self
             .auth_summaries(cx)
             .iter()
-            .any(|s| normalize_provider_id(&s.provider_id) == target_id);
+            .any(|s| Self::provider_ids_match(&s.provider_id, &target_id));
 
         AuthFormDraft {
             preset_id: self.selected_preset.clone(),

@@ -1,23 +1,10 @@
 #![forbid(unsafe_code)]
 
 use std::ffi::OsStr;
-use std::fmt;
 use std::io;
 use std::path::Path;
 
-pub use xattr_v1::{FileExt, SUPPORTED_PLATFORM, XAttrs};
-
-/// Legacy error type retained for `xattr 0.2` API compatibility.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnsupportedPlatformError;
-
-impl fmt::Display for UnsupportedPlatformError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("extended attributes are not supported on this platform")
-    }
-}
-
-impl std::error::Error for UnsupportedPlatformError {}
+pub use xattr_v1::{FileExt, SUPPORTED_PLATFORM, UnsupportedPlatformError, XAttrs};
 
 /// Get an extended attribute for the specified file.
 pub fn get<N, P>(path: P, name: N) -> io::Result<Option<Vec<u8>>>

@@ -102,6 +102,7 @@ struct LaidOutLine {
 struct EditorLayout {
     lines: Vec<LaidOutLine>,
     line_height: Pixels,
+    font_size: Pixels,
     total_height: Pixels,
     max_line_width: Pixels,
     is_placeholder: bool,
@@ -768,11 +769,15 @@ impl TextEditor {
                         layout.display_offset_for_content_point(point(desired_x, target_y));
                     let mut resolved = self.display_to_content_offset(display_idx);
                     // Avoid stalling when a soft-wrap boundary maps back to the same byte offset.
-                    if resolved >= cursor && target_y >= layout.line_height {
-                        target_y -= layout.line_height;
-                        display_idx =
-                            layout.display_offset_for_content_point(point(desired_x, target_y));
-                        resolved = self.display_to_content_offset(display_idx);
+                    if resolved >= cursor {
+                        if target_y >= layout.line_height {
+                            target_y -= layout.line_height;
+                            display_idx =
+                                layout.display_offset_for_content_point(point(desired_x, target_y));
+                            resolved = self.display_to_content_offset(display_idx);
+                        } else {
+                            resolved = 0;
+                        }
                     }
                     resolved
                 }
@@ -1534,6 +1539,7 @@ impl TextEditor {
         EditorLayout {
             lines,
             line_height,
+            font_size,
             total_height,
             max_line_width,
             is_placeholder,
@@ -1595,20 +1601,15 @@ impl EntityInputHandler for TextEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        if self.options.masked {
-            // Never expose raw secrets (API keys) to macOS NSTextInputClient / IMEs.
-            let display = if self.content.is_empty() {
-                String::new()
-            } else {
-                self.display_text().to_string()
-            };
-            let range = utf16::range_from_utf16(&display, &range_utf16);
-            *adjusted_range = Some(utf16::range_to_utf16(&display, &range));
-            return display.get(range).map(str::to_owned);
-        }
         let range = utf16::range_from_utf16(&self.content, &range_utf16);
         *adjusted_range = Some(utf16::range_to_utf16(&self.content, &range));
-        self.content.get(range).map(str::to_owned)
+        let slice = self.content.get(range)?;
+        if self.options.masked {
+            // Never expose raw secrets (API keys) to macOS NSTextInputClient / IMEs, while
+            // preserving exact UTF-16 code-unit length alignment with `selected_text_range`.
+            return Some("•".repeat(slice.encode_utf16().count()));
+        }
+        Some(slice.to_owned())
     }
 
     fn selected_text_range(
@@ -1791,7 +1792,11 @@ impl EntityInputHandler for TextEditor {
             .unwrap_or_else(MedalTheme::dark);
         let mut text_style = window.text_style();
         text_style.font_family = MedalTheme::ui_font();
-        text_style.font_size = MedalTheme::text_md().into();
+        let resolved_font_size = self
+            .last_layout
+            .as_ref()
+            .map_or_else(MedalTheme::text_md, |layout| layout.font_size);
+        text_style.font_size = resolved_font_size.into();
         let font_size = text_style.font_size.to_pixels(window.rem_size());
         let wrap = normalize_wrap_width(self.mode, Some(element_bounds.size.width));
         let key = self.layout_key(wrap, self.last_line_height, font_size, theme.is_dark);

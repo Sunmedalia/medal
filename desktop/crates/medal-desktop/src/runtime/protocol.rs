@@ -876,6 +876,8 @@ pub enum UiCommand {
     UpsertCustomModel {
         /// Model ID key under `[models.<id>]`.
         id: String,
+        /// Optional previous model ID to atomically remove in the same config write on rename.
+        previous_id: Option<String>,
         /// Custom model capability and endpoint overrides.
         config: Box<CustomModelConfig>,
     },
@@ -1165,9 +1167,14 @@ impl fmt::Debug for UiCommand {
                 .debug_struct("TestApprover")
                 .field("target", target)
                 .finish(),
-            Self::UpsertCustomModel { id, config } => f
+            Self::UpsertCustomModel {
+                id,
+                previous_id,
+                config,
+            } => f
                 .debug_struct("UpsertCustomModel")
                 .field("id", id)
+                .field("previous_id", previous_id)
                 .field("config", config)
                 .finish(),
             Self::RemoveCustomModel { id } => {

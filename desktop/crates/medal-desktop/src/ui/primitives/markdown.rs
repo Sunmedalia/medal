@@ -377,7 +377,13 @@ impl MarkdownCache {
             return Arc::clone(&entry.parsed);
         }
 
+        // Sample syntax-engine readiness BEFORE parsing (monotonic OnceLock) so a prewarm
+        // completing mid-parse cannot poison the cache with unhighlighted code blocks.
+        let syntax_ready = crate::ui::primitives::syntax::is_syntax_engine_ready();
         let parsed = Arc::new(parse_markdown(markdown, theme));
+        if !cfg!(test) && !syntax_ready && parsed_blocks_contain_code(&parsed.blocks) {
+            return parsed;
+        }
         self.insert_entry(key, Arc::clone(&parsed), now);
         parsed
     }
@@ -478,6 +484,17 @@ impl StreamingMarkdownCache {
     }
 }
 
+fn parsed_blocks_contain_code(blocks: &[MarkdownBlock]) -> bool {
+    blocks.iter().any(|block| match block {
+        MarkdownBlock::CodeBlock { .. } => true,
+        MarkdownBlock::BlockQuote(children) => parsed_blocks_contain_code(children),
+        MarkdownBlock::List { items, .. } => items
+            .iter()
+            .any(|item| parsed_blocks_contain_code(&item.blocks)),
+        _ => false,
+    })
+}
+
 fn global_cache() -> &'static Mutex<MarkdownCache> {
     MARKDOWN_CACHE.get_or_init(|| {
         Mutex::new(MarkdownCache::with_limits(
@@ -506,7 +523,13 @@ pub fn parse_markdown_cached(markdown: &str, theme: &MedalTheme) -> Arc<ParsedMa
     }
 
     // Parse outside the global mutex so background/UI threads do not block cache lookups.
+    // Sample syntax-engine readiness BEFORE parsing so a prewarm completing mid-parse cannot
+    // poison the cache with unhighlighted code blocks.
+    let syntax_ready = crate::ui::primitives::syntax::is_syntax_engine_ready();
     let parsed = Arc::new(parse_markdown(markdown, theme));
+    if !cfg!(test) && !syntax_ready && parsed_blocks_contain_code(&parsed.blocks) {
+        return parsed;
+    }
     let mut guard = match cache.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),

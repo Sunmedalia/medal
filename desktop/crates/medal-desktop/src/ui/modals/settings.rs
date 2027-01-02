@@ -819,7 +819,7 @@ pub struct SettingsModal {
     hydrated_approval_key: Option<ApprovalConfig>,
     hydrated_sandbox_key: Option<SandboxPreferences>,
     hydrated_runtime_key: Option<RuntimeSyncKey>,
-    last_seen_error: Option<String>,
+    last_seen_error_seq: u64,
     awaiting_command_result: bool,
 
     // Lazily allocated per-section editor containers
@@ -932,7 +932,7 @@ impl SettingsModal {
             last_policy_mode,
             last_sandbox_enabled,
             last_transcript_rev,
-            last_seen_error,
+            last_seen_error_seq,
         ) = {
             let vm = session.read(cx);
             let revs = vm.revisions();
@@ -941,7 +941,7 @@ impl SettingsModal {
                 vm.model.policy_mode,
                 vm.model.sandbox_enabled,
                 revs.transcript,
-                vm.model.last_error.clone(),
+                vm.model.error_seq,
             )
         };
 
@@ -1004,7 +1004,7 @@ impl SettingsModal {
             hydrated_approval_key: None,
             hydrated_sandbox_key: None,
             hydrated_runtime_key: None,
-            last_seen_error,
+            last_seen_error_seq,
             awaiting_command_result: false,
             models_editors: None,
             approver_editors: None,
@@ -1054,7 +1054,7 @@ impl SettingsModal {
     /// Rebind the modal and embedded panels to a newly active session's [`SessionViewModel`].
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
         self.session_subscription = Self::observe_session(&session, cx);
-        let (revs_tuple, policy_mode, sandbox_enabled, transcript_rev, err) = {
+        let (revs_tuple, policy_mode, sandbox_enabled, transcript_rev, error_seq) = {
             let vm = session.read(cx);
             let revs = vm.revisions();
             (
@@ -1062,14 +1062,14 @@ impl SettingsModal {
                 vm.model.policy_mode,
                 vm.model.sandbox_enabled,
                 revs.transcript,
-                vm.model.last_error.clone(),
+                vm.model.error_seq,
             )
         };
         self.last_session_revs = revs_tuple;
         self.last_policy_mode = policy_mode;
         self.last_sandbox_enabled = sandbox_enabled;
         self.last_transcript_rev = transcript_rev;
-        self.last_seen_error = err;
+        self.last_seen_error_seq = error_seq;
         self.session = session.clone();
         if let Some(models) = &self.models_editors {
             models
@@ -1565,6 +1565,8 @@ impl SettingsModal {
                 policy_mode,
                 sandbox_enabled,
                 transcript_rev,
+                bridge_closed,
+                error_seq,
                 sync_done,
                 test_done,
                 current_error,
@@ -1574,22 +1576,27 @@ impl SettingsModal {
                 let tuple = (revs.config, revs.modals);
                 let policy_changed = vm.model.policy_mode != this.last_policy_mode
                     || vm.model.sandbox_enabled != this.last_sandbox_enabled;
-                let t_rev = revs.transcript;
                 let relevant_changed = tuple != this.last_session_revs || policy_changed;
-                let error_check = this.awaiting_command_result && t_rev != this.last_transcript_rev;
-                if !relevant_changed && !error_check {
+                let new_error = vm.model.error_seq != this.last_seen_error_seq;
+                let closed_pending = vm.model.bridge_closed
+                    && (this.models_syncing
+                        || this.approver_testing
+                        || this.awaiting_command_result);
+                if !relevant_changed && !new_error && !closed_pending {
                     return;
                 }
-                let err = if error_check || relevant_changed {
+                let err = if new_error && this.awaiting_command_result {
                     vm.model.last_error.clone()
                 } else {
-                    this.last_seen_error.clone()
+                    None
                 };
                 (
                     tuple,
                     vm.model.policy_mode,
                     vm.model.sandbox_enabled,
-                    t_rev,
+                    revs.transcript,
+                    vm.model.bridge_closed,
+                    vm.model.error_seq,
                     vm.model.last_models_sync.is_some(),
                     vm.model.last_approver_test.is_some(),
                     err,
@@ -1605,33 +1612,45 @@ impl SettingsModal {
             this.last_sandbox_enabled = sandbox_enabled;
             this.last_transcript_rev = transcript_rev;
 
-            let mut error_triggered = false;
-            if current_error != this.last_seen_error {
-                this.last_seen_error.clone_from(&current_error);
-                if let Some(err) = current_error
-                    && this.awaiting_command_result
-                {
-                    this.feedback = Some((err, true));
-                    this.awaiting_command_result = false;
-                    // Re-hydrate Sandbox controls from the authoritative snapshot so a rejected
-                    // path or toggle never remains displayed as a ghost entry.
-                    this.sandbox_dirty = false;
-                    this.hydrated_sandbox_key = None;
-                    error_triggered = true;
-                }
+            let new_error = error_seq != this.last_seen_error_seq;
+            if new_error {
+                this.last_seen_error_seq = error_seq;
             }
 
-            if !relevant_changed && !error_triggered {
+            let mut state_reset = false;
+            if this.models_syncing && (sync_done || bridge_closed || new_error) {
+                this.models_syncing = false;
+                state_reset = true;
+            }
+            if this.approver_testing && (test_done || bridge_closed || new_error) {
+                this.approver_testing = false;
+                state_reset = true;
+            }
+            if new_error
+                && let Some(err) = current_error
+                && this.awaiting_command_result
+            {
+                this.feedback = Some((err, true));
+                this.awaiting_command_result = false;
+                // Re-hydrate optimistic Sandbox & Approver controls from the authoritative
+                // snapshot so rejected paths or failed removals never stick in local form state.
+                this.sandbox_dirty = false;
+                this.hydrated_sandbox_key = None;
+                this.hydrated_approval_key = None;
+                state_reset = true;
+            } else if bridge_closed && this.awaiting_command_result {
+                this.awaiting_command_result = false;
+                this.sandbox_dirty = false;
+                this.hydrated_sandbox_key = None;
+                this.hydrated_approval_key = None;
+                state_reset = true;
+            }
+
+            if !relevant_changed && !state_reset {
                 return;
             }
 
-            if this.models_syncing && sync_done {
-                this.models_syncing = false;
-            }
-            if this.approver_testing && test_done {
-                this.approver_testing = false;
-            }
-            if (config_changed || error_triggered) && this.sync_from_snapshot(cx) {
+            if (config_changed || state_reset) && this.sync_from_snapshot(cx) {
                 this.awaiting_command_result = false;
             }
             cx.notify();
@@ -1649,7 +1668,7 @@ impl SettingsModal {
 
     fn send_settings_command(&mut self, cmd: UiCommand, cx: &mut Context<Self>) {
         let vm = self.session.read(cx);
-        self.last_seen_error = vm.model.last_error.clone();
+        self.last_seen_error_seq = vm.model.error_seq;
         self.last_transcript_rev = vm.revisions().transcript;
         self.awaiting_command_result = true;
         cx.emit(SettingsModalEvent::SendCommand(cmd));
@@ -2000,13 +2019,11 @@ impl SettingsModal {
                 self.send_settings_command(
                     UiCommand::UpsertCustomModel {
                         id,
+                        previous_id: renamed_from,
                         config: Box::new(config),
                     },
                     cx,
                 );
-                if let Some(old_id) = renamed_from {
-                    self.send_settings_command(UiCommand::RemoveCustomModel { id: old_id }, cx);
-                }
                 cx.notify();
             }
             Err(err) => {

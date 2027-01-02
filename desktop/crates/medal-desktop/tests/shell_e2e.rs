@@ -129,6 +129,18 @@ where
     }
 }
 
+/// Shut down the shell's session and wait until every bridge has fully closed.
+///
+/// `#[gpui::test]` forbids parking before running `on_app_quit` hooks, so a bridge still draining
+/// on the real Tokio runtime at test end would panic with "parked with nothing left to run".
+fn shutdown_and_drain_bridges(shell: &gpui::Entity<MainShell>, cx: &mut VisualTestContext) {
+    cx.background_executor.allow_parking();
+    shell.update(cx, |s, _cx| s.shutdown_session());
+    wait_until(cx, WAIT_TIMEOUT, "all session bridges closed", |cx| {
+        shell.update(cx, |s, _cx| !s.has_live_bridges())
+    });
+}
+
 #[gpui::test]
 fn unconfigured_cold_launch_is_non_blocking_and_routes_to_models_settings(cx: &mut TestAppContext) {
     let ws = tempdir().expect("workspace tempdir");
@@ -212,10 +224,7 @@ fn unconfigured_cold_launch_is_non_blocking_and_routes_to_models_settings(cx: &m
         assert_eq!(state.settings_section, SettingsSection::Approver);
     });
 
-    // App quit can still be awaiting the real Tokio bridge after GPUI goes idle.
-    vcx.background_executor.allow_parking();
-    shell.update(vcx, |s, _cx| s.shutdown_session());
-    vcx.run_until_parked();
+    shutdown_and_drain_bridges(&shell, vcx);
 }
 
 #[gpui::test]
@@ -327,10 +336,7 @@ fn configured_offline_provider_streams_and_populates_transcript(cx: &mut TestApp
         );
     });
 
-    // App quit can still be awaiting the real Tokio bridge after GPUI goes idle.
-    vcx.background_executor.allow_parking();
-    shell.update(vcx, |s, _cx| s.shutdown_session());
-    vcx.run_until_parked();
+    shutdown_and_drain_bridges(&shell, vcx);
 }
 
 #[gpui::test]
@@ -743,10 +749,7 @@ fn policy_mode_yolo_opens_confirm_modal_instead_of_bypassing(cx: &mut TestAppCon
         })
     });
 
-    // App quit can still be awaiting the real Tokio bridge after GPUI goes idle.
-    vcx.background_executor.allow_parking();
-    shell.update(vcx, |s, _cx| s.shutdown_session());
-    vcx.run_until_parked();
+    shutdown_and_drain_bridges(&shell, vcx);
 }
 
 async fn seed_persisted_session(
@@ -965,10 +968,7 @@ fn cross_project_sidebar_lists_all_workspaces_and_switches_projects_smoothly(
         }));
     });
 
-    // App quit can still be awaiting the real Tokio bridge after GPUI goes idle.
-    vcx.background_executor.allow_parking();
-    shell.update(vcx, |s, _cx| s.shutdown_session());
-    vcx.run_until_parked();
+    shutdown_and_drain_bridges(&shell, vcx);
 }
 
 #[gpui::test]
@@ -1231,9 +1231,7 @@ fn resize_drag_clamps_bounds_and_clears_stuck_drag_without_button(cx: &mut TestA
     assert!(drawer.right() <= px(metrics::WINDOW_MIN_WIDTH));
     assert!(context.right() < drawer.left());
 
-    vcx.background_executor.allow_parking();
-    shell.update(vcx, |s, _cx| s.shutdown_session());
-    vcx.run_until_parked();
+    shutdown_and_drain_bridges(&shell, vcx);
 }
 
 #[gpui::test]
@@ -1317,7 +1315,5 @@ fn event_batching_applies_high_frequency_stream_burst_cleanly(cx: &mut TestAppCo
         }));
     });
 
-    vcx.background_executor.allow_parking();
-    shell.update(vcx, |s, _cx| s.shutdown_session());
-    vcx.run_until_parked();
+    shutdown_and_drain_bridges(&shell, vcx);
 }

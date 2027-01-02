@@ -111,10 +111,27 @@ fn theme_set() -> &'static ThemeSet {
     THEME_SET.get_or_init(ThemeSet::load_defaults)
 }
 
+static PREWARM_READY_TX: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+
+fn prewarm_ready_tx() -> &'static tokio::sync::watch::Sender<bool> {
+    PREWARM_READY_TX.get_or_init(|| tokio::sync::watch::channel(is_syntax_engine_ready()).0)
+}
+
+/// Subscribe to a one-shot readiness notification that flips to `true` as soon as
+/// [`prewarm_syntax_highlighter`] finishes loading `syntect` syntax and theme sets.
+pub fn subscribe_syntax_ready() -> tokio::sync::watch::Receiver<bool> {
+    let tx = prewarm_ready_tx();
+    if is_syntax_engine_ready() {
+        let _ = tx.send(true);
+    }
+    tx.subscribe()
+}
+
 /// Spawn a detached background thread to pre-load `syntect` syntax and theme sets off the UI
 /// thread. Calling this multiple times is cheap and idempotent.
 pub fn prewarm_syntax_highlighter() {
     if is_syntax_engine_ready() {
+        let _ = prewarm_ready_tx().send(true);
         return;
     }
     if PREWARM_STARTED
@@ -123,11 +140,13 @@ pub fn prewarm_syntax_highlighter() {
     {
         return;
     }
+    let ready_tx = prewarm_ready_tx();
     let spawned = std::thread::Builder::new()
         .name("medal-syntect-prewarm".to_owned())
-        .spawn(|| {
+        .spawn(move || {
             let _ = syntax_set();
             let _ = theme_set();
+            let _ = ready_tx.send(true);
         });
     if spawned.is_err() {
         PREWARM_STARTED.store(false, Ordering::Release);

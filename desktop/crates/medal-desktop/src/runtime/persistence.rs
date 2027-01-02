@@ -166,35 +166,24 @@ pub fn sanitize_preferences(prefs: &mut DesktopPreferences) {
 }
 
 fn evict_stale_last_sessions(prefs: &mut DesktopPreferences) {
-    if prefs.last_session_by_workspace.len() <= MAX_LAST_SESSION_ENTRIES {
-        return;
-    }
-    let overflow = prefs.last_session_by_workspace.len() - MAX_LAST_SESSION_ENTRIES;
-    // Always preserve active/recent workspaces; evict non-recent entries first, then oldest recent.
-    let mut non_recent: Vec<PathBuf> = prefs
-        .last_session_by_workspace
-        .keys()
-        .filter(|ws| !prefs.recent_workspaces.contains(ws))
-        .cloned()
-        .collect();
-    let mut removed = 0usize;
-    for key in non_recent.drain(..) {
-        if removed >= overflow {
+    while prefs.last_session_by_workspace.len() > MAX_LAST_SESSION_ENTRIES {
+        // Evict entries outside `recent_workspaces` first, preferring the oldest UUIDv7 session.
+        let evict_key = prefs
+            .last_session_by_workspace
+            .iter()
+            .filter(|(ws, _)| !prefs.recent_workspaces.contains(ws))
+            .min_by_key(|(_, sid)| sid.as_uuid().as_bytes().to_owned())
+            .or_else(|| {
+                prefs
+                    .last_session_by_workspace
+                    .iter()
+                    .min_by_key(|(_, sid)| sid.as_uuid().as_bytes().to_owned())
+            })
+            .map(|(ws, _)| ws.clone());
+        let Some(key) = evict_key else {
             break;
-        }
-        if prefs.last_session_by_workspace.remove(&key).is_some() {
-            removed += 1;
-        }
-    }
-    if removed < overflow {
-        for ws in prefs.recent_workspaces.iter().rev() {
-            if removed >= overflow {
-                break;
-            }
-            if prefs.last_session_by_workspace.remove(ws).is_some() {
-                removed += 1;
-            }
-        }
+        };
+        prefs.last_session_by_workspace.remove(&key);
     }
 }
 
