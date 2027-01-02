@@ -1,20 +1,24 @@
 //! Fuzzy model switcher and segmented thinking effort selector modal.
 
 use std::fmt;
+use std::sync::Arc;
 
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use medal_protocol::{ModelPricing, ReasoningEffort, ThinkingConfig, WireProtocol};
 
 use crate::runtime::protocol::{CatalogModelChoice, UiCommand};
 use crate::state::{AppState, SessionViewModel};
 use crate::theme::{MedalTheme, metrics};
-use crate::ui::primitives::{
-    BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome,
-};
+use crate::ui::primitives::icons::{self, IconName};
+use crate::ui::primitives::{BadgeTone, ButtonVariant, TextEditor, TextEditorEvent, chrome};
+
+/// Uniform outer row height (in logical pixels) for [`uniform_list`] virtualization.
+const MODEL_ROW_HEIGHT_PX: f32 = 48.0;
 
 /// Segmented thinking-effort option rendered inside [`ModelPickerModal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -258,7 +262,15 @@ pub struct ModelPickerModal {
     query: String,
     selected_index: usize,
     selected_effort: ThinkingEffortChoice,
-    scroll_handle: ScrollHandle,
+    last_session_thinking: ThinkingConfig,
+    last_session_revs: (u64, u64, u64),
+    last_app_catalog: Arc<Vec<CatalogModelChoice>>,
+    cached_catalog: Arc<Vec<CatalogModelChoice>>,
+    cached_query: String,
+    cached_active_model: (String, String),
+    cached_filtered: Vec<usize>,
+    filter_recompute_count: usize,
+    scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
     session_subscription: Subscription,
@@ -289,19 +301,38 @@ impl ModelPickerModal {
         session: Entity<SessionViewModel>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let selected_effort = ThinkingEffortChoice::from_config(&session.read(cx).model.thinking);
+        let (selected_effort, last_session_thinking, last_session_revs) = {
+            let model = &session.read(cx).model;
+            (
+                ThinkingEffortChoice::from_config(&model.thinking),
+                model.thinking.clone(),
+                (
+                    model.revisions.config,
+                    model.revisions.modals,
+                    model.revisions.header,
+                ),
+            )
+        };
+        let last_app_catalog = Arc::clone(&app_state.read(cx).catalog_models);
         let filter_editor =
             cx.new(|cx| TextEditor::single_line("Search by model or provider…", cx));
 
         let mut subscriptions = Vec::new();
-        subscriptions.push(cx.observe(&app_state, |_this, _state, cx| cx.notify()));
+        subscriptions.push(cx.observe(&app_state, |this, state, cx| {
+            let next_catalog = &state.read(cx).catalog_models;
+            if Arc::ptr_eq(&this.last_app_catalog, next_catalog) {
+                return;
+            }
+            this.last_app_catalog = Arc::clone(next_catalog);
+            cx.notify();
+        }));
         subscriptions.push(cx.subscribe(
             &filter_editor,
             |this, _editor, event: &TextEditorEvent, cx| match event {
-                TextEditorEvent::Change(text) => {
+                TextEditorEvent::Change(text) if this.query != *text => {
                     this.query.clone_from(text);
                     this.selected_index = 0;
-                    this.scroll_handle.scroll_to_item(0);
+                    this.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
                 }
                 TextEditorEvent::Submit => {
@@ -316,25 +347,45 @@ impl ModelPickerModal {
 
         let session_subscription = Self::observe_session(&session, cx);
 
-        Self {
+        let mut modal = Self {
             app_state,
             session,
             filter_editor,
             query: String::new(),
             selected_index: 0,
             selected_effort,
-            scroll_handle: ScrollHandle::new(),
+            last_session_thinking,
+            last_session_revs,
+            last_app_catalog,
+            cached_catalog: Arc::new(Vec::new()),
+            cached_query: String::new(),
+            cached_active_model: (String::new(), String::new()),
+            cached_filtered: Vec::new(),
+            filter_recompute_count: 0,
+            scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
             session_subscription,
-        }
+        };
+        modal.ensure_filtered_cache(cx);
+        modal
     }
 
     /// Rebind the modal to a newly active tab's [`SessionViewModel`].
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
-        self.selected_effort = ThinkingEffortChoice::from_config(&session.read(cx).model.thinking);
+        {
+            let model = &session.read(cx).model;
+            self.selected_effort = ThinkingEffortChoice::from_config(&model.thinking);
+            self.last_session_thinking = model.thinking.clone();
+            self.last_session_revs = (
+                model.revisions.config,
+                model.revisions.modals,
+                model.revisions.header,
+            );
+        }
         self.session_subscription = Self::observe_session(&session, cx);
         self.session = session;
+        self.ensure_filtered_cache(cx);
         cx.notify();
     }
 
@@ -350,37 +401,77 @@ impl ModelPickerModal {
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
         cx.observe(session, |this, session, cx| {
-            this.selected_effort =
-                ThinkingEffortChoice::from_config(&session.read(cx).model.thinking);
+            let (next_revs, next_thinking) = {
+                let model = &session.read(cx).model;
+                (
+                    (
+                        model.revisions.config,
+                        model.revisions.modals,
+                        model.revisions.header,
+                    ),
+                    model.thinking.clone(),
+                )
+            };
+            if next_revs == this.last_session_revs {
+                return;
+            }
+            this.last_session_revs = next_revs;
+
+            // Only overwrite the user's selected effort when the backend's thinking config
+            // actually transitioned (so unrelated catalog/header updates before `SetThinking`
+            // round-trips never clobber the user's click).
+            if next_thinking != this.last_session_thinking {
+                this.last_session_thinking = next_thinking;
+                this.selected_effort =
+                    ThinkingEffortChoice::from_config(&this.last_session_thinking);
+            }
             cx.notify();
         })
     }
 
-    fn catalog_models<'a>(&self, cx: &'a App) -> &'a [CatalogModelChoice] {
-        let from_app = &self.app_state.read(cx).catalog_models;
+    fn catalog_models_arc(&self, cx: &App) -> Arc<Vec<CatalogModelChoice>> {
+        let from_app = Arc::clone(&self.app_state.read(cx).catalog_models);
         if from_app.is_empty() {
-            &self.session.read(cx).model.catalog_models
+            Arc::clone(&self.session.read(cx).model.catalog_models)
         } else {
             from_app
         }
     }
 
-    fn filtered_indices(&self, cx: &App) -> Vec<usize> {
-        let models = self.catalog_models(cx);
-        let mut indices = filter_catalog_models(models, &self.query);
+    fn ensure_filtered_cache(&mut self, cx: &App) {
+        let catalog = self.catalog_models_arc(cx);
+        let active_key = {
+            let model = &self.session.read(cx).model;
+            (model.provider_id.clone(), model.model_id.clone())
+        };
+        let is_valid = self.filter_recompute_count > 0
+            && Arc::ptr_eq(&self.cached_catalog, &catalog)
+            && self.cached_query == self.query
+            && self.cached_active_model == active_key;
+        if is_valid {
+            return;
+        }
+
+        let mut indices = filter_catalog_models(&catalog, &self.query);
         if self.query.trim().is_empty() {
             indices.sort_by_key(|&ix| {
-                (
-                    !self.is_active_model(&models[ix], cx),
-                    !models[ix].auth_ready,
-                )
+                let choice = &catalog[ix];
+                let is_active = active_key.1 == choice.model_id
+                    && (active_key.0.is_empty() || active_key.0 == choice.provider_id);
+                (!is_active, !choice.auth_ready)
             });
         }
-        indices
+
+        self.cached_catalog = catalog;
+        self.cached_query.clone_from(&self.query);
+        self.cached_active_model = active_key;
+        self.cached_filtered = indices;
+        self.filter_recompute_count = self.filter_recompute_count.saturating_add(1);
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.filtered_indices(cx).len();
+        self.ensure_filtered_cache(cx);
+        let count = self.cached_filtered.len();
         if count == 0 {
             self.selected_index = 0;
             return;
@@ -392,7 +483,8 @@ impl ModelPickerModal {
             (current + 1) % count
         };
         self.selected_index = next;
-        self.scroll_handle.scroll_to_item(next);
+        self.scroll_handle
+            .scroll_to_item(next, ScrollStrategy::Center);
         cx.notify();
     }
 
@@ -419,10 +511,9 @@ impl ModelPickerModal {
     }
 
     fn confirm_selected_model(&mut self, cx: &mut Context<Self>) {
-        let models = self.catalog_models(cx);
-        let indices = self.filtered_indices(cx);
-        if let Some(&model_idx) = indices.get(self.selected_index)
-            && let Some(choice) = models.get(model_idx)
+        self.ensure_filtered_cache(cx);
+        if let Some(&model_idx) = self.cached_filtered.get(self.selected_index)
+            && let Some(choice) = self.cached_catalog.get(model_idx)
         {
             let spec = choice.qualified_id();
             self.select_model_spec(spec, cx);
@@ -491,11 +582,13 @@ impl ModelPickerModal {
 
         for choice in ThinkingEffortChoice::ALL {
             let active = self.selected_effort == choice;
-            let (bg, text_color, border_color, weight) = if active {
+            let (bg, text_color, border_color, hover_bg, hover_text, weight) = if active {
                 (
                     theme.accent,
                     theme.text_inverse,
                     theme.accent,
+                    theme.accent_hover,
+                    theme.text_inverse,
                     FontWeight::SEMIBOLD,
                 )
             } else {
@@ -503,6 +596,8 @@ impl ModelPickerModal {
                     theme.bg_canvas.opacity(0.0),
                     theme.text_secondary,
                     theme.bg_canvas.opacity(0.0),
+                    theme.bg_surface_hover,
+                    theme.text_primary,
                     FontWeight::MEDIUM,
                 )
             };
@@ -525,7 +620,7 @@ impl ModelPickerModal {
                     .font_weight(weight)
                     .text_color(text_color)
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.bg_surface_hover).text_color(theme.text_primary))
+                    .hover(move |s| s.bg(hover_bg).text_color(hover_text))
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.apply_thinking_effort(choice, cx);
                     }))
@@ -543,10 +638,17 @@ impl ModelPickerModal {
             .bg(theme.bg_sidebar)
             .child(
                 div()
-                    .text_size(MedalTheme::text_xs())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_secondary)
-                    .child("Thinking Effort"),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icons::icon_xs(IconName::Sparkles, theme.text_muted))
+                    .child(
+                        div()
+                            .text_size(MedalTheme::text_xs())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_secondary)
+                            .child("Thinking Effort"),
+                    ),
             )
             .child(segments)
     }
@@ -557,17 +659,20 @@ impl ModelPickerModal {
         is_highlighted: bool,
         is_active: bool,
         theme: &MedalTheme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let bg = if is_highlighted {
-            theme.bg_surface_active
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let (bg, border, hover_bg) = if is_highlighted {
+            (
+                theme.bg_surface_active,
+                theme.accent_border,
+                theme.bg_surface_active,
+            )
         } else {
-            theme.bg_canvas.opacity(0.0)
-        };
-        let border = if is_highlighted {
-            theme.accent_border
-        } else {
-            theme.bg_canvas.opacity(0.0)
+            (
+                theme.bg_canvas.opacity(0.0),
+                theme.bg_canvas.opacity(0.0),
+                theme.bg_surface_hover,
+            )
         };
         let spec = choice.qualified_id();
         let provider_tone = if choice.auth_ready {
@@ -577,14 +682,14 @@ impl ModelPickerModal {
         };
         let checkmark = if is_active {
             div()
-                .w(px(14.0))
+                .w(px(16.0))
                 .flex_shrink_0()
-                .text_size(MedalTheme::text_sm())
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme.accent)
-                .child("✓")
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icons::icon_sm(IconName::Check, theme.accent))
         } else {
-            div().w(px(14.0)).flex_shrink_0()
+            div().w(px(16.0)).flex_shrink_0()
         };
 
         let mut title_stack = div().flex().flex_col().min_w_0().flex_1().child(
@@ -610,42 +715,44 @@ impl ModelPickerModal {
             );
         }
 
-        div()
-            .id(("model-picker-row", row_idx))
-            .flex_shrink_0()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(MedalTheme::space_2())
-            .px(MedalTheme::space_3())
-            .py(px(7.0))
-            .rounded(MedalTheme::radius_md())
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .cursor_pointer()
-            .hover(|s| s.bg(theme.bg_surface_hover))
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                this.selected_index = row_idx;
-                this.select_model_spec(spec.clone(), cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(MedalTheme::space_2())
-                    .min_w_0()
-                    .flex_1()
-                    .child(checkmark)
-                    .child(chrome::badge(
-                        choice.provider_id.clone(),
-                        provider_tone,
-                        theme,
-                    ))
-                    .child(title_stack),
-            )
-            .child(render_model_badges(choice, theme))
+        // Fixed outer height (48px = 46px row + 2px bottom gutter) guarantees accurate
+        // `uniform_list` virtualization across single- and two-line model rows.
+        div().w_full().h(px(MODEL_ROW_HEIGHT_PX)).pb(px(2.0)).child(
+            div()
+                .id(("model-picker-row", row_idx))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(MedalTheme::space_2())
+                .px(MedalTheme::space_3())
+                .rounded(MedalTheme::radius_md())
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.selected_index = row_idx;
+                    this.select_model_spec(spec.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(MedalTheme::space_2())
+                        .min_w_0()
+                        .flex_1()
+                        .child(checkmark)
+                        .child(chrome::badge(
+                            choice.provider_id.clone(),
+                            provider_tone,
+                            theme,
+                        ))
+                        .child(title_stack),
+                )
+                .child(render_model_badges(choice, theme)),
+        )
     }
 
     fn render_empty_or_fallback(
@@ -705,51 +812,66 @@ impl Render for ModelPickerModal {
     #[allow(clippy::too_many_lines)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
-        let models: Vec<CatalogModelChoice> = self.catalog_models(cx).to_vec();
-        let filtered = self.filtered_indices(cx);
+        self.ensure_filtered_cache(cx);
 
-        if filtered.is_empty() {
+        let total_models = self.cached_catalog.len();
+        let filtered_len = self.cached_filtered.len();
+
+        if filtered_len == 0 {
             self.selected_index = 0;
-        } else if self.selected_index >= filtered.len() {
-            self.selected_index = filtered.len() - 1;
+        } else if self.selected_index >= filtered_len {
+            self.selected_index = filtered_len - 1;
         }
 
-        let mut list = div()
-            .id("model-picker-list")
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll_handle)
-            .min_h_0()
-            .max_h(px(340.0).min(window.viewport_size().height * 0.52))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
+        let max_list_h = (340.0_f32).min(f32::from(window.viewport_size().height) * 0.52);
+        let list_body: gpui::AnyElement = if filtered_len == 0 {
+            div()
+                .w_full()
+                .p(MedalTheme::space_2())
+                .child(self.render_empty_or_fallback(&theme, cx))
+                .into_any_element()
+        } else {
+            let clamped_rows = f32::from(u16::try_from(filtered_len).unwrap_or(u16::MAX));
+            let content_h = clamped_rows * MODEL_ROW_HEIGHT_PX + metrics::SPACE_2 * 2.0;
+            let list_h = px(content_h.min(max_list_h).max(MODEL_ROW_HEIGHT_PX));
+            let list_el = uniform_list(
+                "model-picker-list",
+                filtered_len,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    this.ensure_filtered_cache(cx);
+                    let mut rows = Vec::with_capacity(range.len());
+                    for row_idx in range {
+                        if let Some(&model_idx) = this.cached_filtered.get(row_idx)
+                            && let Some(choice) = this.cached_catalog.get(model_idx)
+                        {
+                            let is_highlighted = row_idx == this.selected_index;
+                            let is_active = this.is_active_model(choice, cx);
+                            rows.push(Self::render_model_row(
+                                row_idx,
+                                choice,
+                                is_highlighted,
+                                is_active,
+                                &theme,
+                                cx,
+                            ));
+                        }
+                    }
+                    rows
+                }),
+            )
+            .track_scroll(self.scroll_handle.clone())
+            .w_full()
+            .h(list_h)
             .p(MedalTheme::space_2());
+            list_el.into_any_element()
+        };
 
-        if filtered.is_empty() {
-            list = list.child(self.render_empty_or_fallback(&theme, cx));
-        } else {
-            for (row_idx, &model_idx) in filtered.iter().enumerate() {
-                if let Some(choice) = models.get(model_idx) {
-                    let is_highlighted = row_idx == self.selected_index;
-                    let is_active = self.is_active_model(choice, cx);
-                    list = list.child(Self::render_model_row(
-                        row_idx,
-                        choice,
-                        is_highlighted,
-                        is_active,
-                        &theme,
-                        cx,
-                    ));
-                }
-            }
-        }
-
-        let footer_summary = if filtered.is_empty() && !self.query.trim().is_empty() {
+        let footer_summary = if filtered_len == 0 && !self.query.trim().is_empty() {
             "Custom model ID".to_owned()
-        } else if filtered.len() == models.len() {
-            format!("{} models", models.len())
+        } else if filtered_len == total_models {
+            format!("{total_models} models")
         } else {
-            format!("{} of {} models", filtered.len(), models.len())
+            format!("{filtered_len} of {total_models} models")
         };
 
         chrome::card_shell(&theme)
@@ -768,12 +890,12 @@ impl Render for ModelPickerModal {
                     .gap(MedalTheme::space_2())
                     .px(MedalTheme::space_4())
                     .py(MedalTheme::space_3())
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Model"))
+                    .child(icons::icon_sm(IconName::Search, theme.text_muted))
                     .child(div().flex_1().min_w_0().child(self.filter_editor.clone()))
                     .child(
-                        chrome::icon_button(
+                        chrome::svg_icon_button(
                             "model-picker-close-btn",
-                            "×",
+                            IconName::X,
                             ButtonVariant::Ghost,
                             &theme,
                         )
@@ -787,7 +909,7 @@ impl Render for ModelPickerModal {
             .child(chrome::divider(&theme))
             .child(self.render_effort_bar(&theme, cx))
             .child(chrome::divider(&theme))
-            .child(list)
+            .child(list_body)
             .child(chrome::divider(&theme))
             .child(
                 div()
@@ -804,18 +926,27 @@ impl Render for ModelPickerModal {
                             .child(footer_summary),
                     )
                     .child(
-                        chrome::button(
-                            "model-picker-refresh-btn",
-                            "Refresh Catalog",
-                            ButtonVariant::Ghost,
-                            ButtonSize::Sm,
-                            &theme,
-                        )
-                        .on_click(cx.listener(
-                            |_this, _ev, _window, cx| {
+                        div()
+                            .id("model-picker-refresh-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(MedalTheme::radius_sm())
+                            .text_size(MedalTheme::text_xs())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(theme.bg_surface_hover).text_color(theme.text_primary)
+                            })
+                            .active(move |s| s.bg(theme.bg_surface_active))
+                            .on_click(cx.listener(|_this, _ev, _window, cx| {
                                 cx.emit(ModelPickerEvent::SendCommand(UiCommand::RefreshCatalog));
-                            },
-                        )),
+                            }))
+                            .child(icons::icon_xs(IconName::RefreshCw, theme.text_secondary))
+                            .child("Refresh Catalog"),
                     ),
             )
     }
@@ -1084,5 +1215,95 @@ mod tests {
                 .iter()
                 .any(|ev| matches!(ev, ModelPickerEvent::Close))
         );
+    }
+
+    #[gpui::test]
+    fn model_picker_caches_filtered_indices_and_preserves_effort_during_streaming(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::path::PathBuf;
+
+        use medal_protocol::TurnId;
+
+        use crate::runtime::protocol::BridgeEvent;
+        use crate::state::types::{DesktopPreferences, TabId};
+
+        let app_state = cx.update(|cx| {
+            cx.set_global(MedalTheme::dark());
+            AppState::create(DesktopPreferences::default(), cx)
+        });
+        let session = cx.update(|cx| {
+            SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/medal-picker-cache"), cx)
+        });
+        app_state.update(cx, |state, cx| {
+            state.set_catalog(sample_models(), Vec::new(), Vec::new(), cx);
+        });
+
+        let app_clone = app_state.clone();
+        let session_clone = session.clone();
+        let (picker, vcx) = cx.add_window_view(|window, cx| {
+            let modal = ModelPickerModal::new(app_clone, session_clone, cx);
+            window.activate_window();
+            modal.focus_filter(window, cx);
+            modal
+        });
+        vcx.run_until_parked();
+
+        let initial_recomputes = picker.read_with(vcx, |p, _| p.filter_recompute_count);
+
+        // Moving selection must reuse cached filtered indices without re-scoring.
+        vcx.simulate_keystrokes("down down");
+        vcx.run_until_parked();
+        picker.read_with(vcx, |p, _| {
+            assert_eq!(p.filter_recompute_count, initial_recomputes);
+            assert_eq!(p.selected_index, 2);
+        });
+
+        // User selects High effort; streaming deltas & catalog refresh before `ThinkingChanged`
+        // must NOT overwrite `selected_effort`.
+        picker.update(vcx, |p, cx| {
+            p.apply_thinking_effort(ThinkingEffortChoice::High, cx);
+        });
+        let turn_id = TurnId::new();
+        for _ in 0..4 {
+            session.update(vcx, |vm, cx| {
+                let _ = vm.apply_event(
+                    BridgeEvent::StreamBatch {
+                        turn_id,
+                        text_delta: "tok ".to_owned(),
+                        thinking_delta: String::new(),
+                    },
+                    cx,
+                );
+            });
+        }
+        // Even a CatalogUpdated bump (config/modals rev) must keep pending user effort until
+        // `ThinkingChanged` actually changes `model.thinking`.
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(
+                BridgeEvent::CatalogUpdated {
+                    models: sample_models(),
+                    configured_providers: Vec::new(),
+                    permission_rules: Vec::new(),
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        picker.read_with(vcx, |p, _| {
+            assert_eq!(p.selected_effort, ThinkingEffortChoice::High);
+        });
+
+        // Once the query changes, the filtered cache recomputes exactly once.
+        picker.update(vcx, |p, cx| {
+            p.filter_editor
+                .update(cx, |ed, cx| ed.set_text("astra", cx));
+        });
+        vcx.run_until_parked();
+        picker.read_with(vcx, |p, _| {
+            assert_eq!(p.filter_recompute_count, initial_recomputes + 1);
+            assert_eq!(p.cached_filtered.len(), 1);
+        });
     }
 }
