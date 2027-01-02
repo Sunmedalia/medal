@@ -1507,7 +1507,15 @@ async fn apply_switch_model(client: &mut Client, model: &str, event_tx: &BridgeE
             if !emit_catalog_updated(client.host(), event_tx).await {
                 return false;
             }
-            emit_config_snapshot(client.host(), event_tx).await
+            if !emit_config_snapshot(client.host(), event_tx).await {
+                return false;
+            }
+            if let Ok(status) = client.status().await
+                && !send_event(event_tx, BridgeEvent::StatusUpdated(status)).await
+            {
+                return false;
+            }
+            true
         }
         Err(err) => emit_notice(event_tx, format!("Failed to switch model: {err}"), true).await,
     }
@@ -4763,5 +4771,88 @@ mod tests {
             }
             other => panic!("expected ToolProgressBatch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn switch_model_emits_catalog_config_snapshot_and_status_updated() {
+        let ws = tempdir().expect("workspace tempdir");
+        let sessions = tempdir().expect("sessions tempdir");
+        let rt = TokioRuntime::new().expect("tokio runtime");
+
+        let builtin = ModelCatalog::builtin();
+        let target_model = builtin
+            .list_entries(Some("anthropic"))
+            .into_iter()
+            .find(|entry| entry.model_id != "claude-sonnet-5-6")
+            .map(|entry| entry.model_id.clone())
+            .expect("second builtin anthropic model");
+
+        let provider = Arc::new(OfflineProvider::with_steps(Vec::new()));
+        let mut launch = make_offline_launch(ws.path(), sessions.path(), provider);
+        let mut auth = AuthStore::new();
+        auth.insert(
+            "anthropic",
+            StoredCredential::ApiKey {
+                key: "sk-ant-offline-test-key".to_owned(),
+                base_url: None,
+                protocol: None,
+            },
+        );
+        launch.options.auth_store = Some(auth);
+        let bridge = spawn_session_bridge_with_launch(&rt, launch, None);
+
+        rt.handle().block_on(async move {
+            assert!(matches!(
+                recv_event(&bridge).await,
+                BridgeEvent::SessionOpened { .. }
+            ));
+            assert!(matches!(
+                recv_event(&bridge).await,
+                BridgeEvent::CatalogUpdated { .. }
+            ));
+            assert!(matches!(
+                recv_event(&bridge).await,
+                BridgeEvent::ConfigSnapshot(_)
+            ));
+
+            bridge
+                .send(UiCommand::SwitchModel {
+                    model: target_model.clone(),
+                })
+                .await
+                .expect("send switch model");
+
+            let mut saw_model_changed = false;
+            let mut saw_catalog = false;
+            let mut saw_config = false;
+            let mut saw_status = false;
+            for _ in 0..8 {
+                match recv_event(&bridge).await {
+                    BridgeEvent::Agent(AgentEvent::ModelChanged { current, .. })
+                        if current == target_model =>
+                    {
+                        saw_model_changed = true;
+                    }
+                    BridgeEvent::CatalogUpdated { .. } => saw_catalog = true,
+                    BridgeEvent::ConfigSnapshot(_) => saw_config = true,
+                    BridgeEvent::StatusUpdated(status) => {
+                        assert_eq!(status.model, target_model);
+                        saw_status = true;
+                        break;
+                    }
+                    BridgeEvent::Notice {
+                        text,
+                        is_error: true,
+                    } => panic!("unexpected switch_model error notice: {text}"),
+                    _ => {}
+                }
+            }
+            assert!(saw_model_changed, "expected AgentEvent::ModelChanged");
+            assert!(saw_catalog, "expected BridgeEvent::CatalogUpdated");
+            assert!(saw_config, "expected BridgeEvent::ConfigSnapshot");
+            assert!(saw_status, "expected BridgeEvent::StatusUpdated");
+
+            bridge.shutdown_and_wait().await;
+        });
     }
 }

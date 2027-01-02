@@ -287,7 +287,6 @@ fn render_terminal_header(
     theme: &MedalTheme,
     cx: &Context<InspectorView>,
 ) -> Div {
-    let cwd_name = format_workspace_short_name(root);
     let mut left = div()
         .flex_1()
         .min_w_0()
@@ -295,33 +294,32 @@ fn render_terminal_header(
         .items_center()
         .gap(px(6.0))
         .overflow_hidden()
-        .child(icons::icon_xs(IconName::Terminal, theme.text_muted));
+        .child(icons::icon_xs(IconName::Terminal, theme.text_muted).flex_shrink_0());
 
     if let Some(title) = osc_title {
-        left = left
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .font_family(MedalTheme::mono_font())
-                    .text_size(MedalTheme::text_xs())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_primary)
-                    .child(SharedString::from(title.to_owned())),
-            )
-            .child(chrome::badge(cwd_name, BadgeTone::Neutral, theme));
+        left = left.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(MedalTheme::mono_font())
+                .text_size(MedalTheme::text_xs())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .child(SharedString::from(title.to_owned())),
+        );
     } else {
+        let cwd_name = format_workspace_short_name(root);
         left = left
             .child(chrome::badge(cwd_name, BadgeTone::Neutral, theme))
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
+                    .truncate()
                     .text_size(MedalTheme::text_xs())
                     .text_color(theme.text_muted)
-                    .child("Local host shell · unsandboxed"),
+                    .child("Local host shell"),
             );
     }
 
@@ -408,14 +406,15 @@ fn render_terminal_header_actions(
         let root_for_restart = root.to_path_buf();
         actions = actions
             .child(
-                icon_label_button(
+                chrome::svg_icon_button_sized(
                     "shell-clear",
                     IconName::Trash2,
-                    "Clear",
+                    px(13.0),
                     ButtonVariant::Ghost,
-                    ButtonSize::Sm,
                     theme,
                 )
+                .w(px(24.0))
+                .h(px(24.0))
                 .on_click(cx.listener(|this, _, window, cx| {
                     if let Some(shell) = this.terminal_state.shell.clone() {
                         shell.update(cx, super::pty::Terminal::clear);
@@ -424,28 +423,30 @@ fn render_terminal_header_actions(
                 })),
             )
             .child(
-                icon_label_button(
+                chrome::svg_icon_button_sized(
                     "shell-restart",
                     IconName::RotateCcw,
-                    "Restart",
+                    px(13.0),
                     ButtonVariant::Ghost,
-                    ButtonSize::Sm,
                     theme,
                 )
+                .w(px(24.0))
+                .h(px(24.0))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.terminal_state
                         .restart(root_for_restart.clone(), window, cx);
                 })),
             )
             .child(
-                icon_label_button(
+                chrome::svg_icon_button_sized(
                     "shell-kill",
                     IconName::Square,
-                    "Kill",
+                    px(13.0),
                     ButtonVariant::Ghost,
-                    ButtonSize::Sm,
                     theme,
                 )
+                .w(px(24.0))
+                .h(px(24.0))
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(shell) = this.terminal_state.shell.clone() {
                         shell.update(cx, super::pty::Terminal::kill);

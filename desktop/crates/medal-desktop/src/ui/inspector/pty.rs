@@ -901,7 +901,6 @@ impl Terminal {
     /// Toggle whether the terminal is currently visible on screen.
     ///
     /// While hidden, off-thread VT parsing continues silently with zero UI redraws.
-    #[allow(dead_code)]
     pub(super) fn set_visible(&self, visible: bool) {
         let was_visible = self.visible.swap(visible, Ordering::AcqRel);
         if visible && !was_visible {
@@ -916,7 +915,6 @@ impl Terminal {
         !self.preedit.is_empty()
     }
 
-    #[allow(dead_code)]
     pub(super) fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
     }

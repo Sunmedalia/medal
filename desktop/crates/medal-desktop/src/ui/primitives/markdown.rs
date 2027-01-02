@@ -27,6 +27,7 @@ use crate::ui::primitives::MarkdownCacheKey;
 use crate::ui::primitives::chrome;
 use crate::ui::primitives::syntax::{self, HighlightedCodeLine, estimate_highlighted_lines_bytes};
 use crate::ui::primitives::utf16;
+use crate::ui::primitives::{IconName, icons};
 
 /// Default maximum number of parsed Markdown documents retained in the process-global LRU cache.
 pub const DEFAULT_MARKDOWN_CACHE_CAPACITY: usize = 256;
@@ -2351,21 +2352,40 @@ fn render_list(
         .pl(MedalTheme::space_2());
 
     for (idx, item) in items.iter().enumerate() {
-        let (marker_text, marker_color) = match item.task_checked {
-            Some(true) => ("☑".to_owned(), theme.success),
-            Some(false) => ("☐".to_owned(), theme.text_muted),
-            None if ordered => {
+        let marker: AnyElement = if let Some(checked) = item.task_checked {
+            let (icon_name, color) = if checked {
+                (IconName::CheckSquare, theme.success)
+            } else {
+                (IconName::SquareUnchecked, theme.text_muted)
+            };
+            div()
+                .flex_shrink_0()
+                .min_w(px(16.0))
+                .h(px(21.0))
+                .flex()
+                .items_center()
+                .child(icons::icon_sm(icon_name, color))
+                .into_any_element()
+        } else {
+            let (marker_text, marker_color) = if ordered {
                 let num = start.saturating_add(u64::try_from(idx).unwrap_or(u64::MAX));
                 (format!("{num}."), theme.text_muted)
-            }
-            None => {
+            } else {
                 let bullet = match list_depth {
                     0 => "•",
                     1 => "◦",
                     _ => "▪",
                 };
                 (bullet.to_owned(), theme.accent)
-            }
+            };
+            div()
+                .flex_shrink_0()
+                .min_w(px(16.0))
+                .text_size(MedalTheme::text_md())
+                .line_height(relative(1.55))
+                .text_color(marker_color)
+                .child(SharedString::from(marker_text))
+                .into_any_element()
         };
 
         let mut content = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0));
@@ -2387,15 +2407,7 @@ fn render_list(
             .flex_row()
             .items_start()
             .gap(MedalTheme::space_2())
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .min_w(px(16.0))
-                    .text_size(MedalTheme::text_md())
-                    .line_height(relative(1.55))
-                    .text_color(marker_color)
-                    .child(SharedString::from(marker_text)),
-            )
+            .child(marker)
             .child(content);
 
         list_col = list_col.child(row);
