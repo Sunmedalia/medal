@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use gpui::{App, Application};
+use medal_desktop::assets::MedalAssets;
 use medal_desktop::runtime::TokioRuntime;
 
 use medal_desktop::state::WindowRegistry;
@@ -22,37 +23,39 @@ fn main() {
 
     prewarm_syntax_highlighter();
 
-    Application::new().run(|cx: &mut App| {
-        if let Err(err) = TokioRuntime::init_global(cx) {
-            tracing::error!(error = %err, "failed to initialize Tokio runtime");
-            cx.quit();
-            return;
-        }
-        WindowRegistry::init_global(cx);
-
-        register_app_menus_and_keybindings(cx);
-        cx.on_action(|_: &actions::Quit, cx| {
-            cx.quit();
-        });
-        cx.on_action(|_: &actions::NewWindow, cx| {
-            let step_count = u16::try_from(cx.windows().len().min(8)).unwrap_or(1);
-            let cascade = f32::from(step_count) * WINDOW_CASCADE_STEP;
-            if let Err(err) = open_medal_window(None, None, cascade, cx) {
-                tracing::error!(error = %err, "failed to open new Medal Desktop window");
+    Application::new()
+        .with_assets(MedalAssets)
+        .run(|cx: &mut App| {
+            if let Err(err) = TokioRuntime::init_global(cx) {
+                tracing::error!(error = %err, "failed to initialize Tokio runtime");
+                cx.quit();
+                return;
             }
+            WindowRegistry::init_global(cx);
+
+            register_app_menus_and_keybindings(cx);
+            cx.on_action(|_: &actions::Quit, cx| {
+                cx.quit();
+            });
+            cx.on_action(|_: &actions::NewWindow, cx| {
+                let step_count = u16::try_from(cx.windows().len().min(8)).unwrap_or(1);
+                let cascade = f32::from(step_count) * WINDOW_CASCADE_STEP;
+                if let Err(err) = open_medal_window(None, None, cascade, cx) {
+                    tracing::error!(error = %err, "failed to open new Medal Desktop window");
+                }
+            });
+
+            let initial_workspace = std::env::args_os()
+                .nth(1)
+                .and_then(|arg| explicit_workspace(PathBuf::from(arg)));
+
+            if let Err(err) = open_medal_window(initial_workspace, None, 0.0, cx) {
+                tracing::error!(error = %err, "failed to open Medal Desktop window");
+                cx.quit();
+                return;
+            }
+            cx.activate(true);
         });
-
-        let initial_workspace = std::env::args_os()
-            .nth(1)
-            .and_then(|arg| explicit_workspace(PathBuf::from(arg)));
-
-        if let Err(err) = open_medal_window(initial_workspace, None, 0.0, cx) {
-            tracing::error!(error = %err, "failed to open Medal Desktop window");
-            cx.quit();
-            return;
-        }
-        cx.activate(true);
-    });
 }
 
 fn explicit_workspace(path: PathBuf) -> Option<PathBuf> {
