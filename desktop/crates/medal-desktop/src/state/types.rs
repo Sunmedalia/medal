@@ -17,7 +17,7 @@ pub use crate::runtime::protocol::{
     ApproverProfileDraft, ApproverTestTarget, BgJobView, ConfigSnapshot, DefaultSettingsPatch,
     GhAvailability, GhPrState, GitCommitEntry, GitCommitSummary, GitFileChangeKind, GitFileEntry,
     GitFileStatus, GitOverviewView, MemoryFileSummary, PullRequestView, ReviewScope,
-    RuntimePreferencesPatch, RuntimePrefsView, SkillSummary, TerminalOutputChunk,
+    RuntimePreferencesPatch, RuntimePrefsView, SkillSummary,
 };
 use crate::theme::metrics;
 
@@ -329,26 +329,17 @@ pub struct PendingQuestionView {
 pub enum InspectorTab {
     /// Workspace file changes & unified diff preview / restore.
     #[default]
+    #[serde(alias = "context", alias = "timeline")]
     Changes,
     /// Git working-tree status, commit history, GitHub PR status/creation, and AI code review.
     Git,
-    /// Interactive workspace command runner and session background shell jobs.
+    /// Interactive PTY shell and session background shell jobs.
     Terminal,
-    /// Structured `todo_write` task progress & context window token breakdown.
-    Context,
-    /// Active-branch `RewindPoint` timeline for non-destructive fork or file-restoring rewind.
-    Timeline,
 }
 
 impl InspectorTab {
     /// All inspector tabs in canonical display order.
-    pub const ALL: [Self; 5] = [
-        Self::Changes,
-        Self::Git,
-        Self::Terminal,
-        Self::Context,
-        Self::Timeline,
-    ];
+    pub const ALL: [Self; 3] = [Self::Changes, Self::Git, Self::Terminal];
 
     /// Human-readable 1-word tab label.
     pub const fn label(self) -> &'static str {
@@ -356,8 +347,6 @@ impl InspectorTab {
             Self::Changes => "Changes",
             Self::Git => "Git",
             Self::Terminal => "Terminal",
-            Self::Context => "Context",
-            Self::Timeline => "Timeline",
         }
     }
 }
@@ -566,6 +555,14 @@ pub struct WorkspaceFileMatch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_inspector_preferences_open_changes() {
+        for old in ["context", "timeline"] {
+            let tab: super::InspectorTab = serde_json::from_value(serde_json::json!(old)).unwrap();
+            assert_eq!(tab, super::InspectorTab::Changes);
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -1,4 +1,4 @@
-//! Tasks & Context inspector tab displaying structured `todo_write` task progress, a segmented
+//! Tasks & Context popover displaying structured `todo_write` task progress, a segmented
 //! context-budget bar with compaction trigger marker, cumulative token/cache/cost metrics, and a
 //! manual compaction control.
 
@@ -12,7 +12,8 @@ use medal_protocol::{TodoItem, TodoStatus, TokenUsage};
 
 use crate::runtime::protocol::UiCommand;
 use crate::theme::MedalTheme;
-use crate::ui::inspector::{InspectorEvent, InspectorView, disabled_button};
+use crate::ui::composer::{ComposerEvent, ComposerView};
+use crate::ui::inspector::disabled_button;
 use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, chrome};
 
 /// Aggregated completion statistics for the active branch's structured [`TodoItem`] list.
@@ -197,13 +198,13 @@ pub fn format_cache_hit_rate(usage: TokenUsage) -> String {
 /// Format a token count concisely (`"842"`, `"12.4k"`, `"1.2M"`).
 #[allow(clippy::cast_precision_loss)]
 pub fn format_compact_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
-        format!("{:.1}M", (tokens as f64) / 1_000_000.0)
-    } else if tokens >= 1_000 {
-        format!("{:.1}k", (tokens as f64) / 1_000.0)
-    } else {
-        tokens.to_string()
-    }
+    let (scale, suffix) = match tokens {
+        0..=999 => return tokens.to_string(),
+        1_000..=999_999 => (1_000., "k"),
+        _ => (1_000_000., "M"),
+    };
+    let value = format!("{:.1}", tokens as f64 / scale);
+    format!("{}{suffix}", value.trim_end_matches(".0"))
 }
 
 /// Format an optional estimated session USD cost with adaptive decimal precision.
@@ -225,11 +226,11 @@ pub fn format_cost_usd(cost_usd: Option<f64>) -> String {
     }
 }
 
-/// Render the Tasks & Context inspector tab for [`InspectorView`].
-pub(super) fn render_context_tab(
-    view: &InspectorView,
+/// Render the Tasks & Context popover for [`ComposerView`].
+pub(crate) fn render_context_tab(
+    view: &ComposerView,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &mut Context<ComposerView>,
 ) -> AnyElement {
     let (todos, status, cumulative_usage, estimated_cost_usd, is_busy) = {
         let vm = view.session().read(cx);
@@ -475,7 +476,7 @@ fn render_context_budget_section(
     usage: TokenUsage,
     estimated_cost_usd: Option<f64>,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &mut Context<ComposerView>,
 ) -> Div {
     let refresh_btn = chrome::icon_button(
         "inspector-context-refresh",
@@ -484,7 +485,7 @@ fn render_context_budget_section(
         theme,
     )
     .on_click(cx.listener(|_this, _ev, _window, cx| {
-        cx.emit(InspectorEvent::SendCommand(UiCommand::RefreshStatus));
+        cx.emit(ComposerEvent::SendCommand(UiCommand::RefreshStatus));
     }));
 
     let header = div()
@@ -884,11 +885,11 @@ fn render_metric_tile(
 }
 
 fn render_compaction_section(
-    view: &InspectorView,
+    view: &ComposerView,
     needs_compaction: bool,
     is_busy: bool,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &mut Context<ComposerView>,
 ) -> Div {
     let variant = if needs_compaction {
         ButtonVariant::Primary
@@ -1044,6 +1045,9 @@ mod tests {
 
         assert_eq!(format_compact_tokens(0), "0");
         assert_eq!(format_compact_tokens(999), "999");
+        assert_eq!(format_compact_tokens(200_000), "200k");
+        assert_eq!(format_compact_tokens(1_000_000), "1M");
+        assert_eq!(format_compact_tokens(9_300), "9.3k");
         assert_eq!(format_compact_tokens(1_250), "1.2k");
         assert_eq!(format_compact_tokens(1_500_000), "1.5M");
 

@@ -341,6 +341,8 @@ impl Render for ModalHostView {
         };
 
         chrome::modal_backdrop("modal-host-backdrop", &theme)
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_backdrop_key_down))
             .on_mouse_down(

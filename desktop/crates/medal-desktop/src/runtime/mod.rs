@@ -4,8 +4,9 @@ pub mod bridge;
 pub mod git_ops;
 pub mod persistence;
 pub mod protocol;
+pub(crate) mod pty;
 pub mod session_store;
-pub mod terminal;
+
 pub mod workspace_index;
 
 use std::future::Future;

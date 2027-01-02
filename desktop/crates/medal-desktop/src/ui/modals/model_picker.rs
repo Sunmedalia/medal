@@ -6,7 +6,6 @@ use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
-    relative,
 };
 use medal_protocol::{ModelPricing, ReasoningEffort, ThinkingConfig, WireProtocol};
 
@@ -291,7 +290,8 @@ impl ModelPickerModal {
         cx: &mut Context<Self>,
     ) -> Self {
         let selected_effort = ThinkingEffortChoice::from_config(&session.read(cx).model.thinking);
-        let filter_editor = cx.new(|cx| TextEditor::single_line("Search models...", cx));
+        let filter_editor =
+            cx.new(|cx| TextEditor::single_line("Search by model or provider…", cx));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&app_state, |_this, _state, cx| cx.notify()));
@@ -366,7 +366,17 @@ impl ModelPickerModal {
     }
 
     fn filtered_indices(&self, cx: &App) -> Vec<usize> {
-        filter_catalog_models(self.catalog_models(cx), &self.query)
+        let models = self.catalog_models(cx);
+        let mut indices = filter_catalog_models(models, &self.query);
+        if self.query.trim().is_empty() {
+            indices.sort_by_key(|&ix| {
+                (
+                    !self.is_active_model(&models[ix], cx),
+                    !models[ix].auth_ready,
+                )
+            });
+        }
+        indices
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -410,7 +420,7 @@ impl ModelPickerModal {
 
     fn confirm_selected_model(&mut self, cx: &mut Context<Self>) {
         let models = self.catalog_models(cx);
-        let indices = filter_catalog_models(models, &self.query);
+        let indices = self.filtered_indices(cx);
         if let Some(&model_idx) = indices.get(self.selected_index)
             && let Some(choice) = models.get(model_idx)
         {
@@ -483,9 +493,9 @@ impl ModelPickerModal {
             let active = self.selected_effort == choice;
             let (bg, text_color, border_color, weight) = if active {
                 (
-                    theme.accent_subtle,
                     theme.accent,
-                    theme.accent_border,
+                    theme.text_inverse,
+                    theme.accent,
                     FontWeight::SEMIBOLD,
                 )
             } else {
@@ -579,7 +589,6 @@ impl ModelPickerModal {
 
         let mut title_stack = div().flex().flex_col().min_w_0().flex_1().child(
             div()
-                .font_family(MedalTheme::mono_font())
                 .text_size(MedalTheme::text_sm())
                 .font_weight(if is_active {
                     FontWeight::SEMIBOLD
@@ -603,6 +612,7 @@ impl ModelPickerModal {
 
         div()
             .id(("model-picker-row", row_idx))
+            .flex_shrink_0()
             .w_full()
             .flex()
             .items_center()
@@ -693,10 +703,10 @@ impl ModelPickerModal {
 
 impl Render for ModelPickerModal {
     #[allow(clippy::too_many_lines)]
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
         let models: Vec<CatalogModelChoice> = self.catalog_models(cx).to_vec();
-        let filtered = filter_catalog_models(&models, &self.query);
+        let filtered = self.filtered_indices(cx);
 
         if filtered.is_empty() {
             self.selected_index = 0;
@@ -708,7 +718,8 @@ impl Render for ModelPickerModal {
             .id("model-picker-list")
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
-            .max_h(px(360.0))
+            .min_h_0()
+            .max_h(px(340.0).min(window.viewport_size().height * 0.52))
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -745,9 +756,8 @@ impl Render for ModelPickerModal {
             .id("model-picker-sheet")
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::on_capture_key_down))
-            .w(px(620.0))
-            .max_w(relative(0.92))
-            .max_h(relative(0.84))
+            .w(px(570.).min(window.viewport_size().width * 0.94))
+            .max_h(window.viewport_size().height * 0.88)
             .rounded(MedalTheme::radius_xl())
             .overflow_hidden()
             .font_family(MedalTheme::ui_font())
@@ -758,6 +768,7 @@ impl Render for ModelPickerModal {
                     .gap(MedalTheme::space_2())
                     .px(MedalTheme::space_4())
                     .py(MedalTheme::space_3())
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Model"))
                     .child(div().flex_1().min_w_0().child(self.filter_editor.clone()))
                     .child(
                         chrome::icon_button(

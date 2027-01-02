@@ -58,7 +58,7 @@ pub enum TextEditorEvent {
 /// Visual emphasis variant for [`chrome::button`] and [`chrome::icon_button`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ButtonVariant {
-    /// Solid brand amber primary action button.
+    /// Solid brand neutral primary action button.
     Primary,
     /// Subtle bordered surface button.
     #[default]
@@ -87,11 +87,11 @@ pub enum BadgeTone {
     /// Neutral gray surface badge.
     #[default]
     Neutral,
-    /// Medal amber brand highlight.
+    /// Medal neutral brand highlight.
     Accent,
     /// Emerald success / ready tone.
     Success,
-    /// Amber warning / pending tone.
+    /// Neutral warning / pending tone.
     Warning,
     /// Coral danger / error / conflict tone.
     Danger,

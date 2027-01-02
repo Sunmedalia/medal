@@ -105,6 +105,8 @@ pub(super) struct GitTabState {
     pub(super) pr_draft: bool,
     pub(super) copied_pr_url: Option<String>,
     pub(super) selected_diff: Option<GitDiffSelection>,
+    pub(super) switch_requested: bool,
+    pub(super) branch_input: Entity<TextEditor>,
     pub(super) pr_title_input: Entity<TextEditor>,
     pub(super) pr_base_input: Entity<TextEditor>,
     pub(super) pr_body_input: Entity<TextEditor>,
@@ -126,6 +128,8 @@ impl GitTabState {
             pr_draft: false,
             copied_pr_url: None,
             selected_diff: None,
+            switch_requested: false,
+            branch_input: cx.new(|cx| TextEditor::single_line("Find or create branch…", cx)),
             pr_title_input,
             pr_base_input,
             pr_body_input,
@@ -134,13 +138,16 @@ impl GitTabState {
     }
 
     pub(super) fn has_composing_editor(&self, cx: &App) -> bool {
-        self.pr_title_input.read(cx).is_composing()
+        self.branch_input.read(cx).is_composing()
+            || self.pr_title_input.read(cx).is_composing()
             || self.pr_base_input.read(cx).is_composing()
             || self.pr_body_input.read(cx).is_composing()
             || self.review_base_input.read(cx).is_composing()
     }
 
     pub(super) fn reset_for_session(&mut self, cx: &mut Context<InspectorView>) {
+        self.branch_input.update(cx, TextEditor::clear);
+        self.switch_requested = false;
         self.sub_section = GitSubSection::Files;
         self.review_scope = GitReviewScopeChoice::Uncommitted;
         self.pr_form_mode = PrFormMode::Closed;
@@ -338,6 +345,7 @@ pub(super) fn render_git_tab(
         .flex_col()
         .gap(MedalTheme::space_2())
         .p(MedalTheme::space_2())
+        .child(render_branch_picker(view, &overview, theme, cx))
         .child(pr_card)
         .child(review_strip)
         .child(work_section);
@@ -363,6 +371,126 @@ pub(super) fn render_git_tab(
     }
 
     root.into_any_element()
+}
+
+fn render_branch_picker(
+    view: &InspectorView,
+    overview: &GitOverviewView,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> Div {
+    let model = &view.session().read(cx).model;
+    let input = &view.git_state().branch_input;
+    let name = input.read(cx).text().trim().to_owned();
+    let needle = name.to_lowercase();
+    let disabled = model.branch_pending || model.is_busy;
+    let mut controls = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(div().flex_1().min_w_0().child(input.clone()));
+    if !disabled
+        && !name.is_empty()
+        && !overview.branches.contains(&name)
+        && overview.branch.as_ref() != Some(&name)
+    {
+        controls = controls.child(
+            chrome::button(
+                "git-create-branch",
+                "+ Create",
+                ButtonVariant::Primary,
+                ButtonSize::Sm,
+                theme,
+            )
+            .debug_selector(|| "git-create-branch".into())
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.switch_branch(name.clone(), true, cx)),
+            ),
+        );
+    }
+    let list = render_local_branches(overview, &needle, disabled, theme, cx);
+    let label = if model.branch_pending {
+        "Switching branch…"
+    } else if model.is_busy {
+        "Local branches · Agent running"
+    } else {
+        "Local branches"
+    };
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .text_size(MedalTheme::text_xs())
+        .text_color(theme.text_secondary)
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+        .child(controls)
+        .children(
+            model
+                .branch_error
+                .as_ref()
+                .map(|err| div().text_color(theme.danger).child(err.clone())),
+        )
+        .child(list)
+}
+
+fn render_local_branches(
+    overview: &GitOverviewView,
+    needle: &str,
+    disabled: bool,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> impl IntoElement + use<> {
+    let mut list = div()
+        .id("git-branches")
+        .w_full()
+        .max_h(px(116.))
+        .overflow_y_scroll();
+    let hover = theme.bg_surface_hover;
+    for branch in overview
+        .branches
+        .iter()
+        .filter(|b| b.to_lowercase().contains(needle))
+    {
+        let current = overview.branch.as_ref() == Some(branch);
+        let mut row = div()
+            .id(SharedString::from(format!("git-switch-{branch}")))
+            .debug_selector({
+                let branch = branch.clone();
+                move || format!("git-switch-{branch}")
+            })
+            .flex()
+            .w_full()
+            .items_center()
+            .h(px(28.))
+            .px(px(7.))
+            .gap(px(6.))
+            .rounded(MedalTheme::radius_sm())
+            .text_color(theme.text_primary)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(MedalTheme::mono_font())
+                    .child(branch.clone()),
+            );
+        if current {
+            row = row.bg(theme.bg_surface_active).child("✓");
+        } else if !disabled {
+            let target = branch.clone();
+            row = row
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_branch(target.clone(), false, cx);
+                }));
+        }
+        list = list.child(row);
+    }
+    list
 }
 
 fn render_unloaded_state(
@@ -479,6 +607,7 @@ fn render_pr_card(
     cx: &mut Context<InspectorView>,
 ) -> Div {
     match pr_state {
+        GhAvailability::Loading => render_quiet_pr_note("Checking pull request…", theme),
         GhAvailability::Ready(pr) => render_existing_pr_card(view, pr, theme, cx),
         GhAvailability::NoPr => render_no_pr_card(view, last_pr_result, theme, cx),
         GhAvailability::NotInstalled => {

@@ -31,7 +31,6 @@ use medal_desktop::state::types::{
 use medal_desktop::state::{AppState, WindowRegistry};
 use medal_desktop::theme::MedalTheme;
 use medal_desktop::ui::chat::ChatViewEvent;
-use medal_desktop::ui::composer::ComposerEvent;
 use medal_desktop::ui::modals::ModalEvent;
 use medal_desktop::ui::shell::MainShell;
 use medal_desktop::ui::sidebar::SidebarEvent;
@@ -213,6 +212,8 @@ fn unconfigured_cold_launch_is_non_blocking_and_routes_to_models_settings(cx: &m
         assert_eq!(state.settings_section, SettingsSection::Approver);
     });
 
+    // App quit can still be awaiting the real Tokio bridge after GPUI goes idle.
+    vcx.background_executor.allow_parking();
     shell.update(vcx, |s, _cx| s.shutdown_session());
     vcx.run_until_parked();
 }
@@ -326,6 +327,8 @@ fn configured_offline_provider_streams_and_populates_transcript(cx: &mut TestApp
         );
     });
 
+    // App quit can still be awaiting the real Tokio bridge after GPUI goes idle.
+    vcx.background_executor.allow_parking();
     shell.update(vcx, |s, _cx| s.shutdown_session());
     vcx.run_until_parked();
 }
@@ -663,13 +666,12 @@ fn policy_mode_yolo_opens_confirm_modal_instead_of_bypassing(cx: &mut TestAppCon
         })
     });
 
-    // Selecting PolicyMode::Yolo from the composer policy popover must open
-    // ConfirmAction::EnableYoloMode and NOT bypass confirmation.
-    shell.update(vcx, |s, cx| {
-        s.composer().update(cx, |_composer, cx| {
-            cx.emit(ComposerEvent::SelectPolicyMode(PolicyMode::Yolo));
-        });
-    });
+    // Exercise real popup positioning and hit testing before verifying the confirmation.
+    let trigger = vcx.debug_bounds("composer-mode").expect("mode button");
+    vcx.simulate_click(trigger.center(), gpui::Modifiers::default());
+    vcx.run_until_parked();
+    let yolo = vcx.debug_bounds("mode-YOLO").expect("YOLO option");
+    vcx.simulate_click(yolo.center(), gpui::Modifiers::default());
     vcx.run_until_parked();
 
     shell.read_with(vcx, |s, cx| {
@@ -720,6 +722,8 @@ fn policy_mode_yolo_opens_confirm_modal_instead_of_bypassing(cx: &mut TestAppCon
         })
     });
 
+    // App quit can still be awaiting the real Tokio bridge after GPUI goes idle.
+    vcx.background_executor.allow_parking();
     shell.update(vcx, |s, _cx| s.shutdown_session());
     vcx.run_until_parked();
 }
@@ -940,6 +944,8 @@ fn cross_project_sidebar_lists_all_workspaces_and_switches_projects_smoothly(
         }));
     });
 
+    // App quit can still be awaiting the real Tokio bridge after GPUI goes idle.
+    vcx.background_executor.allow_parking();
     shell.update(vcx, |s, _cx| s.shutdown_session());
     vcx.run_until_parked();
 }

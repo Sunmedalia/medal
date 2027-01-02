@@ -1,5 +1,5 @@
 //! macOS unified transparent `40px` [`TitlebarView`] with minimal single-window controls:
-//! sidebar toggle, workspace switcher, Git branch pill, optional sign-in CTA, context `%`, and
+//! sidebar toggle, workspace switcher, Git branch pill, and
 //! inspector toggle.
 
 use std::fmt;
@@ -14,11 +14,8 @@ use medal_protocol::{PolicyMode, ThinkingConfig, ThinkingMode};
 
 use crate::state::app_state::AppState;
 use crate::state::types::{InspectorTab, TabId};
-use crate::theme::{MedalTheme, metrics};
+use crate::theme::MedalTheme;
 use crate::ui::primitives::{BadgeTone, ButtonVariant, chrome};
-
-/// Maximum sidebar width respected by the titlebar's aligned left cap.
-const SIDEBAR_CAP_MAX_WIDTH: f32 = 380.0;
 
 /// Events emitted by [`TitlebarView`] for the root workbench shell to coordinate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,8 +28,7 @@ pub enum TitlebarEvent {
     ToggleInspector,
     /// Open (or switch) the right inspector drawer to a specific [`InspectorTab`].
     OpenInspectorTab(InspectorTab),
-    /// Open Settings directly on the Models & Providers section.
-    OpenModelsSettings,
+
     /// Open the native folder picker to switch workspace.
     OpenWorkspacePicker,
 }
@@ -41,9 +37,6 @@ pub enum TitlebarEvent {
 struct ActiveSessionSnapshot {
     workspace_name: String,
     git_branch: Option<String>,
-    provider_ready: bool,
-    utilization_percent: Option<u8>,
-    needs_compaction: bool,
 }
 
 /// Custom macOS `40px` unified transparent titlebar view.
@@ -125,26 +118,14 @@ impl TitlebarView {
         if let Some(session_entity) = state.active_session() {
             let vm = session_entity.read(cx);
             let model = &vm.model;
-            let utilization_percent = model
-                .status
-                .as_ref()
-                .map(|status| status.context.utilization_percent);
-            let needs_compaction = model
-                .status
-                .as_ref()
-                .is_some_and(|status| status.context.needs_compaction);
-
             return ActiveSessionSnapshot {
                 workspace_name: format_workspace_badge_name(&model.workspace_root),
                 git_branch: model.git_branch.clone(),
-                provider_ready: model.provider_ready,
-                utilization_percent,
-                needs_compaction,
             };
         }
 
         let workspace_name = active_tab.map_or_else(
-            || "Workspace".to_owned(),
+            || "Choose project".to_owned(),
             |tab| format_workspace_badge_name(&tab.workspace_root),
         );
         let git_branch = active_tab.and_then(|tab| tab.git_branch.clone());
@@ -152,9 +133,6 @@ impl TitlebarView {
         ActiveSessionSnapshot {
             workspace_name,
             git_branch,
-            provider_ready: true,
-            utilization_percent: None,
-            needs_compaction: false,
         }
     }
 
@@ -166,8 +144,6 @@ impl TitlebarView {
         theme: &MedalTheme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let clamped_sidebar_w =
-            sidebar_width.clamp(metrics::SIDEBAR_MIN_WIDTH, SIDEBAR_CAP_MAX_WIDTH);
         let sidebar_toggle = render_panel_toggle_button(
             "titlebar-toggle-sidebar",
             true,
@@ -195,7 +171,7 @@ impl TitlebarView {
                         .flex()
                         .flex_shrink_0()
                         .items_center()
-                        .w(px(clamped_sidebar_w))
+                        .w(px(sidebar_width))
                         .h_full()
                         .pl(MedalTheme::traffic_light_inset_left())
                         .pr(MedalTheme::space_2())
@@ -304,7 +280,7 @@ impl TitlebarView {
         theme: &MedalTheme,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let label = format!("⎇ {}", truncate_label(branch, 22));
+        let label = truncate_label(branch, 22);
         let hover_bg = theme.bg_surface_hover;
         let text_primary = theme.text_primary;
 
@@ -329,18 +305,19 @@ impl TitlebarView {
             .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
                 cx.emit(TitlebarEvent::OpenInspectorTab(InspectorTab::Git));
             }))
+            .gap(px(5.))
+            .child(chrome::toolbar_icon(
+                chrome::ToolbarIcon::Branch,
+                theme.text_secondary,
+            ))
             .child(label)
     }
 
     fn render_right_section(
-        snapshot: &ActiveSessionSnapshot,
         inspector_open: bool,
         theme: &MedalTheme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let sign_in_pill = (!snapshot.provider_ready).then(|| Self::render_sign_in_cta(theme, cx));
-        let context_pill = Self::render_context_pill(snapshot, theme, cx);
-
         let inspector_toggle = render_panel_toggle_button(
             "titlebar-toggle-inspector",
             false,
@@ -357,88 +334,30 @@ impl TitlebarView {
             .items_center()
             .gap(px(6.0))
             .pr(MedalTheme::space_3())
-            .children(sign_in_pill)
-            .child(context_pill)
             .child(inspector_toggle)
-    }
-
-    fn render_sign_in_cta(theme: &MedalTheme, cx: &Context<Self>) -> Stateful<Div> {
-        let hover_bg = theme.accent_hover;
-        let active_bg = theme.accent.opacity(0.86);
-
-        div()
-            .id("titlebar-sign-in-cta")
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .h(px(24.0))
-            .px(px(10.0))
-            .rounded_full()
-            .bg(theme.accent)
-            .text_size(MedalTheme::text_xs())
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.text_inverse)
-            .whitespace_nowrap()
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .active(move |s| s.bg(active_bg))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
-                cx.emit(TitlebarEvent::OpenModelsSettings);
-            }))
-            .child("Sign in")
-    }
-
-    fn render_context_pill(
-        snapshot: &ActiveSessionSnapshot,
-        theme: &MedalTheme,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let label = format_context_percent_pill(snapshot.utilization_percent);
-        let tone = context_pill_tone(snapshot.utilization_percent, snapshot.needs_compaction);
-        let (bg, border, text_color) = subtle_pill_colors(tone, theme);
-        let hover_bg = theme.bg_surface_hover;
-
-        div()
-            .id("titlebar-context-pill")
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .h(px(24.0))
-            .px(px(8.0))
-            .rounded(MedalTheme::radius_md())
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .font_family(MedalTheme::mono_font())
-            .text_size(MedalTheme::text_xs())
-            .text_color(text_color)
-            .whitespace_nowrap()
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
-                cx.emit(TitlebarEvent::OpenInspectorTab(InspectorTab::Context));
-            }))
-            .child(label)
     }
 }
 
 impl Render for TitlebarView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
         let (sidebar_open, sidebar_width, inspector_open) = {
             let state = self.app_state.read(cx);
             (
                 state.sidebar_open,
-                state.preferences.sidebar_width,
+                super::sidebar::visible_sidebar_width(state, window),
                 state.inspector_open,
             )
         };
         let snapshot = self.read_active_snapshot(cx);
 
         let left = self.render_left_section(sidebar_open, sidebar_width, &snapshot, &theme, cx);
-        let right = Self::render_right_section(&snapshot, inspector_open, &theme, cx);
+        let right = self
+            .app_state
+            .read(cx)
+            .active_session()
+            .is_some()
+            .then(|| Self::render_right_section(inspector_open, &theme, cx));
 
         div()
             .id("medal-titlebar")
@@ -467,7 +386,7 @@ impl Render for TitlebarView {
                         }
                     }),
             )
-            .child(right)
+            .children(right)
     }
 }
 
@@ -537,57 +456,8 @@ fn render_panel_toggle_button(
 }
 
 /// Small geometric folder mark drawn purely with GPUI primitives (no icon font dependency).
-pub(crate) fn render_folder_glyph(theme: &MedalTheme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .flex_shrink_0()
-        .w(px(12.0))
-        .h(px(10.0))
-        .child(
-            div()
-                .w(px(5.0))
-                .h(px(2.5))
-                .rounded_t(px(1.5))
-                .bg(theme.accent.opacity(0.85)),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(px(7.5))
-                .rounded_b(px(2.0))
-                .rounded_tr(px(2.0))
-                .bg(theme.accent.opacity(0.28))
-                .border_1()
-                .border_color(theme.accent.opacity(0.75)),
-        )
-}
-
-fn subtle_pill_colors(tone: BadgeTone, theme: &MedalTheme) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
-    match tone {
-        BadgeTone::Neutral => (
-            theme.bg_canvas.opacity(0.0),
-            theme.border_subtle,
-            theme.text_muted,
-        ),
-        BadgeTone::Accent => (theme.accent_subtle, theme.accent_border, theme.accent),
-        BadgeTone::Success => (
-            theme.success_subtle,
-            theme.success.opacity(0.35),
-            theme.success,
-        ),
-        BadgeTone::Warning => (
-            theme.warning_subtle,
-            theme.warning.opacity(0.45),
-            theme.warning,
-        ),
-        BadgeTone::Danger => (
-            theme.danger_subtle,
-            theme.danger.opacity(0.50),
-            theme.danger,
-        ),
-        BadgeTone::Info => (theme.info_subtle, theme.info.opacity(0.40), theme.info),
-    }
+pub(crate) fn render_folder_glyph(theme: &MedalTheme) -> impl IntoElement {
+    chrome::toolbar_icon(chrome::ToolbarIcon::Folder, theme.text_secondary)
 }
 
 /// Human-readable short pill label for a [`PolicyMode`].
@@ -605,16 +475,16 @@ pub const fn policy_mode_label(mode: PolicyMode) -> &'static str {
 /// Concise 1-line explanation of a [`PolicyMode`] shown in the policy selector popover.
 pub const fn policy_mode_description(mode: PolicyMode) -> &'static str {
     match mode {
-        PolicyMode::Plan => "Read-only exploration; blocks writes & shell",
-        PolicyMode::Standard => "Ask before file edits, shell, and network",
-        PolicyMode::AutoEdit => "Auto-approve workspace edits; ask for shell",
-        PolicyMode::BypassApprovals => "Auto-approve tools inside the OS sandbox",
-        PolicyMode::Yolo => "No approvals or OS sandbox (use with care)",
+        PolicyMode::Plan => "Read and search files only",
+        PolicyMode::Standard => "Ask for edits, shell and network",
+        PolicyMode::AutoEdit => "Allow edits, ask for shell",
+        PolicyMode::BypassApprovals => "Allow tools in the OS sandbox",
+        PolicyMode::Yolo => "No approvals or OS sandbox",
         _ => "Custom policy mode",
     }
 }
 
-/// Semantic [`BadgeTone`] for a [`PolicyMode`] pill (amber for `Auto`, coral for `YOLO`).
+/// Semantic [`BadgeTone`] for a [`PolicyMode`] pill (neutral for `Auto`, coral for `YOLO`).
 pub const fn policy_mode_tone(mode: PolicyMode) -> BadgeTone {
     match mode {
         PolicyMode::Plan => BadgeTone::Info,

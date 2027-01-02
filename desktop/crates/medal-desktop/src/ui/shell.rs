@@ -14,8 +14,9 @@ use gpui::{
     App, AppContext as _, BorrowAppContext as _, Bounds, Context, CursorStyle, Entity, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, OsAction, ParentElement as _,
-    PathPromptOptions, Render, Styled as _, Subscription, SystemMenuType, Task, TitlebarOptions,
-    Window, WindowBounds, WindowHandle, WindowId, WindowOptions, div, point, px, size,
+    PathPromptOptions, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    SystemMenuType, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowId,
+    WindowOptions, div, point, px, size,
 };
 use medal_protocol::{AgentEvent, ApprovalDecision, PolicyMode, SessionId};
 
@@ -259,7 +260,7 @@ pub fn register_app_menus_and_keybindings(cx: &mut App) {
 /// Applies `cascade_offset` (in logical pixels) to both origin coordinates when opening additional
 /// windows, and enforces unified minimum dimensions (`900x600`).
 pub fn open_medal_window(
-    workspace: PathBuf,
+    workspace: impl Into<Option<PathBuf>>,
     resume: Option<SessionId>,
     cascade_offset: f32,
     cx: &mut App,
@@ -367,6 +368,7 @@ pub struct MainShell {
     question_card: Entity<QuestionCardView>,
     composer: Entity<ComposerView>,
     inspector: Entity<InspectorView>,
+    inspector_expanded: bool,
     modal_host: Entity<ModalHostView>,
 
     _subscriptions: Vec<Subscription>,
@@ -415,7 +417,7 @@ impl MainShell {
     /// Construct the production [`MainShell`] optionally resuming a specific [`SessionId`].
     pub fn new_with_resume(
         preferences: DesktopPreferences,
-        initial_workspace: PathBuf,
+        initial_workspace: impl Into<Option<PathBuf>>,
         resume: Option<SessionId>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -424,7 +426,7 @@ impl MainShell {
         let preferences_path = pref_path.is_absolute().then_some(pref_path);
         Self::new_internal(
             preferences,
-            initial_workspace,
+            initial_workspace.into(),
             resume,
             Rc::new(spawn_session_bridge),
             Some(DesktopSessionStore::default_store()),
@@ -470,7 +472,7 @@ impl MainShell {
     {
         Self::new_internal(
             preferences,
-            initial_workspace,
+            Some(initial_workspace),
             resume,
             Rc::new(bridge_factory),
             None,
@@ -497,7 +499,7 @@ impl MainShell {
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn new_internal(
         preferences: DesktopPreferences,
-        initial_workspace: PathBuf,
+        initial_workspace: Option<PathBuf>,
         resume: Option<SessionId>,
         bridge_factory: BridgeFactoryFn,
         session_store: Option<DesktopSessionStore>,
@@ -512,7 +514,12 @@ impl MainShell {
         let initial_theme = MedalTheme::resolve(preferences.theme, window.appearance());
         cx.set_global(initial_theme);
 
-        let canonical_ws = canonicalize_or_keep(initial_workspace);
+        // Unbound child views need a model, but the landing page must never
+        // register a workspace, start a bridge, or index the process directory.
+        let bound = initial_workspace.is_some();
+        let canonical_ws = initial_workspace
+            .map(canonicalize_or_keep)
+            .unwrap_or_default();
         let initial_inspector_tab = preferences.active_inspector_tab;
         let initial_inspector_width = preferences.inspector_width;
 
@@ -525,18 +532,25 @@ impl MainShell {
         let session_tab_id = TabId::new();
         let initial_session =
             cx.new(|_cx| SessionViewModel::new(session_tab_id, canonical_ws.clone()));
-        let bound_tab_id = app_state.update(cx, |state, cx| {
-            state.set_active_session(canonical_ws.clone(), initial_session.clone(), cx)
-        });
+        let bound_tab_id = if bound {
+            app_state.update(cx, |state, cx| {
+                state.set_active_session(canonical_ws.clone(), initial_session.clone(), cx)
+            })
+        } else {
+            session_tab_id
+        };
         initial_session.update(cx, |vm, _cx| {
             vm.tab_id = bound_tab_id;
         });
 
-        cx.update_global::<WindowRegistry, _>(|reg, _cx| {
-            reg.register(window_id, resume, canonical_ws.clone());
-        });
+        if bound {
+            cx.update_global::<WindowRegistry, _>(|reg, _| {
+                reg.register(window_id, resume, canonical_ws.clone());
+            });
+        }
 
-        let (initial_runtime, initial_index_handle) = match &tokio_runtime {
+        let (initial_runtime, initial_index_handle) = match tokio_runtime.as_ref().filter(|_| bound)
+        {
             Some(rt) => {
                 let (runtime, index) = Self::spawn_window_runtime(
                     bound_tab_id,
@@ -585,8 +599,8 @@ impl MainShell {
         subscriptions.push(cx.subscribe_in(
             &chat,
             window,
-            |this, _view, event: &ChatViewEvent, _window, cx| {
-                this.handle_chat_event(event.clone(), cx);
+            |this, _view, event: &ChatViewEvent, window, cx| {
+                this.handle_chat_event(event.clone(), window, cx);
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -672,23 +686,28 @@ impl MainShell {
             this.persist_preferences_sync(cx);
             this.unregister_window(cx);
             let bridges = this.take_all_bridges_for_shutdown();
-            let done_rx = this.tokio_runtime.as_ref().map(|rt| {
-                spawn_tokio_oneshot(rt, async move {
-                    let mut handles = Vec::with_capacity(bridges.len());
-                    for bridge in bridges {
-                        handles.push(tokio::spawn(async move {
-                            let _ = tokio::time::timeout(
-                                QUIT_SHUTDOWN_TIMEOUT,
-                                bridge.shutdown_and_wait(),
-                            )
-                            .await;
-                        }));
-                    }
-                    for handle in handles {
-                        let _ = handle.await;
-                    }
-                })
-            });
+            // Empty windows and already drained sessions need no cross-runtime wait.
+            let done_rx = this
+                .tokio_runtime
+                .as_ref()
+                .filter(|_| !bridges.is_empty())
+                .map(|rt| {
+                    spawn_tokio_oneshot(rt, async move {
+                        let mut handles = Vec::with_capacity(bridges.len());
+                        for bridge in bridges {
+                            handles.push(tokio::spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    QUIT_SHUTDOWN_TIMEOUT,
+                                    bridge.shutdown_and_wait(),
+                                )
+                                .await;
+                            }));
+                        }
+                        for handle in handles {
+                            let _ = handle.await;
+                        }
+                    })
+                });
             async move {
                 if let Some(rx) = done_rx {
                     let _ = rx.recv().await;
@@ -720,14 +739,19 @@ impl MainShell {
             question_card,
             composer,
             inspector,
+            inspector_expanded: false,
             modal_host,
             _subscriptions: subscriptions,
             session_refresh_task: None,
         };
 
-        shell
-            .composer
-            .update(cx, |c, cx| c.focus_editor(window, cx));
+        if bound {
+            shell
+                .composer
+                .update(cx, |c, cx| c.focus_editor(window, cx));
+        } else {
+            window.focus(&shell.focus_handle);
+        }
         shell.refresh_sidebar_sessions(cx);
         shell
     }
@@ -853,7 +877,7 @@ impl MainShell {
 
     /// Open a new Medal Desktop window for the active workspace (`Cmd+Shift+N`).
     pub fn open_new_window(&self, cx: &mut Context<Self>) {
-        let workspace = self.workspace_root.clone();
+        let workspace = self.active_session(cx).map(|_| self.workspace_root.clone());
         let step_count = u16::try_from(cx.windows().len().min(8)).unwrap_or(1);
         let cascade = f32::from(step_count) * WINDOW_CASCADE_STEP;
         if let Err(err) = open_medal_window(workspace, None, cascade, cx) {
@@ -872,6 +896,15 @@ impl MainShell {
 
     /// Open Settings directly on `section`, refreshing catalog and live config snapshots.
     pub fn open_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        let section = if self.active_session(cx).is_some() {
+            section
+        } else {
+            SettingsSection::Appearance
+        };
+        self.composer.update(cx, |composer, cx| {
+            composer.close_context(cx);
+            composer.close_policy_menu(cx);
+        });
         self.send_to_active_bridge(UiCommand::RefreshCatalog, cx);
         self.send_to_active_bridge(UiCommand::RefreshConfig, cx);
         self.app_state.update(cx, |state, cx| {
@@ -1097,8 +1130,15 @@ impl MainShell {
             self.send_to_active_bridge(UiCommand::RefreshRewindPoints, cx);
         }
 
+        if is_session_opened && self.app_state.read(cx).inspector_open {
+            let tab = self.app_state.read(cx).inspector_tab;
+            if tab != InspectorTab::Changes {
+                self.refresh_active_inspector_tab(tab, cx);
+            }
+        }
+
         // Note: When `!provider_ready` (`effects.open_auth_modal`), intentionally DO NOT pop up a
-        // blocking modal on cold start. The minimal welcome canvas, titlebar, sidebar, and
+        // blocking modal on cold start. The minimal welcome canvas, sidebar, and
         // composer surface non-intrusive setup links directly to Settings -> Models.
 
         if let Some((busy_sid, busy_msg)) = busy_banner {
@@ -1200,6 +1240,7 @@ impl MainShell {
     }
 
     fn send_to_active_bridge(&self, cmd: UiCommand, cx: &mut Context<Self>) {
+        let switching_branch = matches!(cmd, UiCommand::SwitchGitBranch { .. });
         let dispatched = if let Some(runtime) = &self.runtime {
             match runtime.bridge.try_send(cmd) {
                 Ok(()) => true,
@@ -1214,6 +1255,15 @@ impl MainShell {
 
         if !dispatched && let Some(session) = self.active_session(cx) {
             session.update(cx, |vm, cx| {
+                if switching_branch {
+                    let _ = vm.apply_event(
+                        BridgeEvent::GitBranchFinished(Err(
+                            "Session unavailable. Reopen the project to try again.".into(),
+                        )),
+                        cx,
+                    );
+                    return;
+                }
                 let _ = vm.apply_event(
                     BridgeEvent::Notice {
                         text: "Session runtime is unavailable; try opening a new window."
@@ -1247,12 +1297,6 @@ impl MainShell {
             }
             InspectorTab::Terminal => {
                 self.send_to_active_bridge(UiCommand::RefreshBgJobs, cx);
-            }
-            InspectorTab::Context => {
-                self.send_to_active_bridge(UiCommand::RefreshStatus, cx);
-            }
-            InspectorTab::Timeline => {
-                self.send_to_active_bridge(UiCommand::RefreshRewindPoints, cx);
             }
         }
     }
@@ -1430,6 +1474,12 @@ impl MainShell {
     fn is_any_editor_composing(&self, cx: &App) -> bool {
         self.composer.read(cx).editor().read(cx).is_composing()
             || self
+                .composer
+                .read(cx)
+                .compact_editor()
+                .read(cx)
+                .is_composing()
+            || self
                 .sidebar
                 .read(cx)
                 .search_editor()
@@ -1456,18 +1506,32 @@ impl MainShell {
         self.persist_preferences(cx);
     }
 
-    fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
+    fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_session(cx).is_none() {
+            return;
+        }
         let (now_open, active_tab) = self.app_state.update(cx, |state, cx| {
             state.toggle_inspector(cx);
             (state.inspector_open, state.inspector_tab)
         });
         if now_open {
+            if active_tab == InspectorTab::Terminal {
+                self.inspector.read(cx).focus_terminal(window, cx);
+            }
             self.refresh_active_inspector_tab(active_tab, cx);
+        } else {
+            self.inspector_expanded = false;
+            self.inspector.update(cx, InspectorView::collapse);
+            self.composer
+                .update(cx, |composer, cx| composer.focus_editor(window, cx));
         }
         self.persist_preferences(cx);
     }
 
     fn open_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        if self.active_session(cx).is_none() {
+            return;
+        }
         self.app_state.update(cx, |state, cx| {
             state.set_inspector_open(true, cx);
             state.set_inspector_tab(tab, cx);
@@ -1478,6 +1542,9 @@ impl MainShell {
     }
 
     fn open_model_picker(&mut self, cx: &mut Context<Self>) {
+        if self.active_session(cx).is_none() {
+            return;
+        }
         self.send_to_active_bridge(UiCommand::RefreshCatalog, cx);
         self.app_state.update(cx, |state, cx| {
             state.open_modal(ActiveModal::ModelPicker, cx);
@@ -1514,12 +1581,12 @@ impl MainShell {
     ) {
         match event {
             TitlebarEvent::ToggleSidebar => self.toggle_sidebar(cx),
-            TitlebarEvent::NewSession => self.start_new_chat(cx),
-            TitlebarEvent::ToggleInspector => self.toggle_inspector(cx),
-            TitlebarEvent::OpenInspectorTab(tab) => self.open_inspector_tab(tab, cx),
-            TitlebarEvent::OpenModelsSettings => {
-                self.open_settings_section(SettingsSection::Models, cx);
+            TitlebarEvent::NewSession if self.active_session(cx).is_none() => {
+                Self::open_workspace_folder_picker(window, cx);
             }
+            TitlebarEvent::NewSession => self.start_new_chat(cx),
+            TitlebarEvent::ToggleInspector => self.toggle_inspector(window, cx),
+            TitlebarEvent::OpenInspectorTab(tab) => self.open_inspector_tab(tab, cx),
             TitlebarEvent::OpenWorkspacePicker => Self::open_workspace_folder_picker(window, cx),
         }
     }
@@ -1532,6 +1599,9 @@ impl MainShell {
         cx: &mut Context<Self>,
     ) {
         match event {
+            SidebarEvent::NewSession if self.active_session(cx).is_none() => {
+                Self::open_workspace_folder_picker(window, cx);
+            }
             SidebarEvent::NewSession => self.start_new_chat(cx),
             SidebarEvent::NewSessionInWorkspace(ws) => {
                 let canonical = canonicalize_or_keep(ws);
@@ -1548,7 +1618,6 @@ impl MainShell {
                     );
                 }
             }
-            SidebarEvent::NewWindow => self.open_new_window(cx),
             SidebarEvent::OpenSession { id, workspace } => {
                 if self
                     .active_session(cx)
@@ -1724,7 +1793,12 @@ impl MainShell {
         }
     }
 
-    fn handle_chat_event(&mut self, event: ChatViewEvent, cx: &mut Context<Self>) {
+    fn handle_chat_event(
+        &mut self,
+        event: ChatViewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             ChatViewEvent::StarterPrompt(text) => {
                 self.send_prompt(text, Vec::new(), cx);
@@ -1734,6 +1808,55 @@ impl MainShell {
             }
             ChatViewEvent::OpenChangesInspector => {
                 self.open_inspector_tab(InspectorTab::Changes, cx);
+            }
+            ChatViewEvent::Edit(_) | ChatViewEvent::Rewind(..)
+                if !self.composer.read(cx).editor().read(cx).text().is_empty() =>
+            {
+                self.push_active_notice(
+                    "Save or clear the current draft before editing a previous turn.".into(),
+                    false,
+                    cx,
+                );
+            }
+            ChatViewEvent::Edit(text) => {
+                if let Some(session) = self.active_session(cx) {
+                    session.update(cx, |vm, cx| vm.set_composer_prefill(Some(text), cx));
+                    self.composer
+                        .update(cx, |view, cx| view.focus_editor(window, cx));
+                }
+            }
+            ChatViewEvent::Rewind(id, restore_files) => {
+                let Some(session) = self.active_session(cx) else {
+                    return;
+                };
+                let model = &session.read(cx).model;
+                if model.is_busy || (restore_files && model.policy_mode == PolicyMode::Plan) {
+                    return;
+                }
+                let Some(point) = model
+                    .rewind_points
+                    .iter()
+                    .find(|p| p.user_entry_id == id && p.parent_entry_id.is_some())
+                    .cloned()
+                else {
+                    return;
+                };
+                if restore_files {
+                    self.handle_inspector_event(
+                        InspectorEvent::RequestConfirm(ConfirmAction::RewindWithRestore { point }),
+                        cx,
+                    );
+                } else {
+                    self.send_to_active_bridge(
+                        UiCommand::Rewind {
+                            point,
+                            restore_files,
+                        },
+                        cx,
+                    );
+                    self.composer
+                        .update(cx, |view, cx| view.focus_editor(window, cx));
+                }
             }
             ChatViewEvent::RetryTurn => {
                 let last_prompt = self.active_session(cx).and_then(|session| {
@@ -1796,6 +1919,8 @@ impl MainShell {
                 .detach();
             }
             ComposerEvent::OpenModelPicker => self.open_model_picker(cx),
+            ComposerEvent::OpenProject => Self::open_workspace_folder_picker(window, cx),
+            ComposerEvent::OpenGit => self.open_inspector_tab(InspectorTab::Git, cx),
             ComposerEvent::OpenModelsSettings => {
                 self.open_settings_section(SettingsSection::Models, cx);
             }
@@ -1883,10 +2008,19 @@ impl MainShell {
                 self.app_state.update(cx, |state, cx| {
                     state.set_inspector_tab(tab, cx);
                 });
-                self.refresh_active_inspector_tab(tab, cx);
+                // Git and Terminal request their own refresh on a tab click.
+                if tab == InspectorTab::Changes {
+                    self.refresh_active_inspector_tab(tab, cx);
+                }
                 self.persist_preferences(cx);
             }
+            InspectorEvent::Expand(expanded) => {
+                self.inspector_expanded = expanded;
+                cx.notify();
+            }
             InspectorEvent::Close => {
+                self.inspector_expanded = false;
+                self.inspector.update(cx, InspectorView::collapse);
                 self.app_state.update(cx, |state, cx| {
                     state.set_inspector_open(false, cx);
                 });
@@ -2119,7 +2253,11 @@ impl MainShell {
         match key {
             "n" => {
                 cx.stop_propagation();
-                self.start_new_chat(cx);
+                if self.active_session(cx).is_none() {
+                    Self::open_workspace_folder_picker(window, cx);
+                } else {
+                    self.start_new_chat(cx);
+                }
             }
             "w" => {
                 cx.stop_propagation();
@@ -2139,7 +2277,7 @@ impl MainShell {
             }
             "i" => {
                 cx.stop_propagation();
-                self.toggle_inspector(cx);
+                self.toggle_inspector(window, cx);
             }
             "," => {
                 cx.stop_propagation();
@@ -2189,6 +2327,11 @@ impl MainShell {
             }
             return;
         }
+        if self.composer.update(cx, ComposerView::close_context) {
+            self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
+            cx.stop_propagation();
+            return;
+        }
         if self.composer.read(cx).is_policy_menu_open() {
             cx.stop_propagation();
             self.composer.update(cx, ComposerView::close_policy_menu);
@@ -2209,7 +2352,7 @@ impl MainShell {
 
         let mut center_stage = div()
             .flex_1()
-            .min_w_0()
+            .min_w(px(metrics::CHAT_MIN_WIDTH))
             .min_h_0()
             .h_full()
             .flex()
@@ -2234,6 +2377,79 @@ impl MainShell {
         center_stage.child(self.composer.clone())
     }
 
+    fn project_picker(&self, theme: &MedalTheme, cx: &Context<Self>) -> gpui::Div {
+        use crate::ui::primitives::{ButtonSize, ButtonVariant, chrome};
+        let mut choices = div()
+            .w_full()
+            .max_w(px(440.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(26.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Open a project"),
+            )
+            .child(
+                div()
+                    .text_color(theme.text_secondary)
+                    .child("Choose a folder to start a chat or open a terminal."),
+            )
+            .child(
+                chrome::button(
+                    "pick-workspace",
+                    "Open folder…",
+                    ButtonVariant::Primary,
+                    ButtonSize::Lg,
+                    theme,
+                )
+                .on_click(
+                    cx.listener(|_, _, window, cx| Self::open_workspace_folder_picker(window, cx)),
+                ),
+            );
+        for (i, path) in self
+            .app_state
+            .read(cx)
+            .preferences
+            .recent_workspaces
+            .iter()
+            .filter(|p| p.parent().is_some())
+            .take(4)
+            .enumerate()
+        {
+            let label = path.display().to_string();
+            let path = path.clone();
+            let hover = theme.bg_surface_hover;
+            choices = choices.child(
+                div()
+                    .id(("recent-project", i))
+                    .rounded_md()
+                    .p(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if path.is_dir() {
+                            this.open_or_switch_workspace(path.clone(), window, cx);
+                        } else {
+                            Self::open_workspace_folder_picker(window, cx);
+                        }
+                    }))
+                    .child(div().truncate().child(label)),
+            );
+        }
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .debug_selector(|| "project-picker".into())
+            .child(choices)
+    }
+
     fn render_body_row(&self, theme: &MedalTheme, cx: &Context<Self>) -> gpui::Div {
         let (sidebar_open, inspector_open) = {
             let state = self.app_state.read(cx);
@@ -2248,12 +2464,18 @@ impl MainShell {
             .flex_row()
             .overflow_hidden();
 
+        if inspector_open && self.inspector_expanded && self.active_session(cx).is_some() {
+            return body_row.child(self.inspector.clone());
+        }
         if sidebar_open {
             body_row = body_row
                 .child(self.sidebar.clone())
                 .child(self.render_resize_handle("shell-resize-sidebar", true, theme, cx));
         }
 
+        if self.active_session(cx).is_none() {
+            return body_row.child(self.project_picker(theme, cx));
+        }
         body_row = body_row.child(self.render_center_stage(theme, cx));
 
         if inspector_open {
@@ -2285,9 +2507,13 @@ impl Render for MainShell {
             .on_mouse_move(cx.listener(Self::on_shell_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
-            .on_action(cx.listener(|this, _: &actions::NewChat, _window, cx| {
+            .on_action(cx.listener(|this, _: &actions::NewChat, window, cx| {
                 if this.can_run_global_shortcut(cx) {
-                    this.start_new_chat(cx);
+                    if this.active_session(cx).is_none() {
+                        Self::open_workspace_folder_picker(window, cx);
+                    } else {
+                        this.start_new_chat(cx);
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::NewWindow, _window, cx| {
@@ -2320,9 +2546,9 @@ impl Render for MainShell {
                 }),
             )
             .on_action(
-                cx.listener(|this, _: &actions::ToggleInspector, _window, cx| {
+                cx.listener(|this, _: &actions::ToggleInspector, window, cx| {
                     if this.can_run_global_shortcut(cx) {
-                        this.toggle_inspector(cx);
+                        this.toggle_inspector(window, cx);
                     }
                 }),
             )
@@ -2623,6 +2849,190 @@ mod tests {
     }
 
     #[gpui::test]
+    fn unbound_window_does_not_launch_a_session_or_select_root(cx: &mut TestAppContext) {
+        let (shell, vcx) = cx.add_window_view(|window, cx| {
+            MainShell::new_internal(
+                DesktopPreferences {
+                    recent_workspaces: vec![PathBuf::from("/")],
+                    ..Default::default()
+                },
+                None,
+                None,
+                Rc::new(|_, _, _| panic!("unexpected session")),
+                None,
+                None,
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("project-picker").is_some());
+        shell.read_with(vcx, |s, cx| {
+            assert!(s.active_session(cx).is_none());
+            assert!(s.runtime.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn narrow_window_keeps_composer_controls_visible_with_both_panels(cx: &mut TestAppContext) {
+        let TestShellFixture { rt, shell, vcx, .. } = setup_test_shell(cx).unwrap();
+        vcx.simulate_resize(size(
+            px(metrics::WINDOW_MIN_WIDTH),
+            px(metrics::WINDOW_MIN_HEIGHT),
+        ));
+        shell.update(vcx, |s, cx| {
+            s.app_state.update(cx, |state, cx| {
+                state.set_sidebar_open(true, cx);
+                state.set_inspector_open(true, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let drawer = vcx.debug_bounds("inspector-drawer").unwrap();
+        let mode = vcx.debug_bounds("composer-mode").unwrap();
+        let model = vcx.debug_bounds("composer-model").unwrap();
+        let context = vcx.debug_bounds("composer-context").unwrap();
+        assert!(
+            drawer.right() <= px(metrics::WINDOW_MIN_WIDTH),
+            "{drawer:?}"
+        );
+        assert!(model.size.width >= px(48.), "{model:?}");
+        assert!(mode.right() <= model.left() && model.right() <= context.left());
+        assert!(context.right() < drawer.left());
+        drain_shell_bridges(&rt, &shell, vcx);
+    }
+
+    #[gpui::test]
+    fn composer_footer_keeps_long_names_separate_from_clickable_usage(cx: &mut TestAppContext) {
+        let fixture = setup_test_shell(cx).unwrap();
+        let TestShellFixture { rt, shell, vcx, .. } = fixture;
+        vcx.simulate_resize(size(
+            px(metrics::WINDOW_MIN_WIDTH),
+            px(metrics::WINDOW_MIN_HEIGHT),
+        ));
+        wait_until(vcx, "context status", |vcx| {
+            shell.read_with(vcx, |s, cx| {
+                s.active_session(cx)
+                    .is_some_and(|v| v.read(cx).model.status.is_some())
+            })
+        });
+        shell.update(vcx, |s, cx| {
+            s.app_state.update(cx, |state, cx| {
+                state.set_sidebar_open(true, cx);
+                state.set_inspector_open(true, cx);
+            });
+            s.active_session(cx).unwrap().update(cx, |vm, cx| {
+                vm.model.git_branch =
+                    Some("feature/very-long-branch-name-to-check-ellipsis".into());
+                vm.model.workspace_root =
+                    PathBuf::from("/tmp/very-long-project-name-for-the-narrowest-window");
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let project = vcx.debug_bounds("composer-project").unwrap();
+        let branch = vcx.debug_bounds("composer-branch").unwrap();
+        let tokens = vcx.debug_bounds("composer-tokens").unwrap();
+        assert_eq!(project.center().y, branch.center().y);
+        assert_eq!(branch.center().y, tokens.center().y);
+        assert!(project.right() < branch.left() && branch.right() < tokens.left());
+        assert!(tokens.right() < vcx.debug_bounds("inspector-drawer").unwrap().left());
+        vcx.simulate_click(tokens.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(shell.read_with(vcx, |s, cx| s.composer.read(cx).context_open));
+        vcx.simulate_click(tokens.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!shell.read_with(vcx, |s, cx| s.composer.read(cx).context_open));
+        vcx.simulate_click(branch.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            shell.read_with(vcx, |s, cx| s.inspector.read(cx).active_tab()),
+            InspectorTab::Git
+        );
+        drain_shell_bridges(&rt, &shell, vcx);
+    }
+
+    #[gpui::test]
+    fn composer_popover_turn_hover_and_settings_scroll_are_independent(cx: &mut TestAppContext) {
+        let TestShellFixture { rt, shell, vcx, .. } = setup_test_shell(cx).unwrap();
+        wait_until(vcx, "session ready", |vcx| {
+            shell.read_with(vcx, |s, cx| {
+                s.active_session(cx)
+                    .is_some_and(|v| v.read(cx).model.provider_ready)
+            })
+        });
+        let button = vcx.debug_bounds("composer-context").unwrap();
+        for selector in ["composer-mode", "composer-model"] {
+            let control = vcx.debug_bounds(selector).unwrap();
+            assert_eq!(control.center().y, button.center().y, "{selector}");
+            assert!(control.right() <= button.left());
+        }
+        let mode = vcx.debug_bounds("composer-mode").unwrap();
+        vcx.simulate_click(mode.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        let menu = vcx.debug_bounds("mode-menu").unwrap();
+        assert!(
+            (mode.top() - menu.bottom() - px(6.)).abs() <= px(1.),
+            "{menu:?} {mode:?}"
+        );
+        assert!((mode.left() - menu.left()).abs() <= px(1.));
+        assert!(menu.size.height <= px(250.), "{menu:?}");
+        vcx.simulate_click(button.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!shell.read_with(vcx, |s, cx| s.composer.read(cx).is_policy_menu_open()));
+        let popup = vcx.debug_bounds("context-popover").unwrap();
+        assert!(popup.bottom() <= button.top(), "{popup:?} {button:?}");
+        vcx.simulate_click(button.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!shell.read_with(vcx, |s, cx| s.composer.read(cx).context_open));
+        shell.update(vcx, |s, cx| {
+            s.active_session(cx).unwrap().update(cx, |vm, cx| {
+                for i in 0..45 {
+                    vm.model
+                        .push_user_message(format!("Turn {i}"), Vec::new(), i);
+                }
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let rail = vcx.debug_bounds("turn-rail").unwrap();
+        vcx.simulate_mouse_move(rail.center(), None, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("turn-preview").is_some());
+        vcx.simulate_mouse_move(button.center(), None, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(shell.read_with(vcx, |s, cx| s.chat.read(cx).preview.is_none()));
+        let edit = vcx.debug_bounds("chat-edit-44").unwrap();
+        vcx.simulate_mouse_move(edit.center(), None, gpui::Modifiers::default());
+        vcx.simulate_click(edit.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        shell.read_with(vcx, |s, cx| {
+            assert_eq!(s.composer.read(cx).editor().read(cx).text(), "Turn 44");
+            assert_eq!(s.active_session(cx).unwrap().read(cx).model.items.len(), 45);
+        });
+        shell.update(vcx, |s, cx| {
+            s.open_settings_section(SettingsSection::Models, cx);
+        });
+        vcx.run_until_parked();
+        let body = vcx.debug_bounds("settings-body").unwrap();
+        let before = vcx.debug_bounds("settings-content").unwrap();
+        vcx.simulate_event(gpui::ScrollWheelEvent {
+            position: body.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-190.))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("settings-content").unwrap().top() < before.top());
+        vcx.simulate_event(gpui::ScrollWheelEvent {
+            position: body.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(400.))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        assert!(shell.read_with(vcx, |s, cx| s.chat.read(cx).is_pinned_to_bottom()));
+        drain_shell_bridges(&rt, &shell, vcx);
+    }
+
+    #[gpui::test]
     fn open_modal_suppresses_global_shortcuts_and_actions(cx: &mut TestAppContext) {
         let Some(fixture) = setup_test_shell(cx) else {
             return;
@@ -2705,7 +3115,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn inspector_composing_editor_suppresses_global_shortcuts(cx: &mut TestAppContext) {
+    fn context_composing_editor_suppresses_global_shortcuts(cx: &mut TestAppContext) {
         use gpui::EntityInputHandler as _;
 
         let Some(fixture) = setup_test_shell(cx) else {
@@ -2732,7 +3142,7 @@ mod tests {
             shell.read_with(vcx, |s, cx| s.app_state().read(cx).inspector_open);
 
         let compact_editor =
-            shell.read_with(vcx, |s, cx| s.inspector().read(cx).compact_editor().clone());
+            shell.read_with(vcx, |s, cx| s.composer.read(cx).compact_editor().clone());
 
         vcx.update(|window, cx| {
             compact_editor.update(cx, |ed, cx| {

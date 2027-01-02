@@ -17,7 +17,7 @@ use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, chrome};
 /// Visual severity tone rendered by [`ConfirmModal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConfirmTone {
-    /// Caution / reversible workspace impact (amber accent).
+    /// Caution / reversible workspace impact (neutral accent).
     Warning,
     /// Destructive or security-weakening action (coral danger accent).
     Danger,

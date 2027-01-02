@@ -18,6 +18,9 @@ medal-provider = { path = "../crates/medal-provider" }
 medal-tools = { path = "../crates/medal-tools" }
 
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+gpui-terminal = "0.1"
+portable-pty = "0.9"
+alacritty_terminal = "0.25.1"
 async-channel = "2"
 base64 = "0.22"
 ignore = "0.4"

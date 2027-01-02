@@ -1,32 +1,28 @@
-//! Right-hand collapsible five-tab inspector drawer (`Changes`, `Git`, `Terminal`, `Context`,
-//! `Timeline`).
+//! Right-hand collapsible workspace inspector.
 
 pub mod changes_tab;
 pub mod context_tab;
 pub mod git_tab;
+mod pty;
 pub mod terminal_tab;
-pub mod timeline_tab;
 
 use std::fmt;
 
 use gpui::{
-    App, AppContext as _, BoxShadow, ClipboardItem, Context, Div, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla, point,
-    px,
+    App, BoxShadow, ClipboardItem, Context, Div, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla, point, px,
 };
 
 use crate::runtime::protocol::{GhAvailability, UiCommand};
 use crate::state::SessionViewModel;
 use crate::state::types::{ConfirmAction, InspectorTab};
 use crate::theme::{MedalTheme, metrics};
-use crate::ui::inspector::context_tab::TodoProgressSummary;
+
 use crate::ui::inspector::git_tab::{
     GitDiffSelection, GitReviewScopeChoice, GitSubSection, GitTabState, PrFormMode,
 };
-use crate::ui::inspector::terminal_tab::{
-    TerminalTabState, navigate_history_next, navigate_history_prev,
-};
+use crate::ui::inspector::terminal_tab::TerminalTabState;
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome,
 };
@@ -42,15 +38,17 @@ pub enum InspectorEvent {
     TabChanged(InspectorTab),
     /// Notify the shell that the user dismissed the inspector drawer via its close button.
     Close,
+    /// Toggle between split and full workspace width.
+    Expand(bool),
 }
 
-/// Right-hand collapsible five-tab inspector drawer (`Changes`, `Git`, `Terminal`, `Context`,
-/// `Timeline`).
+/// Right-hand collapsible workspace inspector.
 pub struct InspectorView {
     session: Entity<SessionViewModel>,
     active_tab: InspectorTab,
     width: f32,
-    compact_input: Entity<TextEditor>,
+    expanded: bool,
+
     confirming_forget_restore: bool,
     git_state: GitTabState,
     terminal_state: TerminalTabState,
@@ -80,28 +78,18 @@ impl InspectorView {
         active_tab: InspectorTab,
         cx: &mut Context<Self>,
     ) -> Self {
-        let compact_input =
-            cx.new(|cx| TextEditor::single_line("Optional focus instructions...", cx));
         let git_state = GitTabState::new(cx);
-        let terminal_state = TerminalTabState::new(cx);
+        let terminal_state = TerminalTabState::default();
 
         let session_subscription = Self::observe_session(&session, cx);
 
-        let compact_sub = cx.subscribe(&compact_input, |this, _editor, event, cx| {
-            if matches!(event, TextEditorEvent::Submit) {
-                this.trigger_compact(cx);
-            }
-        });
-
-        let terminal_sub = cx.subscribe(
-            &terminal_state.command_input,
-            |this, _editor, event, cx| match event {
-                TextEditorEvent::Submit => this.run_terminal_command(cx),
-                TextEditorEvent::Change(_) => {
-                    if !this.terminal_state.applying_history_nav {
-                        this.terminal_state.reset_history_nav();
-                    }
-                    cx.notify();
+        let branch_sub = cx.subscribe(
+            &git_state.branch_input,
+            |this, input, event, cx| match event {
+                TextEditorEvent::Change(_) => cx.notify(),
+                TextEditorEvent::Submit => {
+                    let name = input.read(cx).text().trim().to_owned();
+                    this.switch_branch(name, false, cx);
                 }
                 _ => {}
             },
@@ -134,32 +122,32 @@ impl InspectorView {
             session,
             active_tab,
             width: metrics::INSPECTOR_DEFAULT_WIDTH,
-            compact_input,
+            expanded: false,
+
             confirming_forget_restore: false,
             git_state,
             terminal_state,
             session_subscription,
-            _editor_subscriptions: vec![
-                compact_sub,
-                terminal_sub,
-                pr_title_sub,
-                pr_base_sub,
-                review_base_sub,
-            ],
+            _editor_subscriptions: vec![branch_sub, pr_title_sub, pr_base_sub, review_base_sub],
         }
     }
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
         cx.observe(session, |this, session, cx| {
-            let (has_pending_restore, pr_result_outcome, output_len) = {
+            let (has_pending_restore, pr_result_outcome) = {
                 let vm = session.read(cx);
                 let outcome = vm.model.last_pr_result.as_ref().map(Result::is_ok);
-                (
-                    vm.model.changes.has_pending_restore,
-                    outcome,
-                    vm.model.terminal_output.len(),
-                )
+                (vm.model.changes.has_pending_restore, outcome)
             };
+
+            let model = &session.read(cx).model;
+            if this.git_state.switch_requested && !model.branch_pending {
+                this.git_state.switch_requested = false;
+                if model.branch_error.is_none() {
+                    this.git_state.selected_diff = None;
+                    this.git_state.branch_input.update(cx, TextEditor::clear);
+                }
+            }
 
             if !has_pending_restore {
                 this.confirming_forget_restore = false;
@@ -175,13 +163,6 @@ impl InspectorView {
                 }
             }
 
-            if output_len != this.terminal_state.last_output_chunk_count {
-                if output_len > this.terminal_state.last_output_chunk_count {
-                    this.terminal_state.output_scroll.scroll_to_bottom();
-                }
-                this.terminal_state.last_output_chunk_count = output_len;
-            }
-
             cx.notify();
         })
     }
@@ -190,7 +171,11 @@ impl InspectorView {
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
         self.confirming_forget_restore = false;
         self.git_state.reset_for_session(cx);
-        self.terminal_state.reset_for_session(cx);
+        if self.session.read(cx).model.workspace_root != session.read(cx).model.workspace_root {
+            self.terminal_state.shell = None;
+            self.terminal_state.shell_error = None;
+        }
+
         self.session_subscription = Self::observe_session(&session, cx);
         self.session = session;
         cx.notify();
@@ -204,6 +189,17 @@ impl InspectorView {
             self.confirming_forget_restore = false;
             cx.notify();
         }
+    }
+
+    pub(crate) fn focus_terminal(&self, window: &mut Window, cx: &App) {
+        if let Some(shell) = &self.terminal_state.shell {
+            shell.read(cx).focus(window);
+        }
+    }
+
+    pub(crate) fn collapse(&mut self, cx: &mut Context<Self>) {
+        self.expanded = false;
+        cx.notify();
     }
 
     /// Currently active inspector tab.
@@ -225,18 +221,10 @@ impl InspectorView {
         }
     }
 
-    /// Borrow the embedded manual-compaction [`TextEditor`] entity.
-    pub const fn compact_editor(&self) -> &Entity<TextEditor> {
-        &self.compact_input
-    }
-
-    /// Return `true` if any embedded [`TextEditor`] inside [`InspectorView`] (compaction input,
-    /// terminal command input, PR title/base/body inputs, or AI review base input) currently has
+    /// Return `true` if any terminal or Git input currently has
     /// an active OS IME composition session.
     pub fn has_composing_editor(&self, cx: &App) -> bool {
-        self.compact_input.read(cx).is_composing()
-            || self.terminal_state.has_composing_editor(cx)
-            || self.git_state.has_composing_editor(cx)
+        self.terminal_state.has_composing_editor(cx) || self.git_state.has_composing_editor(cx)
     }
 
     pub(super) fn session(&self) -> &Entity<SessionViewModel> {
@@ -266,20 +254,32 @@ impl InspectorView {
         }
     }
 
-    pub(super) fn trigger_compact(&mut self, cx: &mut Context<Self>) {
-        if self.session.read(cx).model.is_busy {
+    // --- Git tab actions ---
+
+    fn switch_branch(&mut self, name: String, create: bool, cx: &mut Context<Self>) {
+        let model = &self.session.read(cx).model;
+        let Some(overview) = &model.git_overview else {
+            return;
+        };
+        if model.is_busy
+            || model.branch_pending
+            || name.is_empty()
+            || overview.branch.as_ref() == Some(&name)
+            || overview.branches.contains(&name) == create
+        {
             return;
         }
-        let trimmed = self.compact_input.read(cx).text().trim().to_owned();
-        let instructions = (!trimmed.is_empty()).then_some(trimmed);
-        cx.emit(InspectorEvent::SendCommand(UiCommand::Compact {
-            instructions,
+        self.git_state.switch_requested = true;
+        self.session.update(cx, |vm, cx| {
+            vm.model.branch_pending = true;
+            vm.model.branch_error = None;
+            cx.notify();
+        });
+        cx.emit(InspectorEvent::SendCommand(UiCommand::SwitchGitBranch {
+            name,
+            create,
         }));
-        self.compact_input.update(cx, TextEditor::clear);
-        cx.notify();
     }
-
-    // --- Git tab actions ---
 
     pub(super) fn set_git_sub_section(&mut self, sub: GitSubSection, cx: &mut Context<Self>) {
         if self.git_state.sub_section != sub {
@@ -431,39 +431,6 @@ impl InspectorView {
 
     // --- Terminal tab actions ---
 
-    pub(super) fn run_terminal_command(&mut self, cx: &mut Context<Self>) {
-        if self.session.read(cx).model.terminal_running {
-            return;
-        }
-        let command = self
-            .terminal_state
-            .command_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_owned();
-        if command.is_empty() {
-            return;
-        }
-        self.terminal_state.reset_history_nav();
-        self.terminal_state.applying_history_nav = true;
-        self.terminal_state
-            .command_input
-            .update(cx, TextEditor::clear);
-        self.terminal_state.applying_history_nav = false;
-        cx.emit(InspectorEvent::SendCommand(UiCommand::RunTerminalCommand {
-            command,
-        }));
-        cx.notify();
-    }
-
-    pub(super) fn clear_terminal_output(&mut self, cx: &mut Context<Self>) {
-        self.terminal_state.last_output_chunk_count = 0;
-        self.session
-            .update(cx, SessionViewModel::clear_terminal_output);
-        cx.notify();
-    }
-
     pub(super) fn toggle_bg_jobs_expanded(&mut self, cx: &mut Context<Self>) {
         self.terminal_state.bg_jobs_expanded = !self.terminal_state.bg_jobs_expanded;
         cx.notify();
@@ -475,67 +442,6 @@ impl InspectorView {
             cx.notify();
         });
         cx.notify();
-    }
-
-    pub(super) fn browse_terminal_history_prev(&mut self, cx: &mut Context<Self>) -> bool {
-        let history = self.session.read(cx).model.terminal_history.clone();
-        let current = self.terminal_state.command_input.read(cx).text().to_owned();
-        let Some(next_text) = navigate_history_prev(
-            &history,
-            &mut self.terminal_state.history_cursor,
-            &mut self.terminal_state.history_draft,
-            &current,
-        ) else {
-            return false;
-        };
-        self.apply_terminal_history_text(next_text, cx);
-        true
-    }
-
-    pub(super) fn browse_terminal_history_next(&mut self, cx: &mut Context<Self>) -> bool {
-        let history = self.session.read(cx).model.terminal_history.clone();
-        let Some(next_text) = navigate_history_next(
-            &history,
-            &mut self.terminal_state.history_cursor,
-            &mut self.terminal_state.history_draft,
-        ) else {
-            return false;
-        };
-        self.apply_terminal_history_text(next_text, cx);
-        true
-    }
-
-    fn apply_terminal_history_text(&mut self, text: String, cx: &mut Context<Self>) {
-        self.terminal_state.applying_history_nav = true;
-        self.terminal_state
-            .command_input
-            .update(cx, |editor, cx| editor.set_text(text, cx));
-        self.terminal_state.applying_history_nav = false;
-        cx.notify();
-    }
-
-    pub(super) fn on_terminal_capture_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.terminal_state.command_input.read(cx).is_composing() {
-            return;
-        }
-        let mods = event.keystroke.modifiers;
-        if mods.platform || mods.control || mods.alt || mods.shift {
-            return;
-        }
-        match event.keystroke.key.as_str() {
-            "up" if self.browse_terminal_history_prev(cx) => {
-                cx.stop_propagation();
-            }
-            "down" if self.browse_terminal_history_next(cx) => {
-                cx.stop_propagation();
-            }
-            _ => {}
-        }
     }
 
     fn select_tab_from_ui(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
@@ -554,12 +460,12 @@ impl InspectorView {
             InspectorTab::Terminal => {
                 cx.emit(InspectorEvent::SendCommand(UiCommand::RefreshBgJobs));
             }
-            InspectorTab::Changes | InspectorTab::Context | InspectorTab::Timeline => {}
+            InspectorTab::Changes => {}
         }
         cx.notify();
     }
 
-    fn collect_tab_badges(&self, cx: &Context<Self>) -> [(Option<String>, BadgeTone); 5] {
+    fn collect_tab_badges(&self, cx: &Context<Self>) -> [(Option<String>, BadgeTone); 3] {
         let vm = self.session.read(cx);
         let changes_count = vm.model.changes.rows.len();
         let git_dirty_count = vm
@@ -568,19 +474,7 @@ impl InspectorView {
             .as_ref()
             .map_or(0, |ov| ov.files.len());
         let bg_running = vm.model.bg_jobs.iter().filter(|j| j.running).count();
-        let terminal_active = usize::from(vm.model.terminal_running).saturating_add(bg_running);
-        let todo_summary = TodoProgressSummary::from_todos(&vm.model.todos);
-        let active_todos = todo_summary
-            .pending
-            .saturating_add(todo_summary.in_progress);
-        let rewind_count = vm.model.rewind_points.len();
-
-        let context_tone = if todo_summary.in_progress > 0 {
-            BadgeTone::Accent
-        } else {
-            BadgeTone::Neutral
-        };
-
+        let terminal_active = bg_running;
         [
             (
                 (changes_count > 0).then(|| changes_count.to_string()),
@@ -594,14 +488,6 @@ impl InspectorView {
                 (terminal_active > 0).then(|| terminal_active.to_string()),
                 BadgeTone::Success,
             ),
-            (
-                (active_todos > 0).then(|| active_todos.to_string()),
-                context_tone,
-            ),
-            (
-                (rewind_count > 0).then(|| rewind_count.to_string()),
-                BadgeTone::Neutral,
-            ),
         ]
     }
 
@@ -611,8 +497,6 @@ impl InspectorView {
             ("inspector-tab-changes", InspectorTab::Changes),
             ("inspector-tab-git", InspectorTab::Git),
             ("inspector-tab-terminal", InspectorTab::Terminal),
-            ("inspector-tab-context", InspectorTab::Context),
-            ("inspector-tab-timeline", InspectorTab::Timeline),
         ];
 
         let mut tabs_track = div()
@@ -657,6 +541,19 @@ impl InspectorView {
             .border_b_1()
             .border_color(theme.border_subtle)
             .child(tabs_track)
+            .child(
+                chrome::icon_button(
+                    "inspector-expand",
+                    if self.expanded { "↙" } else { "⛶" },
+                    ButtonVariant::Ghost,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.expanded = !this.expanded;
+                    cx.emit(InspectorEvent::Expand(this.expanded));
+                    cx.notify();
+                })),
+            )
             .child(close_btn)
     }
 
@@ -719,8 +616,11 @@ impl InspectorView {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg).text_color(hover_text))
             .active(move |s| s.bg(active_bg))
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
+            .on_click(cx.listener(move |this, _ev, window, cx| {
                 this.select_tab_from_ui(tab, cx);
+                if tab == InspectorTab::Terminal {
+                    this.focus_terminal(window, cx);
+                }
             }))
             .child(tab.label());
 
@@ -751,25 +651,29 @@ impl InspectorView {
 }
 
 impl Render for InspectorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
         let header = self.render_header(&theme, cx);
         let body = match self.active_tab {
             InspectorTab::Changes => changes_tab::render_changes_tab(self, &theme, cx),
             InspectorTab::Git => git_tab::render_git_tab(self, &theme, cx),
-            InspectorTab::Terminal => terminal_tab::render_terminal_tab(self, &theme, cx),
-            InspectorTab::Context => context_tab::render_context_tab(self, &theme, cx),
-            InspectorTab::Timeline => timeline_tab::render_timeline_tab(self, &theme, cx),
+            InspectorTab::Terminal => terminal_tab::render_terminal_tab(self, &theme, window, cx),
         };
 
-        div()
+        let drawer = div()
             .id("inspector-drawer")
+            .debug_selector(|| "inspector-drawer".into());
+        let drawer = if self.expanded {
+            drawer.flex_1().min_w_0()
+        } else {
+            drawer
+                .w(px(self.width))
+                .min_w(px(metrics::INSPECTOR_MIN_WIDTH))
+                .max_w(px(metrics::INSPECTOR_MAX_WIDTH))
+        };
+        drawer
             .flex()
             .flex_col()
-            .flex_shrink_0()
-            .w(px(self.width))
-            .min_w(px(metrics::INSPECTOR_MIN_WIDTH))
-            .max_w(px(metrics::INSPECTOR_MAX_WIDTH))
             .h_full()
             .bg(theme.bg_sidebar)
             .border_l_1()
@@ -872,7 +776,7 @@ mod tests {
     use std::path::PathBuf;
     use std::rc::Rc;
 
-    use gpui::{EntityInputHandler as _, TestAppContext};
+    use gpui::{AppContext as _, EntityInputHandler as _, TestAppContext};
 
     use super::*;
     use crate::state::types::TabId;
@@ -889,73 +793,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn inspector_view_lifecycle_tab_switch_and_compaction_events(cx: &mut TestAppContext) {
-        let session_a =
-            cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/a"), cx));
-        let session_b =
-            cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/b"), cx));
-
-        let inspector =
-            cx.new(|cx| InspectorView::new(session_a.clone(), InspectorTab::Changes, cx));
-        let emitted: Rc<RefCell<Vec<InspectorEvent>>> = Rc::new(RefCell::new(Vec::new()));
-        let emitted_clone = Rc::clone(&emitted);
-
-        let _sub = cx.update(|cx| {
-            cx.subscribe(&inspector, move |_entity, event: &InspectorEvent, _cx| {
-                emitted_clone.borrow_mut().push(event.clone());
-            })
-        });
-
-        cx.update(|cx| {
-            assert_eq!(inspector.read(cx).active_tab(), InspectorTab::Changes);
-            assert!(
-                (inspector.read(cx).width() - metrics::INSPECTOR_DEFAULT_WIDTH).abs()
-                    < f32::EPSILON
-            );
-
-            inspector.update(cx, |view, cx| {
-                view.set_tab(InspectorTab::Context, cx);
-                view.set_width(460.0, cx);
-            });
-            assert_eq!(inspector.read(cx).active_tab(), InspectorTab::Context);
-            assert!((inspector.read(cx).width() - 460.0).abs() < f32::EPSILON);
-
-            // Enter compaction focus text and trigger compact while idle.
-            let editor = inspector.read(cx).compact_editor().clone();
-            editor.update(cx, |ed, cx| ed.set_text("  preserve API types  ", cx));
-            inspector.update(cx, InspectorView::trigger_compact);
-            assert_eq!(editor.read(cx).text(), "");
-        });
-
-        {
-            let events = emitted.borrow();
-            assert_eq!(events.len(), 1);
-            assert!(matches!(
-                &events[0],
-                InspectorEvent::SendCommand(UiCommand::Compact {
-                    instructions: Some(text),
-                }) if text == "preserve API types"
-            ));
-        }
-
-        // While busy, trigger_compact must be a no-op and preserve input text.
-        cx.update(|cx| {
-            session_b.update(cx, |vm, cx| {
-                vm.model.is_busy = true;
-                cx.notify();
-            });
-            inspector.update(cx, |view, cx| view.set_session(session_b.clone(), cx));
-            let editor = inspector.read(cx).compact_editor().clone();
-            editor.update(cx, |ed, cx| ed.set_text("wait until idle", cx));
-            inspector.update(cx, InspectorView::trigger_compact);
-            assert_eq!(editor.read(cx).text(), "wait until idle");
-        });
-
-        assert_eq!(emitted.borrow().len(), 1);
-    }
-
-    #[gpui::test]
-    fn five_tab_ui_switching_auto_refreshes_git_and_terminal(cx: &mut TestAppContext) {
+    fn three_tab_ui_switching_auto_refreshes_git_and_terminal(cx: &mut TestAppContext) {
         let session =
             cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/ws"), cx));
         let inspector = cx.new(|cx| InspectorView::new(session.clone(), InspectorTab::Changes, cx));
@@ -972,8 +810,6 @@ mod tests {
             inspector.update(cx, |view, cx| {
                 view.select_tab_from_ui(InspectorTab::Git, cx);
                 view.select_tab_from_ui(InspectorTab::Terminal, cx);
-                view.select_tab_from_ui(InspectorTab::Context, cx);
-                view.select_tab_from_ui(InspectorTab::Timeline, cx);
                 view.select_tab_from_ui(InspectorTab::Changes, cx);
             });
             assert_eq!(inspector.read(cx).active_tab(), InspectorTab::Changes);
@@ -981,7 +817,7 @@ mod tests {
         });
 
         let events = emitted.borrow();
-        assert_eq!(events.len(), 7);
+        assert_eq!(events.len(), 5);
         assert!(matches!(
             events[0],
             InspectorEvent::TabChanged(InspectorTab::Git)
@@ -1000,14 +836,6 @@ mod tests {
         ));
         assert!(matches!(
             events[4],
-            InspectorEvent::TabChanged(InspectorTab::Context)
-        ));
-        assert!(matches!(
-            events[5],
-            InspectorEvent::TabChanged(InspectorTab::Timeline)
-        ));
-        assert!(matches!(
-            events[6],
             InspectorEvent::TabChanged(InspectorTab::Changes)
         ));
     }
@@ -1023,8 +851,7 @@ mod tests {
             assert!(!inspector.read(cx).has_composing_editor(cx));
             let view = inspector.read(cx);
             vec![
-                view.compact_editor().clone(),
-                view.terminal_state().command_input.clone(),
+                view.git_state().branch_input.clone(),
                 view.git_state().pr_title_input.clone(),
                 view.git_state().pr_base_input.clone(),
                 view.git_state().pr_body_input.clone(),
@@ -1049,13 +876,14 @@ mod tests {
     fn seed_rich_inspector_session(session: &Entity<SessionViewModel>, cx: &mut App) {
         use crate::runtime::protocol::{
             BgJobView, BridgeEvent, GhAvailability, GitCommitEntry, GitFileChangeKind,
-            GitFileEntry, GitOverviewView, PullRequestView, TerminalOutputChunk,
+            GitFileEntry, GitOverviewView, PullRequestView,
         };
 
         session.update(cx, |vm, cx| {
             let _ = vm.apply_event(
                 BridgeEvent::GitOverviewUpdated(GitOverviewView {
                     is_git_repo: true,
+                    branches: vec!["feat/inspector".into(), "main".into()],
                     branch: Some("feat/inspector".to_owned()),
                     upstream: Some("origin/feat/inspector".to_owned()),
                     ahead: 2,
@@ -1117,32 +945,59 @@ mod tests {
                 },
                 cx,
             );
-            let _ = vm.apply_event(
-                BridgeEvent::TerminalStarted {
-                    command: "echo hi".to_owned(),
-                },
-                cx,
-            );
-            let _ = vm.apply_event(
-                BridgeEvent::TerminalOutput(TerminalOutputChunk {
-                    is_stderr: false,
-                    text: "hi\n".to_owned(),
-                }),
-                cx,
-            );
-            let _ = vm.apply_event(
-                BridgeEvent::TerminalFinished {
-                    exit_code: Some(0),
-                    elapsed_ms: 12,
-                    cancelled: false,
-                },
-                cx,
-            );
         });
     }
 
     #[gpui::test]
-    fn renders_all_five_inspector_tabs_cleanly_in_window(cx: &mut TestAppContext) {
+    fn branch_rows_switch_and_new_names_offer_creation(cx: &mut TestAppContext) {
+        use crate::runtime::protocol::BridgeEvent;
+        let session =
+            cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/ws"), cx));
+        let (inspector, vcx) =
+            cx.add_window_view(|_, cx| InspectorView::new(session.clone(), InspectorTab::Git, cx));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let captured = events.clone();
+        let _sub = vcx.update(|_, cx| {
+            seed_rich_inspector_session(&session, cx);
+            cx.subscribe(&inspector, move |_, event: &InspectorEvent, _| {
+                if let InspectorEvent::SendCommand(UiCommand::SwitchGitBranch { name, create }) =
+                    event
+                {
+                    captured.borrow_mut().push((name.clone(), *create));
+                }
+            })
+        });
+        vcx.run_until_parked();
+        let main = vcx.debug_bounds("git-switch-main").unwrap();
+        vcx.simulate_click(main.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(&*events.borrow(), &[("main".to_owned(), false)]);
+        vcx.update(|_, cx| {
+            session.update(cx, |vm, cx| {
+                let mut overview = vm.model.git_overview.clone().unwrap();
+                overview.branch = Some("main".into());
+                let _ = vm.apply_event(BridgeEvent::GitBranchFinished(Ok(overview)), cx);
+                assert!(vm.model.loaded_git_diff.is_none());
+                assert_eq!(vm.model.git_branch.as_deref(), Some("main"));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let input = inspector.read(cx).git_state.branch_input.clone();
+            input.update(cx, |ed, cx| ed.set_text("feature/new", cx));
+        });
+        vcx.run_until_parked();
+        let create = vcx.debug_bounds("git-create-branch").unwrap();
+        vcx.simulate_click(create.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            events.borrow().last(),
+            Some(&("feature/new".to_owned(), true))
+        );
+    }
+
+    #[gpui::test]
+    fn renders_all_inspector_tabs_cleanly_in_window(cx: &mut TestAppContext) {
         let session =
             cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/ws"), cx));
         let (inspector, vcx) = cx.add_window_view(|_window, cx| {

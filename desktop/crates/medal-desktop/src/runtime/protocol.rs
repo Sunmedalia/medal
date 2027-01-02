@@ -21,7 +21,6 @@ use medal_protocol::{
 };
 use medal_tools::BackgroundJobSummary;
 
-pub use crate::runtime::terminal::TerminalOutputChunk;
 pub use medal_bootstrap::client::{
     ApproverTestTarget, DefaultSettingsPatch, RuntimePreferencesPatch,
 };
@@ -475,6 +474,8 @@ pub struct PullRequestView {
 /// GitHub CLI (`gh`) availability and PR state for the active branch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum GhPrState {
+    /// Local repository is ready and the optional GitHub lookup is in progress.
+    Loading,
     /// `gh` is installed, authenticated, and returned a PR for the current branch.
     Ready(PullRequestView),
     /// `gh` binary was not found on `PATH`.
@@ -496,6 +497,8 @@ pub type GhAvailability = GhPrState;
 pub struct GitOverviewView {
     /// Whether the active workspace resides inside a Git repository.
     pub is_git_repo: bool,
+    /// Local branches, most recently committed first.
+    pub branches: Vec<String>,
     /// Active branch name (or detached HEAD label).
     pub branch: Option<String>,
     /// Upstream tracking branch name, if configured.
@@ -758,7 +761,7 @@ pub enum UiCommand {
     ForgetRestore,
     /// Query fresh [`SessionStatus`] (context breakdown, cumulative usage, todos).
     RefreshStatus,
-    /// Query fresh [`RewindPoint`] entries for the Timeline inspector tab.
+    /// Query fresh [`RewindPoint`] entries for inline chat rewind actions.
     RefreshRewindPoints,
     /// Query fresh catalog model choices, saved credential summaries, and permission rules.
     RefreshCatalog,
@@ -851,6 +854,13 @@ pub enum UiCommand {
     },
     /// Refresh Git branch, working-tree status, recent commits, and `gh pr` status for the workspace.
     RefreshGitOverview,
+    /// Switch to a local branch, optionally creating it from HEAD.
+    SwitchGitBranch {
+        /// Local branch name.
+        name: String,
+        /// Create a new branch without overwriting existing refs.
+        create: bool,
+    },
     /// Load a unified diff for a single workspace-relative Git file.
     LoadGitFileDiff {
         /// Workspace-relative file path.
@@ -895,13 +905,6 @@ pub enum UiCommand {
         /// Background job ID (e.g. `"bg_1"`).
         job_id: String,
     },
-    /// Execute a command in the interactive workspace terminal runner.
-    RunTerminalCommand {
-        /// Shell command string executed via `$SHELL -lc <command>`.
-        command: String,
-    },
-    /// Cancel/stop the currently running interactive workspace terminal command.
-    StopTerminalCommand,
     /// Gracefully shut down the underlying `Client` and release session write locks.
     Shutdown,
 }
@@ -1050,6 +1053,11 @@ impl fmt::Debug for UiCommand {
                 .debug_struct("SaveRuntimePreferences")
                 .field("patch", patch)
                 .finish(),
+            Self::SwitchGitBranch { name, create } => f
+                .debug_struct("SwitchGitBranch")
+                .field("name", name)
+                .field("create", create)
+                .finish(),
             Self::RefreshGitOverview => f.write_str("RefreshGitOverview"),
             Self::LoadGitFileDiff { path, staged } => f
                 .debug_struct("LoadGitFileDiff")
@@ -1085,11 +1093,6 @@ impl fmt::Debug for UiCommand {
             Self::StopBgJob { job_id } => {
                 f.debug_struct("StopBgJob").field("job_id", job_id).finish()
             }
-            Self::RunTerminalCommand { command } => f
-                .debug_struct("RunTerminalCommand")
-                .field("command_len", &command.len())
-                .finish(),
-            Self::StopTerminalCommand => f.write_str("StopTerminalCommand"),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -1161,7 +1164,7 @@ pub enum BridgeEvent {
         /// Unified diff payload.
         diff_text: String,
     },
-    /// Updated list of active-branch rewind anchors for the Timeline inspector tab.
+    /// Updated list of active-branch rewind anchors for inline chat rewind actions.
     RewindPointsUpdated(Vec<RewindPoint>),
     /// Emitted after a rewind succeeds so the composer can prefill the rewound prompt text.
     RewindCompleted {
@@ -1187,6 +1190,10 @@ pub enum BridgeEvent {
     ModelsDevSynced(Result<usize, String>),
     /// Fresh workspace Git overview (branch, files, commits, and GitHub PR state).
     GitOverviewUpdated(GitOverviewView),
+    /// Pull request status arriving after the local snapshot.
+    GitPrUpdated(GhPrState),
+    /// Updated local snapshot after switching branches, or Git's diagnostic.
+    GitBranchFinished(Result<GitOverviewView, String>),
     /// Loaded unified diff for a Git working-tree file or commit.
     GitDiffLoaded {
         /// Display heading (file path or commit SHA).
@@ -1211,22 +1218,6 @@ pub enum BridgeEvent {
         stdout: String,
         /// Trailing stderr text.
         stderr: String,
-    },
-    /// Interactive workspace terminal command started executing.
-    TerminalStarted {
-        /// Command line passed to the shell.
-        command: String,
-    },
-    /// Streaming ANSI-stripped stdout/stderr output chunk from the workspace terminal runner.
-    TerminalOutput(TerminalOutputChunk),
-    /// Interactive workspace terminal command finished or was cancelled.
-    TerminalFinished {
-        /// Process exit code, if available.
-        exit_code: Option<i32>,
-        /// Elapsed duration in milliseconds.
-        elapsed_ms: u64,
-        /// `true` if terminated by `StopTerminalCommand`.
-        cancelled: bool,
     },
     /// Target session is locked by another running Medal process (e.g. CLI `medal -r`).
     SessionBusy {

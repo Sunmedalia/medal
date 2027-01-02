@@ -36,6 +36,9 @@ pub mod metrics {
     /// Maximum width of the right inspector drawer.
     pub const INSPECTOR_MAX_WIDTH: f32 = 680.0;
 
+    /// Minimum chat width with both drawers visible and two four-pixel resize handles.
+    pub const CHAT_MIN_WIDTH: f32 = 372.0;
+
     /// Default main window size.
     pub const WINDOW_DEFAULT_WIDTH: f32 = 1320.0;
     /// Default main window height.
@@ -108,11 +111,11 @@ pub struct MedalTheme {
     pub is_dark: bool,
 
     // --- Surfaces ---
-    /// Primary content canvas background (`#111214` dark / `#FAFAFB` light).
+    /// Primary content canvas background (`#141414` dark / `#FFFFFF` light).
     pub bg_canvas: Hsla,
-    /// Sidebar, titlebar, and inspector chrome surface (`#17191C` dark / `#F3F4F6` light).
+    /// Sidebar, titlebar, and inspector chrome surface (`#191919` dark / `#F6F6F6` light).
     pub bg_sidebar: Hsla,
-    /// Elevated cards, composer shell, popovers, and modal panels (`#1D2025` dark / `#FFFFFF` light).
+    /// Elevated cards, composer shell, popovers, and modal panels (`#222222` dark / `#FFFFFF` light).
     pub bg_elevated: Hsla,
     /// Subtle interactive hover background.
     pub bg_surface_hover: Hsla,
@@ -147,14 +150,14 @@ pub struct MedalTheme {
     /// Inverse foreground text rendered atop solid accent fills.
     pub text_inverse: Hsla,
 
-    // --- Medal Brand Accent (Amber) ---
-    /// Primary Medal amber accent (`#F59E0B` dark / `#D97706` light).
+    // --- Medal Brand Accent (Neutral) ---
+    /// Primary Medal neutral accent (`#F4F4F4` dark / `#191919` light).
     pub accent: Hsla,
     /// Accent hover fill.
     pub accent_hover: Hsla,
-    /// Soft translucent amber tint for selected pills and callouts.
+    /// Soft translucent neutral tint for selected pills and callouts.
     pub accent_subtle: Hsla,
-    /// Translucent amber border.
+    /// Translucent neutral border.
     pub accent_border: Hsla,
 
     // --- Semantic Status ---
@@ -162,7 +165,7 @@ pub struct MedalTheme {
     pub success: Hsla,
     /// Subtle emerald background tint.
     pub success_subtle: Hsla,
-    /// Caution / waiting / warning amber accent.
+    /// Caution / waiting / warning neutral accent.
     pub warning: Hsla,
     /// Subtle warning background tint.
     pub warning_subtle: Hsla,
@@ -211,41 +214,41 @@ impl Default for MedalTheme {
 }
 
 impl MedalTheme {
-    /// Construct the macOS Dark palette (`#111214` / `#17191C` / `#1D2025`, amber `#F59E0B`).
+    /// Construct the macOS Dark palette (`#141414` / `#191919` / `#222222`, neutral `#F4F4F4`).
     #[allow(clippy::unreadable_literal)]
     pub fn dark() -> Self {
         Self {
             is_dark: true,
 
-            bg_canvas: rgb(0x111214).into(),
-            bg_sidebar: rgb(0x17191C).into(),
-            bg_elevated: rgb(0x1D2025).into(),
-            bg_surface_hover: rgb(0x252930).into(),
-            bg_surface_active: rgb(0x2C313A).into(),
-            bg_code: rgb(0x14161A).into(),
-            bg_user_bubble: rgb(0x1E222A).into(),
-            bg_input: rgb(0x15171B).into(),
+            bg_canvas: rgb(0x141414).into(),
+            bg_sidebar: rgb(0x191919).into(),
+            bg_elevated: rgb(0x222222).into(),
+            bg_surface_hover: rgb(0x2B2B2B).into(),
+            bg_surface_active: rgb(0x333333).into(),
+            bg_code: rgb(0x171717).into(),
+            bg_user_bubble: rgb(0x272727).into(),
+            bg_input: rgb(0x191919).into(),
             bg_backdrop: rgba(0x0000_0099).into(),
 
-            border: rgb(0x2A2E37).into(),
-            border_subtle: rgb(0x20232A).into(),
-            border_strong: rgb(0x3D4452).into(),
-            border_focus: rgb(0xF59E0B).into(),
+            border: rgb(0x323232).into(),
+            border_subtle: rgb(0x282828).into(),
+            border_strong: rgb(0x494949).into(),
+            border_focus: rgb(0x888888).into(),
 
-            text_primary: rgb(0xF3F4F6).into(),
-            text_secondary: rgb(0xA1A8B3).into(),
-            text_muted: rgb(0x828B9B).into(),
-            text_inverse: rgb(0x111214).into(),
+            text_primary: rgb(0xF6F6F6).into(),
+            text_secondary: rgb(0xC6C6C6).into(),
+            text_muted: rgb(0xA2A2A2).into(),
+            text_inverse: rgb(0x141414).into(),
 
-            accent: rgb(0xF59E0B).into(),
-            accent_hover: rgb(0xFBBF24).into(),
-            accent_subtle: rgba(0xF59E_0B24).into(),
-            accent_border: rgba(0xF59E_0B66).into(),
+            accent: rgb(0xF4F4F4).into(),
+            accent_hover: rgb(0xD6D6D6).into(),
+            accent_subtle: rgba(0xFFFF_FF24).into(),
+            accent_border: rgba(0xFFFF_FF66).into(),
 
             success: rgb(0x10B981).into(),
             success_subtle: rgba(0x10B9_8124).into(),
-            warning: rgb(0xF59E0B).into(),
-            warning_subtle: rgba(0xF59E_0B24).into(),
+            warning: rgb(0xDCDCDC).into(),
+            warning_subtle: rgba(0xFFFF_FF24).into(),
             danger: rgb(0xF87171).into(),
             danger_subtle: rgba(0xEF44_4428).into(),
             info: rgb(0x38BDF8).into(),
@@ -260,47 +263,47 @@ impl MedalTheme {
             diff_hunk_bg: rgba(0x38BD_F814).into(),
             diff_hunk_fg: rgb(0x7DD3FC).into(),
 
-            selection_bg: rgba(0xF59E_0B3D).into(),
-            cursor: rgb(0xF59E0B).into(),
-            ime_underline: rgb(0xF59E0B).into(),
+            selection_bg: rgba(0xFFFF_FF3D).into(),
+            cursor: rgb(0xF4F4F4).into(),
+            ime_underline: rgb(0xF4F4F4).into(),
         }
     }
 
-    /// Construct the macOS Light palette (`#FAFAFB` / `#F3F4F6` / `#FFFFFF`, amber `#D97706`).
+    /// Construct the macOS Light palette (`#FFFFFF` / `#F6F6F6` / `#FFFFFF`, neutral `#191919`).
     #[allow(clippy::unreadable_literal)]
     pub fn light() -> Self {
         Self {
             is_dark: false,
 
-            bg_canvas: rgb(0xFAFAFB).into(),
-            bg_sidebar: rgb(0xF3F4F6).into(),
+            bg_canvas: rgb(0xFFFFFF).into(),
+            bg_sidebar: rgb(0xF6F6F6).into(),
             bg_elevated: rgb(0xFFFFFF).into(),
-            bg_surface_hover: rgb(0xEAECEF).into(),
-            bg_surface_active: rgb(0xE1E5EB).into(),
-            bg_code: rgb(0xF1F3F6).into(),
-            bg_user_bubble: rgb(0xEEF1F6).into(),
+            bg_surface_hover: rgb(0xEFEFEF).into(),
+            bg_surface_active: rgb(0xE6E6E6).into(),
+            bg_code: rgb(0xF5F5F5).into(),
+            bg_user_bubble: rgb(0xF2F2F2).into(),
             bg_input: rgb(0xFFFFFF).into(),
             bg_backdrop: rgba(0x0F17_2A59).into(),
 
-            border: rgb(0xE2E5EC).into(),
-            border_subtle: rgb(0xECEEF2).into(),
-            border_strong: rgb(0xCBD2DC).into(),
-            border_focus: rgb(0xD97706).into(),
+            border: rgb(0xE1E1E1).into(),
+            border_subtle: rgb(0xEEEEEE).into(),
+            border_strong: rgb(0xCACACA).into(),
+            border_focus: rgb(0x8A8A8A).into(),
 
-            text_primary: rgb(0x111827).into(),
-            text_secondary: rgb(0x4B5563).into(),
-            text_muted: rgb(0x6B7280).into(),
+            text_primary: rgb(0x161616).into(),
+            text_secondary: rgb(0x383838).into(),
+            text_muted: rgb(0x676767).into(),
             text_inverse: rgb(0xFFFFFF).into(),
 
-            accent: rgb(0xD97706).into(),
-            accent_hover: rgb(0xB45309).into(),
-            accent_subtle: rgba(0xD977_061C).into(),
-            accent_border: rgba(0xD977_0659).into(),
+            accent: rgb(0x191919).into(),
+            accent_hover: rgb(0x363636).into(),
+            accent_subtle: rgba(0x0000_000E).into(),
+            accent_border: rgba(0x0000_0038).into(),
 
             success: rgb(0x059669).into(),
             success_subtle: rgba(0x0596_691A).into(),
-            warning: rgb(0xD97706).into(),
-            warning_subtle: rgba(0xD977_061C).into(),
+            warning: rgb(0x484848).into(),
+            warning_subtle: rgba(0x0000_000E).into(),
             danger: rgb(0xDC2626).into(),
             danger_subtle: rgba(0xDC26_261A).into(),
             info: rgb(0x0284C7).into(),
@@ -315,9 +318,9 @@ impl MedalTheme {
             diff_hunk_bg: rgba(0x0284_C712).into(),
             diff_hunk_fg: rgb(0x0369A1).into(),
 
-            selection_bg: rgba(0xD977_062E).into(),
-            cursor: rgb(0xD97706).into(),
-            ime_underline: rgb(0xD97706).into(),
+            selection_bg: rgba(0x0000_0029).into(),
+            cursor: rgb(0x191919).into(),
+            ime_underline: rgb(0x191919).into(),
         }
     }
 

@@ -1,7 +1,7 @@
 //! Bare-GPUI design system chrome controls for Medal Desktop.
 //!
 //! All controls are pure stateless builders taking [`MedalTheme`] so Wave 2 views share crisp
-//! macOS typography, hover/active/focus states, hairline borders, and Medal amber CTA emphasis
+//! macOS typography, hover/active/focus states, hairline borders, and Medal neutral CTA emphasis
 //! without pulling in any external component library.
 
 use gpui::{
@@ -11,6 +11,92 @@ use gpui::{
 
 use crate::theme::MedalTheme;
 use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant};
+
+#[derive(Clone, Copy)]
+pub(crate) enum ToolbarIcon {
+    Plus,
+    Branch,
+    Folder,
+    Permissions,
+    Chevron(bool),
+    Check,
+}
+
+/// Draw small controls at a fixed size, independent of the platform's symbol fallback font.
+pub(crate) fn toolbar_icon(icon: ToolbarIcon, color: Hsla) -> impl gpui::IntoElement {
+    let width = if matches!(icon, ToolbarIcon::Chevron(_)) {
+        10.
+    } else {
+        14.
+    };
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            let mut path = gpui::PathBuilder::stroke(px(1.35));
+            let circle = |path: &mut gpui::PathBuilder, x: f32, y: f32| {
+                let r = 1.75;
+                path.move_to(at(x + r, y));
+                for i in 1..=16_u8 {
+                    let a = f32::from(i) * std::f32::consts::TAU / 16.;
+                    path.line_to(at(x + r * a.cos(), y + r * a.sin()));
+                }
+                path.close();
+            };
+            match icon {
+                ToolbarIcon::Plus => {
+                    path.move_to(at(1.5, 7.));
+                    path.line_to(at(12.5, 7.));
+                    path.move_to(at(7., 1.5));
+                    path.line_to(at(7., 12.5));
+                }
+                ToolbarIcon::Branch => {
+                    path.move_to(at(3., 1.));
+                    path.line_to(at(3., 9.));
+                    path.move_to(at(3., 9.));
+                    path.cubic_bezier_to(at(11., 5.), at(3., 6.), at(11., 9.));
+                    circle(&mut path, 3., 11.);
+                    circle(&mut path, 11., 3.);
+                }
+                ToolbarIcon::Folder => {
+                    path.move_to(at(1., 3.));
+                    path.curve_to(at(2., 2.), at(1., 2.));
+                    path.line_to(at(5., 2.));
+                    path.line_to(at(7., 4.));
+                    path.line_to(at(12., 4.));
+                    path.curve_to(at(13., 5.), at(13., 4.));
+                    path.line_to(at(13., 11.));
+                    path.curve_to(at(12., 12.), at(13., 12.));
+                    path.line_to(at(2., 12.));
+                    path.curve_to(at(1., 11.), at(1., 12.));
+                    path.close();
+                }
+                ToolbarIcon::Permissions => {
+                    for (x, y) in [(5., 4.), (9., 10.)] {
+                        path.move_to(at(1., y));
+                        path.line_to(at(x - 1.75, y));
+                        circle(&mut path, x, y);
+                        path.move_to(at(x + 1.75, y));
+                        path.line_to(at(13., y));
+                    }
+                }
+                ToolbarIcon::Chevron(open) => {
+                    let (edge, tip) = if open { (8.5, 5.5) } else { (5.5, 8.5) };
+                    path.add_polygon(&[at(1.5, edge), at(5., tip), at(8.5, edge)], false);
+                }
+                ToolbarIcon::Check => {
+                    path.add_polygon(&[at(1.5, 7.), at(5.5, 11.), at(12.5, 3.)], false);
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(width))
+    .h(px(14.))
+    .flex_shrink_0()
+}
 
 /// Styled interactive button builder with hover, active, and focus states.
 ///

@@ -53,7 +53,6 @@ use crate::runtime::protocol::{
     RuntimePrefsView, SkillSummary, UiCommand,
 };
 use crate::runtime::session_store::format_session_busy_message;
-use crate::runtime::terminal::{TerminalEvent, TerminalRunnerHandle};
 
 /// Interval used to coalesce consecutive streaming text and thinking deltas (~60fps).
 pub const STREAM_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
@@ -795,15 +794,10 @@ async fn run_bridge_actor(
         return;
     }
 
+    let mut git_refresh = None;
     let mut pending = PendingStreamBatch::default();
     let mut coalesce_tick = tokio::time::interval(STREAM_COALESCE_INTERVAL);
     coalesce_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut terminal = TerminalRunnerHandle::from_handle(
-        tokio::runtime::Handle::current(),
-        client.host().workspace_root().to_path_buf(),
-    );
-    let terminal_rx = terminal.clone_events();
-
     loop {
         tokio::select! {
             biased;
@@ -823,7 +817,7 @@ async fn run_bridge_actor(
                     &mut client,
                     &strategy,
                     &mut pending,
-                    &mut terminal,
+                    &mut git_refresh,
                     &event_tx,
                 )
                 .await
@@ -842,12 +836,6 @@ async fn run_bridge_actor(
                 }
             }
 
-            Ok(term_event) = terminal_rx.recv() => {
-                if !handle_terminal_event(term_event, &event_tx).await {
-                    break;
-                }
-            }
-
             _ = coalesce_tick.tick(), if !pending.is_empty() => {
                 if !flush_pending(&mut pending, &event_tx).await {
                     break;
@@ -856,40 +844,12 @@ async fn run_bridge_actor(
         }
     }
 
-    terminal.cancel();
+    if let Some(task) = git_refresh {
+        task.abort();
+    }
     let _ = flush_pending(&mut pending, &event_tx).await;
     client.shutdown().await;
     let _ = send_event(&event_tx, BridgeEvent::BridgeClosed).await;
-}
-
-async fn handle_terminal_event(
-    event: TerminalEvent,
-    event_tx: &async_channel::Sender<BridgeEvent>,
-) -> bool {
-    match event {
-        TerminalEvent::Started { command } => {
-            send_event(event_tx, BridgeEvent::TerminalStarted { command }).await
-        }
-        TerminalEvent::Output(chunk) => {
-            send_event(event_tx, BridgeEvent::TerminalOutput(chunk)).await
-        }
-        TerminalEvent::Finished {
-            exit_code,
-            elapsed_ms,
-            cancelled,
-        } => {
-            send_event(
-                event_tx,
-                BridgeEvent::TerminalFinished {
-                    exit_code,
-                    elapsed_ms,
-                    cancelled,
-                },
-            )
-            .await
-        }
-        TerminalEvent::Error(msg) => emit_notice(event_tx, msg, true).await,
-    }
 }
 
 async fn handle_agent_event(
@@ -948,7 +908,7 @@ async fn handle_ui_command(
     client: &mut Client,
     strategy: &LaunchStrategy,
     pending: &mut PendingStreamBatch,
-    terminal: &mut TerminalRunnerHandle,
+    git_refresh: &mut Option<tokio::task::JoinHandle<()>>,
     event_tx: &async_channel::Sender<BridgeEvent>,
 ) -> bool {
     match cmd {
@@ -1041,9 +1001,7 @@ async fn handle_ui_command(
             }
         },
         UiCommand::SwitchSession { target } => {
-            let ok = handle_switch_session(client, strategy, target, pending, event_tx).await;
-            terminal.set_workspace_root(client.host().workspace_root().to_path_buf());
-            ok
+            handle_switch_session(client, strategy, target, pending, event_tx).await
         }
         UiCommand::Fork { target } => match client.fork(target).await {
             Ok(new_head_id) => {
@@ -1631,12 +1589,34 @@ async fn handle_ui_command(
                 }
             }
         }
-        UiCommand::RefreshGitOverview => {
+        UiCommand::RefreshGitOverview | UiCommand::SwitchGitBranch { .. } => {
+            // A pending GitHub lookup may still hold a snapshot of the previous branch.
+            if let Some(task) = git_refresh.take() {
+                task.abort();
+            }
             let ws = client.host().workspace_root().to_path_buf();
+            let switched = if let UiCommand::SwitchGitBranch { name, create } = cmd {
+                let result = git_ops::switch_local_branch(&ws, name, create).await;
+                let switched = result.is_ok();
+                if !send_event(event_tx, BridgeEvent::GitBranchFinished(result)).await {
+                    return false;
+                }
+                switched
+            } else {
+                false
+            };
             let tx = event_tx.clone();
-            drop(tokio::spawn(async move {
-                let overview = git_ops::collect_git_overview(&ws).await;
-                let _ = tx.send(BridgeEvent::GitOverviewUpdated(overview)).await;
+            *git_refresh = Some(tokio::spawn(async move {
+                if !switched {
+                    let overview = git_ops::local_overview(&ws).await;
+                    let has_git = overview.is_git_repo;
+                    if !send_event(&tx, BridgeEvent::GitOverviewUpdated(overview)).await || !has_git
+                    {
+                        return;
+                    }
+                }
+                let pr = git_ops::query_github_pr(&ws).await;
+                let _ = tx.send(BridgeEvent::GitPrUpdated(pr)).await;
             }));
             true
         }
@@ -1800,16 +1780,6 @@ async fn handle_ui_command(
                     .await
                 }
             }
-        }
-        UiCommand::RunTerminalCommand { command } => {
-            if let Err(err) = terminal.run_command(command) {
-                return emit_notice(event_tx, err, true).await;
-            }
-            true
-        }
-        UiCommand::StopTerminalCommand => {
-            terminal.stop();
-            true
         }
         UiCommand::Shutdown => false,
     }
@@ -3373,7 +3343,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn handles_v2_config_git_bg_jobs_and_terminal_commands() {
+    fn handles_v2_config_git_and_bg_jobs() {
         use std::process::Command as StdCommand;
 
         let ws = tempdir().expect("ws");
@@ -3436,6 +3406,10 @@ mod tests {
                 other => panic!("expected GitOverviewUpdated, got {other:?}"),
             }
 
+            assert!(matches!(recv_event(&bridge).await, BridgeEvent::GitPrUpdated(_)));
+            bridge.send(UiCommand::SwitchGitBranch { name: "feature/picker".into(),create:true }).await.unwrap();
+            assert!(matches!(recv_event(&bridge).await, BridgeEvent::GitBranchFinished(Ok(ov)) if ov.branch.as_deref() == Some("feature/picker")));
+            assert!(matches!(recv_event(&bridge).await, BridgeEvent::GitPrUpdated(_)));
             bridge
                 .send(UiCommand::LoadGitFileDiff {
                     path: "README.md".to_owned(),
@@ -3460,39 +3434,6 @@ mod tests {
                 recv_event(&bridge).await,
                 BridgeEvent::BgJobsUpdated(jobs) if jobs.is_empty()
             ));
-
-            // RunTerminalCommand streams output and finishes cleanly.
-            bridge
-                .send(UiCommand::RunTerminalCommand {
-                    command: "printf 'term-ok\\n'".to_owned(),
-                })
-                .await
-                .expect("send RunTerminalCommand");
-            let mut saw_started = false;
-            let mut combined = String::new();
-            loop {
-                match recv_event(&bridge).await {
-                    BridgeEvent::TerminalStarted { command } => {
-                        assert!(command.contains("term-ok"));
-                        saw_started = true;
-                    }
-                    BridgeEvent::TerminalOutput(chunk) => {
-                        combined.push_str(&chunk.text);
-                    }
-                    BridgeEvent::TerminalFinished {
-                        exit_code,
-                        cancelled,
-                        ..
-                    } => {
-                        assert_eq!(exit_code, Some(0));
-                        assert!(!cancelled);
-                        break;
-                    }
-                    other => panic!("unexpected terminal event: {other:?}"),
-                }
-            }
-            assert!(saw_started);
-            assert_eq!(combined, "term-ok\n");
 
             // UpsertCustomModel persists and emits CatalogUpdated + ConfigSnapshot + Notice.
             bridge

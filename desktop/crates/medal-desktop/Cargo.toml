@@ -16,6 +16,9 @@ medal-provider.workspace = true
 medal-tools.workspace = true
 
 gpui.workspace = true
+gpui-terminal.workspace = true
+portable-pty.workspace = true
+alacritty_terminal.workspace = true
 async-channel.workspace = true
 base64.workspace = true
 ignore.workspace = true

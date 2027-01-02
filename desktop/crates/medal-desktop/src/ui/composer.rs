@@ -23,6 +23,7 @@ use crate::runtime::workspace_index::WorkspaceIndexHandle;
 use crate::state::SessionViewModel;
 use crate::theme::MedalTheme;
 use crate::ui::at_popup::{AtMentionSelection, AtPopupEvent, AtPopupView, detect_at_mention};
+use crate::ui::primitives::chrome::{ToolbarIcon, toolbar_icon};
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, TextEditorMode, chrome,
 };
@@ -54,6 +55,10 @@ pub enum ComposerEvent {
     OpenAttachPicker,
     /// Open the fuzzy model & reasoning effort picker modal.
     OpenModelPicker,
+    /// Pick a new workspace folder.
+    OpenProject,
+    /// Show repository status for the workspace.
+    OpenGit,
     /// Open Settings directly on the Models & Providers section (when provider is unconfigured).
     OpenModelsSettings,
     /// Explicitly select a target [`PolicyMode`] from the anchored policy popover.
@@ -308,7 +313,10 @@ pub struct ComposerView {
     workspace_index: Option<WorkspaceIndexHandle>,
     editor: Entity<TextEditor>,
     at_popup: Entity<AtPopupView>,
-    policy_menu_open: bool,
+    pub(super) context_open: bool,
+    compact_input: Entity<TextEditor>,
+    _compact_subscription: Subscription,
+    policy_cursor: Option<PolicyMode>,
     dismissed_mention: Option<(usize, String)>,
     session_subscription: Subscription,
     _editor_subscription: Subscription,
@@ -319,7 +327,7 @@ impl fmt::Debug for ComposerView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ComposerView")
             .field("has_workspace_index", &self.workspace_index.is_some())
-            .field("policy_menu_open", &self.policy_menu_open)
+            .field("policy_menu_open", &self.policy_cursor.is_some())
             .field("dismissed_mention", &self.dismissed_mention)
             .finish_non_exhaustive()
     }
@@ -368,12 +376,22 @@ impl ComposerView {
 
         let session_subscription = Self::observe_session(&session, cx);
 
+        let compact_input =
+            cx.new(|cx| TextEditor::single_line("Optional focus instructions…", cx));
+        let compact_sub = cx.subscribe(&compact_input, |this, _, event, cx| {
+            if matches!(event, TextEditorEvent::Submit) {
+                this.trigger_compact(cx);
+            }
+        });
         let mut view = Self {
+            context_open: false,
+            compact_input,
+            _compact_subscription: compact_sub,
             session,
             workspace_index,
             editor,
             at_popup,
-            policy_menu_open: false,
+            policy_cursor: None,
             dismissed_mention: None,
             session_subscription,
             _editor_subscription: editor_subscription,
@@ -391,15 +409,44 @@ impl ComposerView {
         workspace_index: Option<WorkspaceIndexHandle>,
         cx: &mut Context<Self>,
     ) {
+        self.close_context(cx);
+        self.compact_input.update(cx, TextEditor::clear);
         self.session = session;
         self.workspace_index = workspace_index;
-        self.policy_menu_open = false;
+        self.policy_cursor = None;
         self.dismissed_mention = None;
         self.session_subscription = Self::observe_session(&self.session, cx);
         self.consume_session_prefill(cx);
         self.sync_placeholder(cx);
         self.refresh_at_popup(cx);
         cx.notify();
+    }
+
+    pub(crate) fn trigger_compact(&mut self, cx: &mut Context<Self>) {
+        if self.session.read(cx).model.is_busy {
+            return;
+        }
+        let trimmed = self.compact_input.read(cx).text().trim().to_owned();
+        let instructions = (!trimmed.is_empty()).then_some(trimmed);
+        cx.emit(ComposerEvent::SendCommand(UiCommand::Compact {
+            instructions,
+        }));
+        self.compact_input.update(cx, TextEditor::clear);
+        cx.notify();
+    }
+
+    pub(crate) fn compact_editor(&self) -> &Entity<TextEditor> {
+        &self.compact_input
+    }
+    pub(crate) fn session(&self) -> &Entity<SessionViewModel> {
+        &self.session
+    }
+    pub(crate) fn close_context(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = std::mem::take(&mut self.context_open);
+        if open {
+            cx.notify();
+        }
+        open
     }
 
     /// Focus the embedded multiline [`TextEditor`] inside `window`.
@@ -420,13 +467,13 @@ impl ComposerView {
 
     /// Whether the anchored policy selector popover is currently open.
     pub const fn is_policy_menu_open(&self) -> bool {
-        self.policy_menu_open
+        self.policy_cursor.is_some()
     }
 
     /// Dismiss the anchored policy selector popover if open.
     pub fn close_policy_menu(&mut self, cx: &mut Context<Self>) {
-        if self.policy_menu_open {
-            self.policy_menu_open = false;
+        if self.policy_cursor.is_some() {
+            self.policy_cursor = None;
             cx.notify();
         }
     }
@@ -488,6 +535,7 @@ impl ComposerView {
             .session
             .update(cx, SessionViewModel::take_composer_prefill);
         if let Some(text) = prefill {
+            self.close_context(cx);
             self.dismissed_mention = None;
             self.editor
                 .update(cx, |editor, cx| editor.set_text(text, cx));
@@ -549,7 +597,7 @@ impl ComposerView {
         let is_busy = self.session.read(cx).model.is_busy;
         let attachments = self.session.update(cx, SessionViewModel::take_attachments);
 
-        self.policy_menu_open = false;
+        self.policy_cursor = None;
         self.dismissed_mention = None;
         self.at_popup.update(cx, |popup, cx| {
             popup.dismiss();
@@ -571,8 +619,8 @@ impl ComposerView {
             return;
         }
 
-        if self.policy_menu_open {
-            self.policy_menu_open = false;
+        if self.policy_cursor.is_some() {
+            self.policy_cursor = None;
             cx.notify();
             return;
         }
@@ -643,7 +691,7 @@ impl ComposerView {
             cx.notify();
         });
         if self.at_popup.read(cx).is_open() {
-            self.policy_menu_open = false;
+            self.policy_cursor = None;
         }
     }
 
@@ -670,7 +718,7 @@ impl ComposerView {
         cx.notify();
     }
 
-    /// Capture-phase key handler for `@path` popup navigation (`Up` / `Down` / `Tab`).
+    /// Handle permission menu and `@path` navigation before the editor receives the key.
     ///
     /// Strictly yields immediately when `editor.is_composing()` so macOS CJK IME candidate
     /// navigation is never intercepted.
@@ -680,16 +728,37 @@ impl ComposerView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.editor.read(cx).is_composing() {
+        if self.context_open || self.editor.read(cx).is_composing() {
             return;
         }
 
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.platform || modifiers.control || modifiers.alt {
+            return;
+        }
+        if let Some(cursor) = self.policy_cursor {
+            let modes = POLICY_MENU_ORDER;
+            let index = modes.iter().position(|m| *m == cursor).unwrap_or_default();
+            match event.keystroke.key.as_str() {
+                "up" => self.policy_cursor = Some(modes[(index + modes.len() - 1) % modes.len()]),
+                "down" => self.policy_cursor = Some(modes[(index + 1) % modes.len()]),
+                "enter" => {
+                    self.policy_cursor = None;
+                    if cursor != self.session.read(cx).model.policy_mode {
+                        cx.emit(ComposerEvent::SelectPolicyMode(cursor));
+                    }
+                }
+                "escape" => self.policy_cursor = None,
+                _ => {
+                    self.close_policy_menu(cx);
+                    return;
+                }
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if !self.at_popup.read(cx).has_selection() {
-            return;
-        }
-
-        let mods = event.keystroke.modifiers;
-        if mods.platform || mods.control || mods.alt {
             return;
         }
 
@@ -812,42 +881,35 @@ impl ComposerView {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let label = if provider_ready {
-            truncate_label(&format_model_effort_label(model_id, thinking), 28)
+            let name = model_id.rsplit('/').next().unwrap_or(model_id);
+            format_model_effort_label(&truncate_label(name, 28), thinking)
         } else {
             "Configure model".to_owned()
         };
         let hover_bg = theme.bg_surface_hover;
         let active_bg = theme.bg_surface_active;
         let text_primary = theme.text_primary;
-        let dot_tone = if provider_ready {
-            BadgeTone::Accent
-        } else {
-            BadgeTone::Warning
-        };
-
         div()
             .id("composer-model-pill")
+            .debug_selector(|| "composer-model".into())
             .flex()
-            .flex_shrink_0()
+            .min_w_0()
+            .overflow_hidden()
             .items_center()
             .gap(px(5.0))
-            .h(px(26.0))
+            .h(px(28.))
             .px(px(8.0))
-            .rounded(MedalTheme::radius_md())
-            .text_size(MedalTheme::text_xs())
+            .rounded(px(8.))
+            .text_size(MedalTheme::text_sm())
             .font_weight(FontWeight::MEDIUM)
-            .text_color(if provider_ready {
-                theme.text_secondary
-            } else {
-                theme.warning
-            })
+            .text_color(theme.text_primary)
             .whitespace_nowrap()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg).text_color(text_primary))
             .active(move |s| s.bg(active_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
-                this.policy_menu_open = false;
+                this.policy_cursor = None;
                 if provider_ready {
                     cx.emit(ComposerEvent::OpenModelPicker);
                 } else {
@@ -855,200 +917,350 @@ impl ComposerView {
                 }
                 cx.notify();
             }))
-            .child(chrome::status_dot(dot_tone, theme))
-            .child(label)
-            .child(
-                div()
-                    .text_size(px(9.0))
-                    .text_color(theme.text_muted)
-                    .child("▾"),
-            )
+            .child(div().min_w_0().truncate().child(label))
+            .child(toolbar_icon(
+                ToolbarIcon::Chevron(false),
+                theme.text_secondary,
+            ))
     }
 
     fn render_policy_control(
         &self,
-        policy_mode: PolicyMode,
+        mode: PolicyMode,
         theme: &MedalTheme,
         cx: &Context<Self>,
     ) -> Div {
-        let tone = policy_mode_tone(policy_mode);
-        let (bg, border, text_color) = policy_pill_colors(tone, theme);
-        let hover_bg = match tone {
-            BadgeTone::Warning => theme.warning_subtle.opacity(1.0),
-            BadgeTone::Danger => theme.danger_subtle.opacity(1.0),
-            _ => theme.bg_surface_hover,
+        let hover = theme.bg_surface_hover;
+        let open = self.is_policy_menu_open();
+        let color = if mode == PolicyMode::Yolo {
+            theme.danger
+        } else {
+            theme.text_primary
         };
-        let label = policy_mode_label(policy_mode);
-
-        let popover = self
-            .policy_menu_open
-            .then(|| Self::render_policy_popover(policy_mode, theme, cx));
+        let trigger = div()
+            .id("composer-policy-pill")
+            .debug_selector(|| "composer-mode".into())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(28.))
+            .px(px(8.))
+            .rounded(px(8.))
+            .when(open, |el| el.bg(theme.bg_surface_hover))
+            .text_size(MedalTheme::text_sm())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(color)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.close_context(cx);
+                    this.focus_editor(window, cx);
+                    this.policy_cursor = (!open && !ev.modifiers.shift).then_some(mode);
+                    if ev.modifiers.shift {
+                        cx.emit(ComposerEvent::CyclePolicyMode);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(toolbar_icon(ToolbarIcon::Permissions, color))
+            .child(policy_mode_label(mode))
+            .child(toolbar_icon(ToolbarIcon::Chevron(open), color));
 
         div()
             .relative()
-            .flex()
-            .items_center()
-            .child(
+            .flex_shrink_0()
+            .child(trigger)
+            .children(self.policy_cursor.map(|cursor| {
                 div()
-                    .id("composer-policy-pill")
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(5.0))
-                    .h(px(26.0))
-                    .px(px(8.0))
-                    .rounded(MedalTheme::radius_md())
-                    .bg(bg)
-                    .border_1()
-                    .border_color(border)
-                    .text_size(MedalTheme::text_xs())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(text_color)
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, ev: &ClickEvent, _window, cx| {
-                        if ev.modifiers().shift {
-                            this.policy_menu_open = false;
-                            cx.emit(ComposerEvent::CyclePolicyMode);
-                        } else {
-                            this.policy_menu_open = !this.policy_menu_open;
-                        }
-                        cx.notify();
-                    }))
-                    .child(chrome::status_dot(tone, theme))
-                    .child(label)
-                    .child(div().text_size(px(9.0)).opacity(0.75).child("▾")),
-            )
-            .children(popover)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .child(Self::render_policy_popover(mode, cursor, theme, cx))
+            }))
     }
 
     fn render_policy_popover(
-        active_mode: PolicyMode,
+        active: PolicyMode,
+        cursor: PolicyMode,
         theme: &MedalTheme,
         cx: &Context<Self>,
     ) -> Deferred {
         let mut menu = chrome::card_shell(theme)
             .id("composer-policy-popover")
-            .w(px(268.0))
-            .p(px(4.0))
-            .gap(px(2.0))
-            .on_mouse_down_out(cx.listener(|this, _ev: &MouseDownEvent, _window, cx| {
-                if this.policy_menu_open {
-                    this.policy_menu_open = false;
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .text_size(MedalTheme::text_xs())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_muted)
-                    .child("Permission Mode"),
-            );
-
-        for mode in POLICY_MENU_ORDER {
-            menu = menu.child(Self::render_policy_option_row(
-                mode,
-                mode == active_mode,
-                theme,
-                cx,
-            ));
-        }
-
-        deferred(
-            anchored()
-                .anchor(Corner::BottomLeft)
-                .offset(point(px(0.0), px(-6.0)))
-                .child(menu),
-        )
-        .with_priority(2)
-    }
-
-    fn render_policy_option_row(
-        mode: PolicyMode,
-        is_active: bool,
-        theme: &MedalTheme,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let tone = policy_mode_tone(mode);
-        let row_bg = if is_active {
-            theme.bg_surface_active
-        } else {
-            theme.bg_elevated.opacity(0.0)
-        };
-        let hover_bg = theme.bg_surface_hover;
-        let row_id = SharedString::from(format!("composer-policy-opt-{}", policy_mode_label(mode)));
-
-        div()
-            .id(row_id)
-            .flex()
-            .items_start()
-            .justify_between()
-            .gap(MedalTheme::space_2())
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded(MedalTheme::radius_md())
-            .bg(row_bg)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
-                this.policy_menu_open = false;
-                cx.emit(ComposerEvent::SelectPolicyMode(mode));
-                cx.notify();
-            }))
+            .occlude()
+            .debug_selector(|| "mode-menu".into())
+            .w(px(270.))
+            .p(px(5.))
+            .rounded(px(13.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_policy_menu(cx)))
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
-                    .items_start()
-                    .gap(px(8.0))
-                    .child(div().mt(px(4.0)).child(chrome::status_dot(tone, theme)))
+                    .items_center()
+                    .justify_between()
+                    .px(px(9.))
+                    .h(px(26.))
+                    .text_size(MedalTheme::text_xs())
+                    .text_color(theme.text_muted)
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Permission mode"),
+                    )
+                    .child("⇧ Tab"),
+            );
+        for mode in POLICY_MENU_ORDER {
+            let row_id =
+                SharedString::from(format!("composer-policy-opt-{}", policy_mode_label(mode)));
+            let hover = theme.bg_surface_hover;
+            let selected = mode == active;
+            let label_color = if mode == PolicyMode::Yolo {
+                theme.danger
+            } else {
+                theme.text_primary
+            };
+            menu = menu.child(
+                div()
+                    .id(row_id)
+                    .debug_selector(move || format!("mode-{}", policy_mode_label(mode)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(9.))
+                    .py(px(5.))
+                    .gap(px(4.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(mode == cursor && !selected, |row| row.bg(hover))
+                    .hover(move |s| s.bg(hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_policy_menu(cx);
+                        if !selected {
+                            cx.emit(ComposerEvent::SelectPolicyMode(mode));
+                        }
+                    }))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(1.0))
+                            .min_w_0()
+                            .gap(px(1.))
                             .child(
                                 div()
                                     .text_size(MedalTheme::text_sm())
-                                    .font_weight(if is_active {
+                                    .line_height(px(15.))
+                                    .font_weight(if selected {
                                         FontWeight::SEMIBOLD
                                     } else {
                                         FontWeight::MEDIUM
                                     })
-                                    .text_color(if matches!(mode, PolicyMode::Yolo) {
-                                        theme.danger
-                                    } else {
-                                        theme.text_primary
-                                    })
+                                    .text_color(label_color)
                                     .child(policy_mode_label(mode)),
                             )
                             .child(
                                 div()
                                     .text_size(MedalTheme::text_xs())
+                                    .line_height(px(14.))
                                     .text_color(theme.text_muted)
                                     .child(policy_mode_description(mode)),
                             ),
+                    )
+                    .when(selected, |row| {
+                        row.child(toolbar_icon(ToolbarIcon::Check, label_color))
+                    }),
+            );
+        }
+
+        deferred(
+            anchored()
+                .anchor(Corner::BottomLeft)
+                .snap_to_window_with_margin(px(8.))
+                .offset(point(px(0.), px(-6.)))
+                .child(menu),
+        )
+        .with_priority(2)
+    }
+
+    fn context_popup(
+        &self,
+        window: &Window,
+        theme: &MedalTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<Deferred> {
+        use crate::ui::inspector::context_tab::render_context_tab;
+        self.context_open.then(|| {
+            let size = window.viewport_size();
+            let content = render_context_tab(self, theme, cx);
+            deferred(
+                anchored()
+                    .anchor(Corner::BottomRight)
+                    .snap_to_window_with_margin(px(8.))
+                    .offset(point(px(0.), px(-6.)))
+                    .child(
+                        chrome::card_shell(theme)
+                            .id("context-popover")
+                            .debug_selector(|| "context-popover".into())
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.close_context(cx);
+                            }))
+                            .w(px(408.).min(size.width - px(32.)))
+                            .h(px(520.).min(size.height - px(110.)))
+                            .overflow_hidden()
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                            .child(content),
                     ),
             )
-            .when(is_active, |el| {
-                el.child(
-                    div()
-                        .text_size(MedalTheme::text_xs())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.accent)
-                        .child("✓"),
-                )
+            .with_priority(2)
+        })
+    }
+
+    fn toggle_context(&mut self, was_open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if was_open {
+            self.close_context(cx);
+            self.focus_editor(window, cx);
+        } else {
+            self.policy_cursor = None;
+            self.context_open = true;
+            cx.emit(ComposerEvent::SendCommand(UiCommand::RefreshStatus));
+            cx.notify();
+        }
+    }
+
+    fn render_context(&self, window: &Window, theme: &MedalTheme, cx: &mut Context<Self>) -> Div {
+        use crate::ui::titlebar::context_pill_tone;
+        let model = &self.session.read(cx).model;
+        let usage = model
+            .status
+            .as_ref()
+            .map(|s| &s.context)
+            .filter(|b| b.context_window > 0);
+        let pct = usage.map(|b| b.utilization_percent);
+        let color = match context_pill_tone(pct, usage.is_some_and(|b| b.needs_compaction)) {
+            BadgeTone::Warning => theme.warning,
+            BadgeTone::Danger => theme.danger,
+            _ => theme.accent,
+        };
+        let ring = context_ring(pct.unwrap_or(0), theme.border, color);
+        let hover = theme.bg_surface_hover;
+        let was_open = self.context_open;
+        let button = div()
+            .id("composer-context")
+            .debug_selector(|| "composer-context".into())
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .h(px(28.))
+            .px(px(7.))
+            .rounded(px(8.))
+            .when(was_open, |s| s.bg(hover))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.toggle_context(was_open, window, cx);
+                }),
+            )
+            .child(ring)
+            .children(pct.map(|p| {
+                div()
+                    .text_size(MedalTheme::text_xs())
+                    .text_color(theme.text_secondary)
+                    .child(format!("{p}%"))
+            }));
+        let popup = self.context_popup(window, theme, cx);
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(button)
+            .child(div().absolute().right_0().top_0().children(popup))
+    }
+
+    fn render_status(&self, theme: &MedalTheme, cx: &Context<Self>) -> Div {
+        use crate::ui::inspector::context_tab::format_compact_tokens;
+        let model = &self.session.read(cx).model;
+        let project = crate::ui::titlebar::format_workspace_badge_name(&model.workspace_root);
+        let hover = theme.bg_surface_hover;
+        let was_open = self.context_open;
+        let usage = model
+            .status
+            .as_ref()
+            .map(|s| &s.context)
+            .filter(|b| b.context_window > 0);
+        let item = |id: &'static str| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .h(px(24.))
+                .px(px(7.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover).text_color(theme.text_primary))
+        };
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .mt(px(5.))
+            .px(px(9.))
+            .text_size(MedalTheme::text_sm())
+            .text_color(theme.text_secondary)
+            .child(
+                item("composer-project")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::OpenProject)))
+                    .child(toolbar_icon(ToolbarIcon::Folder, theme.text_muted))
+                    .child(div().min_w_0().truncate().child(project)),
+            )
+            .when_some(model.git_branch.as_ref(), |row, branch| {
+                row.child(div().w(px(1.)).h(px(12.)).flex_shrink_0().bg(theme.border))
+                    .child(
+                        item("composer-branch")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::OpenGit)))
+                            .child(toolbar_icon(ToolbarIcon::Branch, theme.text_muted))
+                            .child(div().min_w_0().truncate().child(branch.clone()))
+                            .child(toolbar_icon(ToolbarIcon::Chevron(false), theme.text_muted)),
+                    )
             })
+            .child(div().flex_1().min_w_0())
+            .children(usage.map(|b| {
+                item("composer-tokens")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.toggle_context(was_open, window, cx);
+                        }),
+                    )
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format_compact_tokens(b.total_estimated_tokens)),
+                    )
+                    .child(div().text_color(theme.text_muted).child(format!(
+                        "/ {} tokens",
+                        format_compact_tokens(b.context_window)
+                    )))
+            }))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_bottom_bar(
         &self,
+        window: &Window,
         model_id: &str,
         thinking: &ThinkingConfig,
         provider_ready: bool,
@@ -1059,39 +1271,34 @@ impl ComposerView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let attach_btn =
-            chrome::icon_button("composer-attach-btn", "+", ButtonVariant::Ghost, theme).on_click(
-                cx.listener(|this, _ev, _window, cx| {
-                    this.policy_menu_open = false;
+            chrome::icon_button("composer-attach-btn", "+", ButtonVariant::Ghost, theme)
+                .debug_selector(|| "composer-attach".into())
+                .size(px(28.))
+                .text_size(px(19.))
+                .rounded(px(8.))
+                .text_color(theme.text_primary)
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.policy_cursor = None;
                     cx.emit(ComposerEvent::OpenAttachPicker);
-                }),
-            );
+                }));
 
         let model_pill = Self::render_model_pill(model_id, thinking, provider_ready, theme, cx);
         let policy_control = self.render_policy_control(policy_mode, theme, cx);
 
-        let left = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .child(attach_btn)
-            .child(model_pill)
-            .child(policy_control);
-
+        let context = self.render_context(window, theme, cx);
         let right = Self::render_action_buttons(is_busy, can_send, theme, cx);
-
         div()
             .w_full()
             .flex()
-            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap(MedalTheme::space_2())
-            .px(px(10.0))
-            .py(px(6.0))
-            .border_t_1()
-            .border_color(theme.border_subtle)
-            .child(left)
+            .gap(px(3.))
+            .px(px(9.))
+            .pb(px(8.))
+            .child(attach_btn)
+            .child(policy_control)
+            .child(div().flex_1().min_w_0())
+            .child(model_pill)
+            .child(context)
             .child(right)
     }
 
@@ -1141,11 +1348,15 @@ impl ComposerView {
 
         let mut send_btn = chrome::button(
             "composer-send-btn",
-            "Send",
+            "↑",
             ButtonVariant::Primary,
             ButtonSize::Sm,
             theme,
         )
+        .size(px(30.))
+        .rounded_full()
+        .text_size(px(18.))
+        .px(px(0.))
         .on_click(cx.listener(|this, _ev, _window, cx| {
             this.submit_prompt_or_steer(cx);
         }));
@@ -1154,33 +1365,6 @@ impl ComposerView {
         }
 
         div().flex().items_center().child(send_btn)
-    }
-}
-
-fn policy_pill_colors(tone: BadgeTone, theme: &MedalTheme) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
-    match tone {
-        BadgeTone::Neutral => (
-            theme.bg_canvas.opacity(0.0),
-            theme.border_subtle,
-            theme.text_secondary,
-        ),
-        BadgeTone::Accent => (theme.accent_subtle, theme.accent_border, theme.accent),
-        BadgeTone::Success => (
-            theme.success_subtle,
-            theme.success.opacity(0.35),
-            theme.success,
-        ),
-        BadgeTone::Warning => (
-            theme.warning_subtle,
-            theme.warning.opacity(0.45),
-            theme.warning,
-        ),
-        BadgeTone::Danger => (
-            theme.danger_subtle,
-            theme.danger.opacity(0.50),
-            theme.danger,
-        ),
-        BadgeTone::Info => (theme.info_subtle, theme.info.opacity(0.40), theme.info),
     }
 }
 
@@ -1206,13 +1390,15 @@ impl Render for ComposerView {
         let editor_focused = self.editor.read(cx).focus_handle().is_focused(window);
         let has_text = !self.editor.read(cx).text().trim().is_empty();
         let can_send = has_text || !attachments.is_empty();
-        let popup_open = self.at_popup.read(cx).is_open();
+        let popup_open =
+            !self.context_open && !self.is_policy_menu_open() && self.at_popup.read(cx).is_open();
 
         let drop_border = theme.accent;
         let drop_bg = theme.accent_subtle;
 
         let mut card = chrome::card_shell(&theme)
             .id("composer-drop-zone")
+            .rounded(px(18.))
             .w_full()
             .border_color(if editor_focused {
                 theme.border_focus
@@ -1236,9 +1422,19 @@ impl Render for ComposerView {
                     .w_full()
                     .px(MedalTheme::space_3())
                     .py(px(10.0))
-                    .child(self.editor.clone()),
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_color(theme.accent)
+                            .font_weight(FontWeight::BOLD)
+                            .child("›"),
+                    )
+                    .child(div().flex_1().min_w_0().child(self.editor.clone())),
             )
             .child(self.render_bottom_bar(
+                window,
                 &model_id,
                 &thinking,
                 provider_ready,
@@ -1278,8 +1474,33 @@ impl Render for ComposerView {
             .px(MedalTheme::space_4())
             .pt(MedalTheme::space_2())
             .pb(MedalTheme::space_3())
-            .child(anchor.child(card))
+            .child(anchor.child(card).child(self.render_status(&theme, cx)))
     }
+}
+
+fn context_ring(used: u8, track: gpui::Hsla, accent: gpui::Hsla) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let center = bounds.center();
+            for (percent, color) in [(100, track), (used.min(100), accent)] {
+                if percent == 0 {
+                    continue;
+                }
+                let mut path = gpui::PathBuilder::stroke(px(2.));
+                path.move_to(center + point(px(0.), px(-6.)));
+                for step in 1..=percent {
+                    let angle = std::f32::consts::TAU * f32::from(step) / 100.;
+                    path.line_to(center + point(px(6. * angle.sin()), px(-6. * angle.cos())));
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .size(px(16.))
+    .flex_shrink_0()
 }
 
 fn read_file_prefix(path: &Path, max_bytes: usize, display_name: &str) -> Result<Vec<u8>, String> {
@@ -1645,5 +1866,85 @@ mod tests {
             events.borrow().as_slice(),
             [ComposerEvent::SendCommand(UiCommand::Cancel)]
         ));
+    }
+    #[gpui::test]
+    fn permission_menu_keys_preserve_the_draft_and_escape_dismisses(cx: &mut TestAppContext) {
+        let ComposerTestFixture {
+            composer,
+            events,
+            vcx,
+            ..
+        } = setup_composer_fixture(Path::new("/tmp/project"), Some("draft"), None, cx);
+        let button = vcx.debug_bounds("composer-mode").unwrap();
+        vcx.simulate_click(button.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("down enter");
+        vcx.run_until_parked();
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [ComposerEvent::SelectPolicyMode(PolicyMode::AutoEdit)]
+        ));
+        assert!(!composer.read_with(vcx, |v, _| v.is_policy_menu_open()));
+        vcx.simulate_click(button.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("up escape");
+        vcx.run_until_parked();
+        composer.read_with(vcx, |v, cx| {
+            assert!(!v.is_policy_menu_open());
+            assert_eq!(v.editor().read(cx).text(), "draft");
+        });
+        assert_eq!(events.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn context_panel_compaction_respects_busy_session(cx: &mut TestAppContext) {
+        let session_a =
+            cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/a"), cx));
+        let session_b =
+            cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/b"), cx));
+
+        let composer = cx.new(|cx| ComposerView::new(session_a.clone(), None, cx));
+        let emitted: Rc<RefCell<Vec<ComposerEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let emitted_clone = Rc::clone(&emitted);
+
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&composer, move |_entity, event: &ComposerEvent, _cx| {
+                emitted_clone.borrow_mut().push(event.clone());
+            })
+        });
+
+        cx.update(|cx| {
+            // Enter compaction focus text and trigger compact while idle.
+            let editor = composer.read(cx).compact_editor().clone();
+            editor.update(cx, |ed, cx| ed.set_text("  preserve API types  ", cx));
+            composer.update(cx, ComposerView::trigger_compact);
+            assert_eq!(editor.read(cx).text(), "");
+        });
+
+        {
+            let events = emitted.borrow();
+            assert_eq!(events.len(), 1);
+            assert!(matches!(
+                &events[0],
+                ComposerEvent::SendCommand(UiCommand::Compact {
+                    instructions: Some(text),
+                }) if text == "preserve API types"
+            ));
+        }
+
+        // While busy, trigger_compact must be a no-op and preserve input text.
+        cx.update(|cx| {
+            session_b.update(cx, |vm, cx| {
+                vm.model.is_busy = true;
+                cx.notify();
+            });
+            composer.update(cx, |view, cx| view.set_session(session_b.clone(), None, cx));
+            let editor = composer.read(cx).compact_editor().clone();
+            editor.update(cx, |ed, cx| ed.set_text("wait until idle", cx));
+            composer.update(cx, ComposerView::trigger_compact);
+            assert_eq!(editor.read(cx).text(), "wait until idle");
+        });
+
+        assert_eq!(emitted.borrow().len(), 1);
     }
 }

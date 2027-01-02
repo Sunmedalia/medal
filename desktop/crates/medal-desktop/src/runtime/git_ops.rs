@@ -23,10 +23,7 @@ const GH_CREATE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Collect Git branch/upstream/ahead-behind, staged/unstaged/untracked files, recent 20 commits,
 /// and GitHub PR status via `gh` for `workspace`.
 pub async fn collect_git_overview(workspace: &Path) -> GitOverviewView {
-    let ws = workspace.to_path_buf();
-    let git_part = tokio::task::spawn_blocking(move || collect_local_git_overview(&ws))
-        .await
-        .unwrap_or_default();
+    let git_part = local_overview(workspace).await;
 
     if !git_part.is_git_repo {
         return git_part;
@@ -150,6 +147,40 @@ pub async fn build_code_review_prompt(
     .map_err(|err| err.to_string())
 }
 
+/// Use Git's normal checkout safety checks, including local edits and worktree locks.
+pub(crate) async fn switch_local_branch(
+    workspace: &Path,
+    name: String,
+    create: bool,
+) -> Result<GitOverviewView, String> {
+    let ws = workspace.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let name = name.trim();
+        if matches!(name, "" | "HEAD" | "@")
+            || name.starts_with('-')
+            || run_git_capture(&ws, &["check-ref-format", &format!("refs/heads/{name}")]).is_err()
+        {
+            return Err("Enter a valid local branch name.".to_owned());
+        }
+        if create {
+            run_git_capture(&ws, &["switch", "-c", name])
+        } else {
+            run_git_capture(&ws, &["switch", "--no-guess", "--", name])
+        }
+        .map_err(|error| error.to_string())?;
+        Ok(collect_local_git_overview(&ws))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+pub(crate) async fn local_overview(workspace: &Path) -> GitOverviewView {
+    let ws = workspace.to_path_buf();
+    tokio::task::spawn_blocking(move || collect_local_git_overview(&ws))
+        .await
+        .unwrap_or_default()
+}
+
 fn collect_local_git_overview(workspace: &Path) -> GitOverviewView {
     let is_repo = run_git_capture(workspace, &["rev-parse", "--is-inside-work-tree"])
         .is_ok_and(|out| out.trim() == "true");
@@ -159,6 +190,7 @@ fn collect_local_git_overview(workspace: &Path) -> GitOverviewView {
 
     let mut overview = GitOverviewView {
         is_git_repo: true,
+        pr_state: GhPrState::Loading,
         ..GitOverviewView::default()
     };
 
@@ -167,6 +199,18 @@ fn collect_local_git_overview(workspace: &Path) -> GitOverviewView {
         &["status", "--porcelain=v2", "--branch", "-uall"],
     ) {
         parse_porcelain_v2(&status_raw, &mut overview);
+    }
+
+    if let Ok(names) = run_git_capture(
+        workspace,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:strip=2)",
+            "refs/heads/",
+        ],
+    ) {
+        overview.branches = names.lines().map(str::to_owned).collect();
     }
 
     let limit = MAX_RECENT_COMMITS.to_string();
@@ -405,7 +449,7 @@ fn load_git_file_diff_blocking(
     Ok(out)
 }
 
-async fn query_github_pr(workspace: &Path) -> GhPrState {
+pub(crate) async fn query_github_pr(workspace: &Path) -> GhPrState {
     let mut cmd = Command::new("gh");
     cmd.args([
         "pr",
@@ -671,6 +715,40 @@ mod tests {
             classify_gh_error("no pull requests found for branch \"feat/x\""),
             GhPrState::NoPr
         );
+    }
+
+    #[tokio::test]
+    async fn local_branches_protect_existing_refs_and_unsaved_changes() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        let file = ws.join("readme");
+        let git = |args: &[&str]| run_git_capture(ws, args).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "user.name", "Dev"]);
+        std::fs::write(&file, "original").unwrap();
+        git(&["add", "readme"]);
+        git(&["commit", "-qm", "initial"]);
+        for invalid in ["-f", "bad..name", "@{-1}", "main"] {
+            assert!(switch_local_branch(ws, invalid.into(), true).await.is_err());
+        }
+        let created = switch_local_branch(ws, "feature/one".into(), true)
+            .await
+            .unwrap();
+        assert_eq!(created.branch.as_deref(), Some("feature/one"));
+        assert!(created.branches.contains(&"main".to_owned()));
+        std::fs::write(&file, "feature").unwrap();
+        git(&["commit", "-qam", "feature"]);
+        let switched = switch_local_branch(ws, "main".into(), false).await.unwrap();
+        assert_eq!(switched.branch.as_deref(), Some("main"));
+        std::fs::write(&file, "keep me").unwrap();
+        assert!(
+            switch_local_branch(ws, "feature/one".into(), false)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "keep me");
+        assert_eq!(git(&["branch", "--show-current"]).trim(), "main");
     }
 
     #[tokio::test]

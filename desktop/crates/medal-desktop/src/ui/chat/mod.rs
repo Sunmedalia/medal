@@ -55,6 +55,10 @@ pub enum ChatViewEvent {
     OpenChangesInspector,
     /// User clicked `Retry` on a failed, cancelled, or error turn.
     RetryTurn,
+    /// Copy the prompt to the editor without moving the session head.
+    Edit(String),
+    /// Branch before a user entry, optionally after confirming file restoration.
+    Rewind(medal_protocol::EntryId, bool),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -411,6 +415,25 @@ fn quick_hash<T: Hash>(value: &T) -> u64 {
     hasher.finish()
 }
 
+/// Persisted messages carry IDs. Live submissions are optimistic until the next
+/// snapshot, so only accept a matching prompt at the same turn ordinal.
+fn checkpoint_for_row(model: &SessionModel, ix: usize) -> Option<&medal_core::RewindPoint> {
+    let DesktopTranscriptItem::UserMessage { entry_id, text, .. } = model.items.get(ix)? else {
+        return None;
+    };
+    if let Some(id) = entry_id {
+        return model.rewind_points.iter().find(|p| p.user_entry_id == *id);
+    }
+    let ordinal = model.items[..ix]
+        .iter()
+        .filter(|item| matches!(item, DesktopTranscriptItem::UserMessage { .. }))
+        .count();
+    model
+        .rewind_points
+        .get(ordinal)
+        .filter(|p| p.raw_input.trim() == text.trim())
+}
+
 /// Virtualized GPUI chat conversation view bound to a [`SessionViewModel`] entity.
 pub struct ChatView {
     session: Entity<SessionViewModel>,
@@ -427,6 +450,7 @@ pub struct ChatView {
     image_cache: HashMap<(u64, usize), Option<Arc<Image>>>,
     spill_outputs: HashMap<ToolCallId, SpillOutputState>,
     session_generation: u64,
+    pub(super) preview: Option<usize>,
     #[allow(dead_code)]
     session_subscription: Subscription,
 }
@@ -504,6 +528,7 @@ impl ChatView {
             image_cache: HashMap::new(),
             spill_outputs,
             session_generation: 1,
+            preview: None,
             session_subscription,
         };
         view.refresh_markdown_keys(cx);
@@ -581,6 +606,7 @@ impl ChatView {
     }
 
     fn clear_ephemeral_caches(&mut self) {
+        self.preview = None;
         self.live_thinking_expanded = false;
         self.active_thinking_start = None;
         self.thinking_durations_ms.clear();
@@ -653,6 +679,7 @@ impl ChatView {
             {
                 self.thinking_durations_ms.entry(item_id).or_insert(elapsed);
             }
+            self.preview = None;
             self.live_thinking_expanded = false;
         }
 
@@ -783,6 +810,7 @@ impl ChatView {
         &mut self,
         id: u64,
         text: &str,
+        actions: AnyElement,
         attachments: &[crate::state::types::UserAttachmentChip],
         timestamp_ms: i64,
         theme: &MedalTheme,
@@ -799,7 +827,60 @@ impl ChatView {
             };
             thumbs.push(cached);
         }
-        render_user_message(id, text, attachments, &thumbs, timestamp_ms, theme)
+        render_user_message(id, text, attachments, &thumbs, actions, timestamp_ms, theme)
+    }
+
+    fn user_actions(
+        &self,
+        id: u64,
+        ix: usize,
+        text: &str,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let model = &self.session.read(cx).model;
+        let checkpoint = checkpoint_for_row(model, ix);
+        let mut actions = div().flex().items_center().gap(px(4.));
+        let edit = checkpoint.map_or(text, |p| p.raw_input.as_str()).to_owned();
+        if !edit.trim().is_empty() {
+            actions = actions.child(
+                chrome::button(
+                    ("edit-prompt", id),
+                    "Edit",
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    theme,
+                )
+                .debug_selector(|| format!("chat-edit-{ix}"))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(ChatViewEvent::Edit(edit.clone()));
+                })),
+            );
+        }
+        if let Some(p) = checkpoint.filter(|p| p.parent_entry_id.is_some() && !model.is_busy) {
+            let entry = p.user_entry_id;
+            for (key, label, restore) in [
+                ("rewind", "Rewind", false),
+                ("restore", "Rewind + files…", true),
+            ] {
+                if restore && model.policy_mode == medal_protocol::PolicyMode::Plan {
+                    continue;
+                }
+                actions = actions.child(
+                    chrome::button(
+                        (key, id),
+                        label,
+                        ButtonVariant::Ghost,
+                        ButtonSize::Sm,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ChatViewEvent::Rewind(entry, restore));
+                    })),
+                );
+            }
+        }
+        actions
     }
 
     fn render_committed_row(
@@ -823,7 +904,17 @@ impl ChatView {
                 attachments,
                 timestamp_ms,
                 ..
-            } => self.render_user_message_row(id, &text, &attachments, timestamp_ms, theme),
+            } => {
+                let actions = self.user_actions(id, ix, &text, theme, cx);
+                self.render_user_message_row(
+                    id,
+                    &text,
+                    actions.into_any_element(),
+                    &attachments,
+                    timestamp_ms,
+                    theme,
+                )
+            }
             DesktopTranscriptItem::AssistantThinking {
                 id,
                 text,
@@ -1276,6 +1367,175 @@ impl ChatView {
             .into_any_element()
     }
 
+    fn scroll_thumb(&self, theme: &MedalTheme) -> impl IntoElement {
+        let list = self.list_state.clone();
+        let color = theme.border;
+
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let max = list.max_offset_for_scrollbar().height;
+                let position = if max > px(0.) {
+                    (-list.scroll_px_offset_for_scrollbar().y / max).clamp(0., 1.)
+                } else {
+                    0.5
+                };
+                let height = bounds.size.height;
+                let thumb = (height * (height / (height + max).max(px(1.))))
+                    .clamp(px(24.), px(60.))
+                    .min(height);
+                let origin = bounds.origin + point(px(0.), (height - thumb) * position);
+                window.paint_quad(
+                    gpui::fill(gpui::Bounds::new(origin, gpui::size(px(3.), thumb)), color)
+                        .corner_radii(px(2.)),
+                );
+            },
+        )
+        .w(px(3.))
+        .h_full()
+    }
+
+    fn turn_rail(&self, theme: &MedalTheme, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let items = &self.session.read(cx).model.items;
+        let turns = items
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, item)| match item {
+                DesktopTranscriptItem::UserMessage { text, .. } => Some((ix, text)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if turns.is_empty() {
+            return div().into_any_element();
+        }
+        let top = self.list_state.logical_scroll_top().item_ix;
+        let active = turns
+            .partition_point(|(ix, _)| *ix <= top)
+            .saturating_sub(1);
+        let active_ix = turns[active].0;
+        let mut rail = div()
+            .id("turn-rail")
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(26.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .items_center()
+            .debug_selector(|| "turn-rail".into())
+            .on_hover(cx.listener(move |this, open: &bool, _, cx| {
+                this.preview = open.then_some(active_ix);
+                cx.notify();
+            }));
+        if self.preview.is_none() {
+            return rail.child(self.scroll_thumb(theme)).into_any_element();
+        }
+        let mut ticks = div()
+            .id("turn-ticks")
+            .w_full()
+            .max_h(gpui::relative(0.8))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+        for (ix, _) in turns.iter().copied() {
+            let selected = self.preview == Some(ix);
+            ticks = ticks.child(
+                div()
+                    .id(("turn", ix))
+                    .h(px(14.))
+                    .flex_shrink_0()
+                    .w_full()
+                    .pl(px(5.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        if *over {
+                            this.preview = Some(ix);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.list_state.scroll_to(ListOffset {
+                            item_ix: ix,
+                            offset_in_item: px(0.),
+                        });
+                        this.scroll_pinned_mirror.set(false);
+                        this.handle_scroll_pin_change(false, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .rounded_full()
+                            .h(px(2.))
+                            .w(px(if selected { 20. } else { 11. }))
+                            .bg(if selected {
+                                theme.text_primary
+                            } else {
+                                theme.text_muted
+                            }),
+                    ),
+            );
+        }
+        rail = rail.child(ticks);
+        if let Some(ix) = self.preview
+            && let Some(DesktopTranscriptItem::UserMessage { text, .. }) = items.get(ix)
+        {
+            rail = rail.child(Self::turn_preview(items, ix, text, theme, window));
+        }
+        rail.into_any_element()
+    }
+
+    fn turn_preview(
+        items: &[DesktopTranscriptItem],
+        ix: usize,
+        text: &str,
+        theme: &MedalTheme,
+        window: &Window,
+    ) -> impl IntoElement {
+        let reply = items[ix + 1..]
+            .iter()
+            .take_while(|i| !matches!(i, DesktopTranscriptItem::UserMessage { .. }))
+            .find_map(|item| match item {
+                DesktopTranscriptItem::AssistantText { markdown, .. } => Some(markdown),
+                _ => None,
+            });
+        let preview = |s: &str| {
+            s.chars()
+                .take(220)
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        gpui::anchored()
+            .position(window.mouse_position() + point(px(26.), px(-40.)))
+            .snap_to_window_with_margin(px(8.))
+            .child(
+                chrome::card_shell(theme)
+                    .debug_selector(|| "turn-preview".into())
+                    .w(px(328.))
+                    .p(px(12.))
+                    .gap(px(6.))
+                    .text_size(MedalTheme::text_sm())
+                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(
+                        if text.is_empty() {
+                            "Attachment".to_owned()
+                        } else {
+                            preview(text)
+                        },
+                    ))
+                    .children(reply.map(|r| {
+                        div()
+                            .text_color(theme.text_secondary)
+                            .line_clamp(3)
+                            .child(preview(r))
+                    })),
+            )
+    }
+
     fn resolve_theme(&mut self, window: &Window, cx: &mut Context<Self>) -> MedalTheme {
         let theme = cx
             .try_global::<MedalTheme>()
@@ -1319,7 +1579,9 @@ impl Render for ChatView {
         .pt(px(12.0))
         .pb(px(28.0));
 
-        stage = stage.child(transcript_list);
+        stage = stage
+            .child(transcript_list)
+            .child(self.turn_rail(&theme, window, cx));
 
         if !self.pinned_to_bottom {
             stage = stage.child(Self::render_jump_to_latest_pill(
@@ -1352,6 +1614,28 @@ mod tests {
     use super::*;
     use crate::runtime::protocol::BridgeEvent;
     use crate::state::types::TabId;
+
+    #[test]
+    fn checkpoint_resolution_respects_entry_ids_and_live_prompt_order() {
+        let mut model = SessionModel::new(PathBuf::from("/tmp"));
+        let entry = medal_protocol::EntryId::new();
+        model.rewind_points.push(medal_core::RewindPoint {
+            turn_index: 1,
+            user_entry_id: entry,
+            parent_entry_id: None,
+            preview: "a".into(),
+            raw_input: "a".into(),
+            timestamp_ms: 0,
+        });
+        model.push_user_message("a".into(), Vec::new(), 0);
+        model.push_user_message("a".into(), Vec::new(), 1);
+        assert_eq!(checkpoint_for_row(&model, 0).unwrap().user_entry_id, entry);
+        assert!(checkpoint_for_row(&model, 1).is_none());
+        if let DesktopTranscriptItem::UserMessage { entry_id, .. } = &mut model.items[0] {
+            *entry_id = Some(medal_protocol::EntryId::new());
+        }
+        assert!(checkpoint_for_row(&model, 0).is_none());
+    }
 
     #[test]
     fn virtual_row_count_and_streaming_tail_track_turn_lifecycle() {

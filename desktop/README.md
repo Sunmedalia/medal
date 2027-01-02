@@ -14,25 +14,25 @@
 ## 工作台设计（v2） / Workbench Overview (v2)
 
 - **单会话原生多窗口模型（Codex / Claude 风格） / Single-Session-Per-Window Model**：
-  - 每个窗口专注一个工作区与一条活跃会话，不设标签栏，保持低噪专注的对话空间。
+  - 未传入路径时先显示项目选择页，可打开文件夹、最近项目或历史会话。选择前不会创建会话、启动终端或索引目录。每个窗口对应一个工作区与一条活跃会话。
   - `Cmd+N` 在当前窗口开启新会话，`Cmd+Shift+N` 打开新窗口，`Cmd+W` 关闭当前窗口并立即释放会话写锁；在其他窗口点击已被占用的会话时自动聚焦原窗口。
 - **清爽标题栏、侧边栏与输入控制 / Clean Titlebar, Sidebar & Composer**：
-  - **Titlebar**：`40px` macOS 融合透明标题栏，提供侧边栏切换、工作区切换器、Git 分支芯片、上下文占用率指示与右侧工作台切换；未配置模型密钥时以非侵入方式引导进入 `Settings -> Models`。
-  - **Sidebar**：提供 New Chat / New Window / Open Folder 入口、多工作区条件化快捷切换、线程实时搜索、按时间分组的单行历史会话列表（悬停重命名/导出/删除）与底部 Settings 入口。
-  - **Composer**：支持多行编辑、macOS CJK IME 完整组合输入保护、`@path` 模糊文件引用与图片粘贴/拖拽，底部集成 **Model · Effort** 快捷切换与 **Policy Mode** 策略菜单，界面保持简洁无快捷键角标堆砌。
+  - **Titlebar**：`40px` macOS 融合透明标题栏，提供侧边栏切换、工作区切换器、Git 分支选择。右上角仅保留工作台开关。
+  - **Sidebar**：顶部并排显示 New Chat 和 Open Folder，下方提供多工作区条件化快捷切换、线程实时搜索、按时间分组的单行历史会话列表（悬停重命名/导出/删除）与底部 Settings 入口。
+  - **Composer**：支持多行编辑、macOS CJK IME 完整组合输入保护、`@path` 模糊文件引用与图片粘贴/拖拽，底部同一行放置 **Policy Mode**、**Model · Effort**、上下文用量环和发送按钮。模型列表优先显示当前模型和已配置的模型，可按模型或供应商搜索。权限菜单支持上下键选择、回车确认和 Esc 关闭。点击下方项目名可选择文件夹，点击分支打开 Git。点击右下角的用量环或 Token 数值，向上展开任务、Token 分解与手动压缩。
+  - **会话导航**：悬停在聊天区左侧滚动条，预览每轮提问和回复，点击刻度跳转。悬停在自己的消息上，选择 Edit 复制原文到输入框，或选择 Rewind 从该轮之前分叉并回填原文。Rewind + files 需确认后才恢复文件。
 - **统一设置中心 / Settings Center (`Cmd+,`)**：
+  - 未选择项目时可调整外观，打开项目后可配置其余选项。各分类独立于聊天区滚动，切换分类后回到顶部。模型默认值、审批策略、沙箱默认值和运行偏好可用底部按钮或 `Cmd+S` 保存。自定义模型和审批器配置使用各自的保存按钮。
   - **Appearance**：主题模式（`System` / `Dark` / `Light`）与后台桌面通知开关，实时持久化至 `~/.medal/desktop.json`。
   - **Models**：内置与自定义 Provider 凭据/网关认证、默认模型与思考强度、`models.dev` 在线目录同步以及 `[models.<id>]` 自定义模型管理。
   - **Approver**：委派审批策略（`human` 或外部 CLI / Agent / Command 评审器配置）与连通性测试。
   - **Sandbox**：OS 级进程沙箱状态，以及可写路径、开发缓存、`.git` 写入与敏感文件规则配置。
   - **Permissions**：静态权限规则增删、项目 `.medal.toml` 信任授权与配置热重载。
   - **Runtime**：已发现 Agent Skills、项目记忆文件（`MEDAL.md` / `AGENTS.md` / `CLAUDE.md`）、运行护栏与 `[resume]` 恢复偏好。
-- **右侧 5 标签开发者工作台 / 5-Tab Right Developer Workbench (`Cmd+I`)**：
+- **右侧工作台 / Right Developer Workbench (`Cmd+I`)**：
   - **Changes**：当前会话文件变更追踪、统一 Diff 预览与单文件/批量恢复。
-  - **Git**：分支与上游状态、工作区文件与提交历史 Diff、GitHub PR 状态查看与内联创建（基于 `gh`），以及按 `Uncommitted` / `Base` / `HEAD` 触发的 **AI Code Review**。
-  - **Terminal**：工作区交互式命令执行器（支持命令历史与流式输出）以及可折叠的 **Background Jobs** 会话后台任务管理与日志查看。
-  - **Context**：结构化 `todo_write` 任务进度、上下文窗口 Token 分解与手动压缩。
-  - **Timeline**：活跃分支 `RewindPoint` 检查点时间线，支持无损分叉或带文件恢复的回退。
+  - **Git**：可搜索和切换本地分支，输入新名称后点击 `+ Create` 从当前 HEAD 新建并切换。保留 Git 自身的冲突保护。面板还提供上游状态、工作区文件与提交历史 Diff、GitHub PR 状态查看与内联创建（基于 `gh`），以及按 `Uncommitted` / `Base` / `HEAD` 触发的 **AI Code Review**。
+  - **Terminal**：持续运行的本地 PTY，工作目录默认为当前项目。支持交互式输入、滚动回看、选区复制和粘贴。切换标签或收起右栏会保留 shell，切换工作区或关闭窗口会结束它。点击右上角展开按钮可铺满工作区。有后台任务时，可展开 Background Jobs 查看和管理。
 
 ---
 
@@ -47,7 +47,7 @@ cargo run --manifest-path desktop/Cargo.toml --release -- [workspace_path]
 ```
 
 - `[workspace_path]` 为可选的初始工作目录；省略时优先打开最近使用的工作区或当前目录。
-- 首次启动若未配置模型凭据，不会弹出阻塞弹窗，可在欢迎界面、标题栏或输入框直接点击进入 `Settings -> Models` 完成配置；桌面界面偏好独立保存在 `~/.medal/desktop.json`。
+- 首次启动若未配置模型凭据，不会弹出阻塞弹窗，打开项目后，可在欢迎界面或输入框直接点击进入 `Settings -> Models` 完成配置；桌面界面偏好独立保存在 `~/.medal/desktop.json`。
 - 可通过环境变量 `MEDAL_LOG` 调整日志级别（默认 `warn`，例如 `MEDAL_LOG=medal_desktop=debug`）。
 
 ---
@@ -82,7 +82,7 @@ sh desktop/scripts/bundle-macos.sh --skip-build --dmg
 | `Cmd+O` | 打开原生目录选择器切换工作区 / Open workspace folder picker |
 | `Cmd+P` | 打开模型与思考强度模糊切换器 / Open model & reasoning effort picker |
 | `Cmd+B` | 切换左侧会话与工作区侧边栏 / Toggle left sidebar |
-| `Cmd+I` | 切换右侧 5 标签开发者工作台（Changes / Git / Terminal / Context / Timeline） / Toggle right developer workbench |
+| `Cmd+I` | 切换右侧工作台（Changes / Git / Terminal） / Toggle right developer workbench |
 | `Cmd+,` | 打开设置中心 / Open Settings Center |
 | `Cmd+Shift+F` | 聚焦侧边栏线程搜索框 / Focus sidebar thread search |
 | `Shift+Tab` | 循环切换审批策略模式 / Cycle approval policy mode |

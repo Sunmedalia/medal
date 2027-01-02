@@ -1,4 +1,4 @@
-//! Collapsible left [`SidebarView`] hosting New Chat / New Window / Open Folder actions,
+//! Collapsible left [`SidebarView`] hosting New Chat and Open Folder actions,
 //! live cross-project thread search, collapsible Project / Folder conversation groups with quick
 //! per-folder new chat, clean 1-line indented session rows with hover actions, `SessionBusy`
 //! lock notices, and a single Settings footer.
@@ -43,8 +43,6 @@ pub enum SidebarEvent {
     NewSession,
     /// Start a fresh chat session in a specific project workspace folder.
     NewSessionInWorkspace(PathBuf),
-    /// Open a new Medal Desktop window (`Cmd+Shift+N`).
-    NewWindow,
     /// Open or focus an existing persisted session by [`SessionId`], switching workspace if needed.
     OpenSession {
         /// Target session identifier.
@@ -328,87 +326,57 @@ impl SidebarView {
             active_session.map(|session| cx.observe(&session, |_this, _session, cx| cx.notify()));
     }
 
-    fn render_action_row(theme: &MedalTheme, cx: &Context<Self>) -> Div {
-        let new_chat_btn = div()
-            .id("sidebar-new-chat")
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .h(px(30.0))
-            .px(px(10.0))
-            .rounded(MedalTheme::radius_md())
-            .bg(theme.accent_subtle)
-            .border_1()
-            .border_color(theme.accent_border)
-            .text_size(MedalTheme::text_sm())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.accent)
-            .whitespace_nowrap()
-            .cursor_pointer()
-            .hover({
-                let hover_bg = theme.accent.opacity(0.22);
-                move |s| s.bg(hover_bg)
-            })
-            .active({
-                let active_bg = theme.accent.opacity(0.30);
-                move |s| s.bg(active_bg)
-            })
-            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
-                cx.emit(SidebarEvent::NewSession);
-            }))
-            .child(div().font_weight(FontWeight::BOLD).child("+"))
-            .child("New Chat");
-
-        let hover_bg = theme.bg_surface_hover;
-        let active_bg = theme.bg_surface_active;
-        let text_primary = theme.text_primary;
-
-        let new_window_btn = div()
-            .id("sidebar-new-window")
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(px(30.0))
-            .rounded(MedalTheme::radius_md())
-            .text_color(theme.text_secondary)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg).text_color(text_primary))
-            .active(move |s| s.bg(active_bg))
-            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
-                cx.emit(SidebarEvent::NewWindow);
-            }))
-            .child(render_new_window_glyph(theme));
-
-        let open_folder_btn = div()
-            .id("sidebar-open-folder")
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(px(30.0))
-            .rounded(MedalTheme::radius_md())
-            .text_color(theme.text_secondary)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg).text_color(text_primary))
-            .active(move |s| s.bg(active_bg))
-            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
-                cx.emit(SidebarEvent::OpenWorkspaceFolder);
-            }))
-            .child(render_folder_glyph(theme));
+    fn render_action_row(width: f32, theme: &MedalTheme, cx: &Context<Self>) -> Div {
+        let button = |id: &'static str, icon, label: &'static str, action: SidebarEvent| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .h(px(32.))
+                .rounded(px(8.))
+                .bg(theme.bg_elevated)
+                .border_1()
+                .border_color(theme.border)
+                .text_size(MedalTheme::text_sm())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(theme.bg_surface_hover)
+                        .border_color(theme.border_strong)
+                })
+                .active(|s| s.bg(theme.bg_surface_active))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(action.clone())))
+                .child(chrome::toolbar_icon(icon, theme.text_primary))
+                .child(div().min_w_0().truncate().child(label))
+        };
 
         div()
             .flex()
+            .flex_shrink_0()
             .items_center()
-            .gap(px(4.0))
+            .gap(MedalTheme::space_2())
             .px(MedalTheme::space_3())
-            .pt(px(10.0))
+            .pt(px(10.))
             .pb(MedalTheme::space_2())
-            .child(new_chat_btn)
-            .child(new_window_btn)
-            .child(open_folder_btn)
+            .child(button(
+                "sidebar-new-chat",
+                chrome::ToolbarIcon::Plus,
+                "New Chat",
+                SidebarEvent::NewSession,
+            ))
+            .child(button(
+                "sidebar-open-folder",
+                chrome::ToolbarIcon::Folder,
+                if width < 236. { "Open" } else { "Open Folder" },
+                SidebarEvent::OpenWorkspaceFolder,
+            ))
     }
 
     fn render_search_box(
@@ -444,7 +412,13 @@ impl SidebarView {
             .gap(px(4.0))
             .px(MedalTheme::space_3())
             .pb(MedalTheme::space_2())
-            .child(div().flex_1().min_w_0().child(self.search_editor.clone()))
+            .child(
+                div()
+                    .debug_selector(|| "sidebar-search".into())
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.search_editor.clone()),
+            )
             .children(clear_btn)
     }
 
@@ -1112,8 +1086,25 @@ impl SidebarView {
     }
 }
 
+/// Preserve the composer controls when both side panels are open at minimum width.
+pub(super) fn visible_sidebar_width(state: &AppState, window: &Window) -> f32 {
+    let limit = if state.inspector_open && state.active_tab.is_some() {
+        let available = f32::from(window.viewport_size().width)
+            - metrics::INSPECTOR_MIN_WIDTH
+            - metrics::CHAT_MIN_WIDTH
+            - 8.0;
+        available.clamp(metrics::SIDEBAR_MIN_WIDTH, SIDEBAR_RESIZE_MAX_WIDTH)
+    } else {
+        SIDEBAR_RESIZE_MAX_WIDTH
+    };
+    state
+        .preferences
+        .sidebar_width
+        .clamp(metrics::SIDEBAR_MIN_WIDTH, limit)
+}
+
 impl Render for SidebarView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
         let now_ms = current_unix_ms();
 
@@ -1132,10 +1123,7 @@ impl Render for SidebarView {
             let filtered: Vec<SessionListItem> =
                 state.filtered_sessions().into_iter().cloned().collect();
             (
-                state
-                    .preferences
-                    .sidebar_width
-                    .clamp(metrics::SIDEBAR_MIN_WIDTH, SIDEBAR_RESIZE_MAX_WIDTH),
+                visible_sidebar_width(state, window),
                 state.preferences.recent_workspaces.clone(),
                 state.preferences.collapsed_workspaces.clone(),
                 active_tab.map(|t| t.workspace_root.clone()),
@@ -1191,44 +1179,13 @@ impl Render for SidebarView {
             .border_color(theme.border)
             .font_family(MedalTheme::ui_font())
             .text_color(theme.text_primary)
-            .child(Self::render_action_row(&theme, cx))
+            .child(Self::render_action_row(sidebar_width, &theme, cx))
             .child(self.render_search_box(is_searching, &theme, cx))
             .children(busy_banner)
             .child(chrome::divider(&theme))
             .child(list_container)
             .child(Self::render_footer(provider_ready, &theme, cx))
     }
-}
-
-/// Small geometric double-window icon for opening a new Medal window.
-fn render_new_window_glyph(theme: &MedalTheme) -> Div {
-    div()
-        .relative()
-        .w(px(13.0))
-        .h(px(11.0))
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .right_0()
-                .w(px(9.0))
-                .h(px(8.0))
-                .rounded(px(2.0))
-                .border_1()
-                .border_color(theme.text_muted),
-        )
-        .child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .w(px(9.0))
-                .h(px(8.0))
-                .rounded(px(2.0))
-                .bg(theme.bg_sidebar)
-                .border_1()
-                .border_color(theme.text_secondary),
-        )
 }
 
 /// Format a UTC Unix millisecond timestamp relative to `now_ms` for compact sidebar display.
@@ -1839,6 +1796,49 @@ mod tests {
         assert_eq!(chips[0].1, "acme/api");
         assert_eq!(chips[1].1, "nova/api");
         assert_eq!(chips[2].1, "medal");
+    }
+
+    #[gpui::test]
+    fn sidebar_actions_share_search_width_and_dispatch_distinct_events(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::state::types::DesktopPreferences;
+
+        let state = cx.update(|cx| AppState::create(DesktopPreferences::default(), cx));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let captured = Rc::clone(&events);
+        let (_, vcx) = cx.add_window_view(|_, cx| {
+            let sidebar = SidebarView::new(state.clone(), cx);
+            cx.subscribe(&cx.entity(), move |_, _, event: &SidebarEvent, _| {
+                captured.borrow_mut().push(event.clone());
+            })
+            .detach();
+            sidebar
+        });
+        for width in [metrics::SIDEBAR_DEFAULT_WIDTH, metrics::SIDEBAR_MIN_WIDTH] {
+            state.update(vcx, |state, cx| state.set_sidebar_width(width, cx));
+            vcx.run_until_parked();
+            let chat = vcx.debug_bounds("sidebar-new-chat").unwrap();
+            let folder = vcx.debug_bounds("sidebar-open-folder").unwrap();
+            let search = vcx.debug_bounds("sidebar-search").unwrap();
+            assert_eq!(chat.left(), search.left());
+            assert_eq!(folder.right(), search.right());
+            assert_eq!(chat.top(), folder.top());
+            assert!((chat.size.width - folder.size.width).abs() <= px(1.));
+            assert!(chat.right() < folder.left());
+            events.borrow_mut().clear();
+            for control in [chat, folder] {
+                vcx.simulate_click(control.center(), gpui::Modifiers::none());
+                vcx.run_until_parked();
+            }
+            assert_eq!(
+                *events.borrow(),
+                [SidebarEvent::NewSession, SidebarEvent::OpenWorkspaceFolder]
+            );
+        }
     }
 
     #[gpui::test]

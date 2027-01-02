@@ -245,7 +245,7 @@ mod tests {
             sidebar_width: 310.0,
             inspector_visible: true,
             inspector_width: 420.0,
-            active_inspector_tab: InspectorTab::Timeline,
+            active_inspector_tab: InspectorTab::Terminal,
             window_geometry: Some(WindowGeometry {
                 x: 80.0,
                 y: 60.0,

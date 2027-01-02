@@ -191,6 +191,7 @@ pub fn render_user_message(
     text: &str,
     attachments: &[UserAttachmentChip],
     thumbnails: &[Option<Arc<Image>>],
+    actions: AnyElement,
     timestamp_ms: i64,
     theme: &MedalTheme,
 ) -> AnyElement {
@@ -244,17 +245,18 @@ pub fn render_user_message(
         .gap(px(3.0))
         .child(bubble);
 
-    if let Some(hm) = format_timestamp_hm(timestamp_ms) {
-        stack = stack.child(
-            div()
-                .font_family(MedalTheme::mono_font())
-                .text_size(px(10.5))
-                .text_color(theme.text_muted)
-                .opacity(0.0)
-                .group_hover(group_name, |s| s.opacity(0.85))
-                .child(SharedString::from(hm)),
-        );
-    }
+    stack = stack.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(11.))
+            .text_color(theme.text_muted)
+            .opacity(0.)
+            .group_hover(group_name, |s| s.opacity(1.))
+            .children(format_timestamp_hm(timestamp_ms))
+            .child(actions),
+    );
 
     reading_column(stack.into_any_element())
 }
@@ -444,7 +446,7 @@ pub fn render_thinking_card(
     )
 }
 
-/// Render a live streaming thinking disclosure card with an amber pulse indicator.
+/// Render a live streaming thinking disclosure card with a neutral pulse indicator.
 pub fn render_streaming_thinking_card(
     text: &str,
     expanded: bool,
@@ -686,7 +688,7 @@ pub fn render_assistant_text(id: u64, markdown: &str, theme: &MedalTheme) -> Any
     render_assistant_text_inner(id, markdown, false, theme)
 }
 
-/// Render the live streaming `StreamingDraft::text` with a pulsing amber streaming caret.
+/// Render the live streaming `StreamingDraft::text` with a pulsing neutral streaming caret.
 pub fn render_streaming_assistant_text(markdown: &str, theme: &MedalTheme) -> AnyElement {
     render_assistant_text_inner(u64::MAX - 2, markdown, true, theme)
 }

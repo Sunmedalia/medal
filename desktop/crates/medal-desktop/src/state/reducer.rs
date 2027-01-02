@@ -18,9 +18,9 @@ use serde_json::Value;
 
 use crate::runtime::protocol::{
     AttachmentDraft, BgJobView, BridgeEvent, CatalogModelChoice, ChangesSummaryView,
-    ConfigSnapshot, GitOverviewView, ProviderAuthSummary, TabStatus, TerminalOutputChunk,
+    ConfigSnapshot, GitOverviewView, ProviderAuthSummary, TabStatus,
 };
-use crate::runtime::terminal::MAX_TERMINAL_HISTORY;
+
 use crate::state::transcript::{
     attachment_draft_to_chip, extract_unified_diff, format_thinking_label, format_tool_header,
     format_tool_target, hydrate_entries_with_id_start,
@@ -32,9 +32,6 @@ use crate::state::types::{
 
 /// Maximum number of non-empty live progress lines retained per running tool card.
 pub const MAX_TOOL_PROGRESS_LINES: usize = 20;
-/// Maximum number of interactive terminal output chunks retained in memory per session.
-pub const MAX_TERMINAL_OUTPUT_CHUNKS: usize = 2000;
-
 /// Desktop notification payload returned by the reducer when the user's attention is requested.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopNotice {
@@ -168,7 +165,7 @@ pub struct SessionModel {
     pub changes: ChangesSummaryView,
     /// Most recently loaded unified diff preview `(path, diff_text)`.
     pub loaded_change_diff: Option<(String, String)>,
-    /// Active-branch rewind anchors for the Timeline inspector tab.
+    /// Active-branch rewind anchors for inline chat rewind actions.
     pub rewind_points: Vec<RewindPoint>,
     /// Optional raw user prompt returned by `RewindCompleted` to prefill the composer.
     pub pending_composer_prefill: Option<String>,
@@ -191,6 +188,10 @@ pub struct SessionModel {
     pub last_models_sync: Option<Result<usize, String>>,
     /// Latest workspace Git working-tree, commits, and GitHub PR overview.
     pub git_overview: Option<GitOverviewView>,
+    /// True until Git finishes switching or creating a branch.
+    pub branch_pending: bool,
+    /// Most recent failed branch operation, for the inline picker.
+    pub branch_error: Option<String>,
     /// Most recently loaded Git file or commit diff `(title, diff_text)`.
     pub loaded_git_diff: Option<(String, String)>,
     /// Latest `gh pr create` result (`Ok(url)` or `Err(message)`).
@@ -199,16 +200,6 @@ pub struct SessionModel {
     pub bg_jobs: Vec<BgJobView>,
     /// Most recently peeked background job output `(job_id, stdout, stderr)`.
     pub bg_job_output: Option<(String, String, String)>,
-    /// Whether an interactive workspace terminal command is currently running.
-    pub terminal_running: bool,
-    /// Most recently started interactive workspace terminal command.
-    pub terminal_command: Option<String>,
-    /// Bounded streaming output log for the interactive workspace terminal runner.
-    pub terminal_output: Vec<TerminalOutputChunk>,
-    /// Exit status tuple `(exit_code, elapsed_ms, cancelled)` of the last terminal command.
-    pub terminal_last_exit: Option<(Option<i32>, u64, bool)>,
-    /// Bounded 100-entry command history ring for the interactive terminal runner.
-    pub terminal_history: VecDeque<String>,
     /// Diagnostic message if the target session is locked by another process (`SessionBusy`).
     pub session_busy_error: Option<String>,
     /// Most recent error message surfaced in this session.
@@ -266,15 +257,12 @@ impl SessionModel {
             last_approver_test: None,
             last_models_sync: None,
             git_overview: None,
+            branch_pending: false,
+            branch_error: None,
             loaded_git_diff: None,
             last_pr_result: None,
             bg_jobs: Vec::new(),
             bg_job_output: None,
-            terminal_running: false,
-            terminal_command: None,
-            terminal_output: Vec::new(),
-            terminal_last_exit: None,
-            terminal_history: VecDeque::new(),
             session_busy_error: None,
             last_error: None,
             bridge_closed: false,
@@ -304,12 +292,6 @@ impl SessionModel {
             .saturating_add(self.approval_queue.len())
             .saturating_add(usize::from(self.pending_question.is_some()))
             .saturating_add(self.question_queue.len())
-    }
-
-    /// Clear accumulated interactive terminal output log and exit status.
-    pub fn clear_terminal_output(&mut self) {
-        self.terminal_output.clear();
-        self.terminal_last_exit = None;
     }
 
     /// Short display title for tab headers: explicit/derived session title, workspace basename,
@@ -661,6 +643,27 @@ pub fn apply_bridge_event_at(
             model.last_models_sync = Some(result);
             model.push_system_notice(notice.0, notice.1, &mut effects);
         }
+        BridgeEvent::GitBranchFinished(result) => {
+            model.branch_pending = false;
+            match result {
+                Ok(overview) => {
+                    model.branch_error = None;
+                    model.git_branch.clone_from(&overview.branch);
+                    model.git_overview = Some(overview);
+                    model.loaded_git_diff = None;
+                    model.loaded_change_diff = None;
+                    model.last_pr_result = None;
+                    effects.tab_meta_changed = true;
+                    effects.refresh_changes = true;
+                }
+                Err(error) => model.branch_error = Some(error),
+            }
+        }
+        BridgeEvent::GitPrUpdated(pr) => {
+            if let Some(overview) = &mut model.git_overview {
+                overview.pr_state = pr;
+            }
+        }
         BridgeEvent::GitOverviewUpdated(overview) => {
             if overview.branch.is_some() && model.git_branch != overview.branch {
                 model.git_branch.clone_from(&overview.branch);
@@ -697,40 +700,6 @@ pub fn apply_bridge_event_at(
         } => {
             model.bg_job_output = Some((job_id, stdout, stderr));
         }
-        BridgeEvent::TerminalStarted { command } => {
-            model.terminal_running = true;
-            model.terminal_last_exit = None;
-            if !command.trim().is_empty()
-                && model
-                    .terminal_history
-                    .back()
-                    .is_none_or(|last| last != &command)
-            {
-                while model.terminal_history.len() >= MAX_TERMINAL_HISTORY {
-                    let _ = model.terminal_history.pop_front();
-                }
-                model.terminal_history.push_back(command.clone());
-            }
-            model.terminal_command = Some(command);
-        }
-        BridgeEvent::TerminalOutput(chunk) => {
-            if model.terminal_output.len() >= MAX_TERMINAL_OUTPUT_CHUNKS {
-                let overflow = model
-                    .terminal_output
-                    .len()
-                    .saturating_sub(MAX_TERMINAL_OUTPUT_CHUNKS - 1);
-                model.terminal_output.drain(..overflow);
-            }
-            model.terminal_output.push(chunk);
-        }
-        BridgeEvent::TerminalFinished {
-            exit_code,
-            elapsed_ms,
-            cancelled,
-        } => {
-            model.terminal_running = false;
-            model.terminal_last_exit = Some((exit_code, elapsed_ms, cancelled));
-        }
         BridgeEvent::SessionBusy {
             session_id,
             message,
@@ -753,6 +722,7 @@ pub fn apply_bridge_event_at(
             model.push_system_notice(text, is_error, &mut effects);
         }
         BridgeEvent::BridgeClosed => {
+            model.branch_pending = false;
             model.bridge_closed = true;
             model.is_busy = false;
             model.active_turn_id = None;
@@ -2769,10 +2739,8 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn v2_bridge_events_update_config_git_bg_jobs_and_terminal_state() {
-        use crate::runtime::protocol::{
-            BgJobView, GhPrState, GitOverviewView, RuntimePrefsView, TerminalOutputChunk,
-        };
+    fn v2_bridge_events_update_config_git_and_bg_jobs() {
+        use crate::runtime::protocol::{BgJobView, GhPrState, GitOverviewView, RuntimePrefsView};
         use medal_app::resume::ResumeConfig;
         use medal_app::sandbox::SandboxPreferences;
         use medal_bootstrap::reviewer::ApprovalConfig;
@@ -2826,6 +2794,7 @@ mod tests {
             &mut model,
             BridgeEvent::GitOverviewUpdated(GitOverviewView {
                 is_git_repo: true,
+                branches: vec!["feat/v2".into()],
                 branch: Some("feat/v2".to_owned()),
                 upstream: Some("origin/feat/v2".to_owned()),
                 ahead: 2,
@@ -2852,37 +2821,5 @@ mod tests {
             300,
         );
         assert_eq!(model.bg_jobs.len(), 1);
-
-        let _ = apply_bridge_event_at(
-            &mut model,
-            BridgeEvent::TerminalStarted {
-                command: "cargo check".to_owned(),
-            },
-            400,
-        );
-        assert!(model.terminal_running);
-        assert_eq!(model.terminal_history.len(), 1);
-        let _ = apply_bridge_event_at(
-            &mut model,
-            BridgeEvent::TerminalOutput(TerminalOutputChunk {
-                is_stderr: false,
-                text: "Finished\n".to_owned(),
-            }),
-            410,
-        );
-        let _ = apply_bridge_event_at(
-            &mut model,
-            BridgeEvent::TerminalFinished {
-                exit_code: Some(0),
-                elapsed_ms: 150,
-                cancelled: false,
-            },
-            550,
-        );
-        assert!(!model.terminal_running);
-        assert_eq!(model.terminal_last_exit, Some((Some(0), 150, false)));
-        assert_eq!(model.terminal_output.len(), 1);
-        model.clear_terminal_output();
-        assert!(model.terminal_output.is_empty());
     }
 }

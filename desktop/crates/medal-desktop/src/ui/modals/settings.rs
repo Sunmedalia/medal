@@ -9,7 +9,6 @@ use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
-    relative,
 };
 use medal_app::auth::{normalize_provider_id, validate_http_url};
 use medal_app::resume::{ResumeConfig, ResumeFileConfig};
@@ -913,6 +912,7 @@ impl SettingsModal {
                 this.last_app_section = desired;
                 if this.active_section != desired {
                     this.active_section = desired;
+                    this.scroll_handle.set_offset(gpui::Point::default());
                     this.feedback = None;
                 }
             }
@@ -1106,7 +1106,7 @@ impl SettingsModal {
             self.active_section = section;
             self.last_app_section = section;
             self.feedback = None;
-            self.scroll_handle.scroll_to_item(0);
+            self.scroll_handle.set_offset(gpui::Point::default());
             self.app_state.update(cx, |state, cx| {
                 state.set_settings_section(section, cx);
             });
@@ -1877,11 +1877,42 @@ impl SettingsModal {
         }
     }
 
+    fn save_label(&self) -> Option<&'static str> {
+        match self.active_section {
+            SettingsSection::Models => Some("Save Model Defaults"),
+            SettingsSection::Approver => Some("Save Policy"),
+            SettingsSection::Sandbox => Some("Save Sandbox Defaults"),
+            SettingsSection::Runtime => Some("Save Runtime"),
+            SettingsSection::Appearance | SettingsSection::Permissions => None,
+        }
+    }
+
+    fn save_section(&mut self, cx: &mut Context<Self>) {
+        match self.active_section {
+            SettingsSection::Models => self.save_default_settings(cx),
+            SettingsSection::Approver => self.save_approval_policy(cx),
+            SettingsSection::Sandbox => self.save_sandbox_defaults(cx),
+            SettingsSection::Runtime => self.save_runtime_preferences(cx),
+            SettingsSection::Appearance | SettingsSection::Permissions => {}
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.has_composing_editor(cx) {
             return;
         }
         let mods = event.keystroke.modifiers;
+        if event.keystroke.key == "s"
+            && mods.platform
+            && !mods.control
+            && !mods.alt
+            && !mods.shift
+            && self.save_label().is_some()
+        {
+            cx.stop_propagation();
+            self.save_section(cx);
+            return;
+        }
         if event.keystroke.key == "escape"
             && !mods.platform
             && !mods.control
@@ -1898,6 +1929,8 @@ impl SettingsModal {
     fn render_category_rail(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let provider_ready = self.session.read(cx).model.provider_ready;
         let mut rail = div()
+            .id("settings-navigation")
+            .overflow_y_scroll()
             .w(px(176.0))
             .flex_shrink_0()
             .h_full()
@@ -1918,6 +1951,17 @@ impl SettingsModal {
             );
 
         for section in SettingsSection::ALL {
+            if section != SettingsSection::Appearance
+                && self
+                    .session
+                    .read(cx)
+                    .model
+                    .workspace_root
+                    .as_os_str()
+                    .is_empty()
+            {
+                continue;
+            }
             let active = self.active_section == section;
             let show_attention = section == SettingsSection::Models && !provider_ready;
             let (bg, text_color, weight) = if active {
@@ -1942,7 +1986,8 @@ impl SettingsModal {
                     .justify_between()
                     .gap(MedalTheme::space_2())
                     .px(MedalTheme::space_2())
-                    .py(px(7.0))
+                    .py(px(9.0))
+                    .flex_shrink_0()
                     .rounded(MedalTheme::radius_md())
                     .bg(bg)
                     .text_size(MedalTheme::text_sm())
@@ -2212,18 +2257,6 @@ impl SettingsModal {
                             .gap(MedalTheme::space_2())
                             .child(field_label("Prompt Cache TTL", theme))
                             .child(cache_row),
-                    )
-                    .child(
-                        chrome::button(
-                            "settings-save-defaults-btn",
-                            "Save Defaults",
-                            ButtonVariant::Primary,
-                            ButtonSize::Md,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.save_default_settings(cx);
-                        })),
                     ),
             )
             .child(chrome::divider(theme))
@@ -2680,19 +2713,7 @@ impl SettingsModal {
                         self.approver_timeout_editor.clone(),
                         theme,
                     )))
-                    .child(div().flex_1())
-                    .child(
-                        chrome::button(
-                            "approver-save-policy-btn",
-                            "Save Policy",
-                            ButtonVariant::Primary,
-                            ButtonSize::Md,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.save_approval_policy(cx);
-                        })),
-                    ),
+                    .child(div().flex_1()),
             )
             .child(
                 div()
@@ -3134,20 +3155,6 @@ impl SettingsModal {
                                     .on_click(cx.listener(
                                         |this, _ev, _window, cx| {
                                             this.reset_sandbox_policy(cx);
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    chrome::button(
-                                        "sandbox-save-defaults-btn",
-                                        "Save Defaults",
-                                        ButtonVariant::Primary,
-                                        ButtonSize::Sm,
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _ev, _window, cx| {
-                                            this.save_sandbox_defaults(cx);
                                         },
                                     )),
                                 ),
@@ -3942,26 +3949,7 @@ impl SettingsModal {
                         !this.runtime_resume.restore_bypass_modes;
                     cx.notify();
                 }),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .pt(MedalTheme::space_1())
-                    .child(
-                        chrome::button(
-                            "runtime-save-btn",
-                            "Save Runtime",
-                            ButtonVariant::Primary,
-                            ButtonSize::Md,
-                            theme,
-                        )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.save_runtime_preferences(cx);
-                        })),
-                    ),
-            );
+            ));
 
         div()
             .flex()
@@ -3975,7 +3963,7 @@ impl SettingsModal {
 
 impl Render for SettingsModal {
     #[allow(clippy::too_many_lines)]
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
 
         let body = match self.active_section {
@@ -4006,10 +3994,8 @@ impl Render for SettingsModal {
             .id("settings-modal-sheet")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .w(px(780.0))
-            .max_w(relative(0.92))
-            .h(px(620.0))
-            .max_h(relative(0.86))
+            .w(px(900.).min(window.viewport_size().width * 0.94))
+            .h(px(720.).min(window.viewport_size().height * 0.89))
             .rounded(MedalTheme::radius_xl())
             .overflow_hidden()
             .font_family(MedalTheme::ui_font())
@@ -4061,13 +4047,21 @@ impl Render for SettingsModal {
                             .child(
                                 div()
                                     .id("settings-modal-scroll-body")
+                                    .debug_selector(|| "settings-body".into())
+                                    .w_full()
+                                    .overflow_x_hidden()
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.scroll_handle)
                                     .px(px(metrics::SPACE_5))
                                     .py(MedalTheme::space_4())
-                                    .child(body),
+                                    .child(
+                                        body.debug_selector(|| "settings-content".into())
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex_shrink_0(),
+                                    ),
                             )
                             .child(chrome::divider(&theme))
                             .child(
@@ -4080,11 +4074,23 @@ impl Render for SettingsModal {
                                     .py(MedalTheme::space_3())
                                     .bg(theme.bg_sidebar)
                                     .child(footer_feedback)
+                                    .children(self.save_label().map(|label| {
+                                        chrome::button(
+                                            "settings-save-section",
+                                            label,
+                                            ButtonVariant::Primary,
+                                            ButtonSize::Md,
+                                            &theme,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.save_section(cx)),
+                                        )
+                                    }))
                                     .child(
                                         chrome::button(
                                             "settings-done-btn",
-                                            "Done",
-                                            ButtonVariant::Primary,
+                                            "Close",
+                                            ButtonVariant::Secondary,
                                             ButtonSize::Md,
                                             &theme,
                                         )
@@ -4158,46 +4164,59 @@ fn toggle_row(
     theme: &MedalTheme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(MedalTheme::space_3())
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .min_w_0()
-                .flex_1()
-                .child(
-                    div()
-                        .text_size(MedalTheme::text_sm())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_primary)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(MedalTheme::text_xs())
-                        .text_color(theme.text_muted)
-                        .child(caption),
-                ),
-        )
-        .child(
-            chrome::interactive_pill(
-                id,
-                if enabled { "On" } else { "Off" },
-                if enabled {
-                    BadgeTone::Success
-                } else {
-                    BadgeTone::Neutral
-                },
-                enabled,
-                theme,
+    let hover = theme.bg_surface_hover;
+    div().child(
+        div()
+            .id(id)
+            .cursor_pointer()
+            .rounded_md()
+            .px(px(6.))
+            .py(px(5.))
+            .hover(move |s| s.bg(hover))
+            .on_click(on_click)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(MedalTheme::space_3())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(MedalTheme::text_sm())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(MedalTheme::text_xs())
+                            .text_color(theme.text_muted)
+                            .child(caption),
+                    ),
             )
-            .on_click(on_click),
-        )
+            .child(
+                div()
+                    .w(px(34.))
+                    .h(px(20.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(if enabled {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    })
+                    .p(px(3.))
+                    .flex()
+                    .items_center()
+                    .when(enabled, gpui::Styled::justify_end)
+                    .child(div().size(px(14.)).rounded_full().bg(gpui::white())),
+            ),
+    )
 }
 
 fn fallback_row(

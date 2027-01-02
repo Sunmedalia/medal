@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use gpui::{App, Application};
 use medal_desktop::runtime::TokioRuntime;
-use medal_desktop::runtime::persistence::load_desktop_preferences;
+
 use medal_desktop::state::WindowRegistry;
-use medal_desktop::state::types::DesktopPreferences;
+
 use medal_desktop::ui::primitives::syntax::prewarm_syntax_highlighter;
 use medal_desktop::ui::shell::{actions, open_medal_window, register_app_menus_and_keybindings};
 
@@ -35,17 +35,16 @@ fn main() {
             cx.quit();
         });
         cx.on_action(|_: &actions::NewWindow, cx| {
-            let preferences = load_desktop_preferences();
-            let workspace = resolve_initial_workspace(&preferences);
             let step_count = u16::try_from(cx.windows().len().min(8)).unwrap_or(1);
             let cascade = f32::from(step_count) * WINDOW_CASCADE_STEP;
-            if let Err(err) = open_medal_window(workspace, None, cascade, cx) {
+            if let Err(err) = open_medal_window(None, None, cascade, cx) {
                 tracing::error!(error = %err, "failed to open new Medal Desktop window");
             }
         });
 
-        let preferences = load_desktop_preferences();
-        let initial_workspace = resolve_initial_workspace(&preferences);
+        let initial_workspace = std::env::args_os()
+            .nth(1)
+            .and_then(|arg| explicit_workspace(PathBuf::from(arg)));
 
         if let Err(err) = open_medal_window(initial_workspace, None, 0.0, cx) {
             tracing::error!(error = %err, "failed to open Medal Desktop window");
@@ -56,29 +55,27 @@ fn main() {
     });
 }
 
-fn resolve_initial_workspace(preferences: &DesktopPreferences) -> PathBuf {
-    if let Some(arg) = std::env::args_os().nth(1) {
-        let candidate = PathBuf::from(arg);
-        if candidate.is_file()
-            && let Some(parent) = candidate.parent()
-        {
-            return std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        }
-        if candidate.is_dir() {
-            return std::fs::canonicalize(&candidate).unwrap_or(candidate);
-        }
-        if !candidate.as_os_str().is_empty() {
-            return candidate;
-        }
+fn explicit_workspace(path: PathBuf) -> Option<PathBuf> {
+    let path = std::fs::canonicalize(path).ok()?;
+    if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent().map(std::path::Path::to_path_buf)
     }
+}
 
-    if let Some(recent) = preferences
-        .recent_workspaces
-        .iter()
-        .find(|path| path.is_dir())
-    {
-        return std::fs::canonicalize(recent).unwrap_or_else(|_| recent.clone());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn startup_only_accepts_explicit_existing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(explicit_workspace(dir.path().join("missing")), None);
+        let file = dir.path().join("hello");
+        std::fs::write(&file, "test").unwrap();
+        assert_eq!(
+            explicit_workspace(file),
+            Some(dir.path().canonicalize().unwrap())
+        );
     }
-
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }

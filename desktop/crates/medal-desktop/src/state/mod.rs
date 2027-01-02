@@ -21,7 +21,7 @@ use crate::state::types::{DesktopTranscriptItem, InspectorTab, TabId};
 
 pub use crate::state::app_state::{AppState, TabEntry, WindowRegistry, WindowRegistryEntry};
 pub use crate::state::reducer::{
-    MAX_TERMINAL_OUTPUT_CHUNKS, MAX_TOOL_PROGRESS_LINES, apply_bridge_event as reduce_bridge_event,
+    MAX_TOOL_PROGRESS_LINES, apply_bridge_event as reduce_bridge_event,
 };
 pub use crate::state::transcript::{
     count_unified_diff_stats, extract_unified_diff, format_thinking_label, format_tool_header,
@@ -373,12 +373,6 @@ impl SessionViewModel {
             self.unread_count = 0;
             cx.notify();
         }
-    }
-
-    /// Clear accumulated interactive terminal runner output and exit status.
-    pub fn clear_terminal_output(&mut self, cx: &mut Context<Self>) {
-        self.model.clear_terminal_output();
-        cx.notify();
     }
 
     /// Convenience display title forwarded from [`SessionModel::display_title`].
