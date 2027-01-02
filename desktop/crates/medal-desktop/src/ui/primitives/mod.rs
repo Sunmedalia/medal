@@ -9,14 +9,21 @@ use crate::runtime::protocol::ClipboardImageData;
 
 pub mod chrome;
 pub mod diff_view;
+pub mod icons;
 pub mod markdown;
+pub mod pulse;
 pub mod syntax;
 pub mod text_editor;
 pub mod utf16;
 
-pub use chrome::{badge, button, card_shell, divider, icon_button, modal_backdrop, pill};
+pub use chrome::{
+    badge, button, card_shell, copy_button_with_feedback, copy_button_with_handler, divider,
+    icon_button, modal_backdrop, pill, svg_icon_button, toggle_switch, toggle_switch_track,
+};
 pub use diff_view::render_unified_diff;
+pub use icons::{IconName, icon, icon_md, icon_sm, icon_xs, tinted_icon_button};
 pub use markdown::render_markdown_blocks;
+pub use pulse::{PulseCaret, PulseDot};
 pub use text_editor::TextEditor;
 
 /// Editing mode controlling single-line vs auto-growing multiline behavior in [`TextEditor`].

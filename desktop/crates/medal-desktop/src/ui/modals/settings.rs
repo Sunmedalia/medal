@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -19,14 +20,15 @@ use medal_core::{CacheTtl, PolicyAction, PolicyRule};
 use medal_protocol::{CapabilityKind, PolicyMode, WireProtocol};
 
 use crate::runtime::protocol::{
-    ApproverProfileDraft, ApproverTestTarget, ConfigSnapshot, DefaultSettingsPatch,
-    MemoryFileSummary, RuntimePreferencesPatch, SkillSummary, UiCommand,
+    ApproverProfileDraft, ApproverTestTarget, CatalogModelChoice, ConfigSnapshot,
+    DefaultSettingsPatch, MemoryFileSummary, RuntimePreferencesPatch, SkillSummary, UiCommand,
 };
 use crate::state::types::{ConfirmAction, SettingsSection, ThemePreference};
 use crate::state::{AppState, SessionViewModel};
 use crate::theme::{MedalTheme, metrics};
 use crate::ui::modals::auth::{AuthModal, AuthModalEvent};
 use crate::ui::modals::model_picker::format_context_window;
+use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome,
 };
@@ -696,14 +698,22 @@ const fn section_rail_label(section: SettingsSection) -> &'static str {
     }
 }
 
-const fn section_rail_glyph(section: SettingsSection) -> &'static str {
+const fn section_rail_icon(section: SettingsSection) -> IconName {
     match section {
-        SettingsSection::Appearance => "◐",
-        SettingsSection::Models => "◈",
-        SettingsSection::Approver => "✓",
-        SettingsSection::Sandbox => "⬡",
-        SettingsSection::Permissions => "⊘",
-        SettingsSection::Runtime => "⚙",
+        SettingsSection::Appearance => IconName::Palette,
+        SettingsSection::Models => IconName::Cpu,
+        SettingsSection::Approver => IconName::ShieldCheck,
+        SettingsSection::Sandbox => IconName::Shield,
+        SettingsSection::Permissions => IconName::Lock,
+        SettingsSection::Runtime => IconName::SlidersHorizontal,
+    }
+}
+
+const fn theme_preference_icon(pref: ThemePreference) -> IconName {
+    match pref {
+        ThemePreference::System => IconName::Monitor,
+        ThemePreference::Dark => IconName::Moon,
+        ThemePreference::Light => IconName::Sun,
     }
 }
 
@@ -732,6 +742,65 @@ struct RuntimeSyncKey {
     resume: ResumeConfig,
 }
 
+struct RuntimeEditorTexts {
+    max_tokens: String,
+    max_turn_steps: String,
+    max_subagent_steps: String,
+    max_provider_retries: String,
+    subagent_timeout: String,
+}
+
+/// Lazily created subviews and text editors for the Models & Providers section.
+struct ModelsSectionEditors {
+    auth_panel: Entity<AuthModal>,
+    default_provider_editor: Entity<TextEditor>,
+    default_model_editor: Entity<TextEditor>,
+    custom_model_id_editor: Entity<TextEditor>,
+    custom_model_provider_editor: Entity<TextEditor>,
+    custom_model_base_url_editor: Entity<TextEditor>,
+    custom_model_context_editor: Entity<TextEditor>,
+    custom_model_max_out_editor: Entity<TextEditor>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Lazily created text editors for the Approver section.
+struct ApproverSectionEditors {
+    timeout_editor: Entity<TextEditor>,
+    name_editor: Entity<TextEditor>,
+    command_editor: Entity<TextEditor>,
+    args_editor: Entity<TextEditor>,
+    pass_env_editor: Entity<TextEditor>,
+    instructions_editor: Entity<TextEditor>,
+    agent_provider_editor: Entity<TextEditor>,
+    agent_model_editor: Entity<TextEditor>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Lazily created text editors for the Sandbox section.
+struct SandboxSectionEditors {
+    writable_path_editor: Entity<TextEditor>,
+    read_path_editor: Entity<TextEditor>,
+    socket_path_editor: Entity<TextEditor>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Lazily created text editors for the Permissions section.
+struct PermissionsSectionEditors {
+    rule_pattern_editor: Entity<TextEditor>,
+    remove_selector_editor: Entity<TextEditor>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Lazily created text editors for the Skills & Runtime section.
+struct RuntimeSectionEditors {
+    max_tokens_editor: Entity<TextEditor>,
+    max_turn_steps_editor: Entity<TextEditor>,
+    max_subagent_steps_editor: Entity<TextEditor>,
+    max_provider_retries_editor: Entity<TextEditor>,
+    subagent_timeout_editor: Entity<TextEditor>,
+    _subscriptions: Vec<Subscription>,
+}
+
 /// Native macOS split-sheet Settings configuration center.
 #[allow(clippy::struct_excessive_bools)]
 pub struct SettingsModal {
@@ -739,6 +808,13 @@ pub struct SettingsModal {
     session: Entity<SessionViewModel>,
     active_section: SettingsSection,
     last_app_section: SettingsSection,
+    last_prefs_rev: u64,
+    last_app_catalog: Arc<Vec<CatalogModelChoice>>,
+    last_session_revs: (u64, u64),
+    last_policy_mode: PolicyMode,
+    last_sandbox_enabled: bool,
+    last_transcript_rev: u64,
+    pending_initial_provider: Option<String>,
     hydrated_defaults_key: Option<DefaultsSyncKey>,
     hydrated_approval_key: Option<ApprovalConfig>,
     hydrated_sandbox_key: Option<SandboxPreferences>,
@@ -746,51 +822,38 @@ pub struct SettingsModal {
     last_seen_error_seq: u64,
     awaiting_command_result: bool,
 
-    // Embedded Providers & Credentials panel (Models section)
-    auth_panel: Entity<AuthModal>,
+    // Lazily allocated per-section editor containers
+    models_editors: Option<ModelsSectionEditors>,
+    approver_editors: Option<ApproverSectionEditors>,
+    sandbox_editors: Option<SandboxSectionEditors>,
+    permissions_editors: Option<PermissionsSectionEditors>,
+    runtime_editors: Option<RuntimeSectionEditors>,
 
     // Models -> Defaults & Catalog
-    default_provider_editor: Entity<TextEditor>,
-    default_model_editor: Entity<TextEditor>,
     default_effort: String,
     default_cache_ttl: CacheTtl,
     models_syncing: bool,
 
     // Models -> Custom Models ([models.<id>])
     editing_custom_model_id: Option<String>,
-    custom_model_id_editor: Entity<TextEditor>,
-    custom_model_provider_editor: Entity<TextEditor>,
     custom_model_protocol: Option<WireProtocol>,
-    custom_model_base_url_editor: Entity<TextEditor>,
-    custom_model_context_editor: Entity<TextEditor>,
-    custom_model_max_out_editor: Entity<TextEditor>,
     custom_model_thinking: bool,
     custom_model_preserve_reasoning: bool,
 
     // Approver -> Top-level policy & Add Profile form
     approver_active: String,
-    approver_timeout_editor: Entity<TextEditor>,
     approver_on_timeout: Fallback,
     approver_on_error: Fallback,
     approver_on_escalate: Fallback,
     approver_on_restricted: Fallback,
     approver_form_kind: ApproverKind,
-    approver_name_editor: Entity<TextEditor>,
-    approver_command_editor: Entity<TextEditor>,
-    approver_args_editor: Entity<TextEditor>,
-    approver_pass_env_editor: Entity<TextEditor>,
-    approver_instructions_editor: Entity<TextEditor>,
-    approver_agent_provider_editor: Entity<TextEditor>,
-    approver_agent_model_editor: Entity<TextEditor>,
     approver_testing: bool,
 
     // Sandbox Policy controls (hydrated from ConfigSnapshot::sandbox_prefs)
     git_write_enabled: bool,
     include_dev_caches: bool,
     scrub_secrets: bool,
-    writable_path_editor: Entity<TextEditor>,
-    read_path_editor: Entity<TextEditor>,
-    socket_path_editor: Entity<TextEditor>,
+    sandbox_dirty: bool,
     session_writable_paths: Vec<String>,
     session_read_paths: Vec<String>,
     session_sockets: Vec<String>,
@@ -799,19 +862,12 @@ pub struct SettingsModal {
     rule_action: PolicyAction,
     rule_hard_deny: bool,
     rule_capability: Option<CapabilityKind>,
-    rule_pattern_editor: Entity<TextEditor>,
-    remove_selector_editor: Entity<TextEditor>,
 
     // Skills & Runtime controls (hydrated from ConfigSnapshot::runtime)
     runtime_load_skills: bool,
     runtime_load_project_memory: bool,
     runtime_strict_read_before_edit: bool,
     runtime_synthesize_on_max_steps: bool,
-    runtime_max_tokens_editor: Entity<TextEditor>,
-    runtime_max_turn_steps_editor: Entity<TextEditor>,
-    runtime_max_subagent_steps_editor: Entity<TextEditor>,
-    runtime_max_provider_retries_editor: Entity<TextEditor>,
-    runtime_subagent_timeout_editor: Entity<TextEditor>,
     runtime_resume: ResumeConfig,
 
     feedback: Option<(String, bool)>,
@@ -863,256 +919,167 @@ impl SettingsModal {
         initial_provider: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let app_for_auth = app_state.clone();
-        let session_for_auth = session.clone();
-        let auth_panel = cx
-            .new(|cx| AuthModal::new(app_for_auth, session_for_auth, initial_provider, false, cx));
+        let (last_app_section, last_prefs_rev, last_app_catalog) = {
+            let st = app_state.read(cx);
+            (
+                st.settings_section,
+                st.prefs_rev,
+                Arc::clone(&st.catalog_models),
+            )
+        };
+        let (
+            last_session_revs,
+            last_policy_mode,
+            last_sandbox_enabled,
+            last_transcript_rev,
+            last_seen_error_seq,
+        ) = {
+            let vm = session.read(cx);
+            let revs = vm.revisions();
+            (
+                (revs.config, revs.modals),
+                vm.model.policy_mode,
+                vm.model.sandbox_enabled,
+                revs.transcript,
+                vm.model.error_seq,
+            )
+        };
 
-        let default_provider_editor =
-            cx.new(|cx| TextEditor::single_line("Auto (e.g. anthropic)", cx));
-        let default_model_editor =
-            cx.new(|cx| TextEditor::single_line("Auto (e.g. claude-sonnet-5-6)", cx));
+        let app_subscription = cx.observe(&app_state, |this, state, cx| {
+            let (desired, prefs_rev, catalog_changed, needs_fallback_sync) = {
+                let st = state.read(cx);
+                let cat_changed = !Arc::ptr_eq(&this.last_app_catalog, &st.catalog_models);
+                let fallback_sync = st.config_snapshot.is_some()
+                    && this.session.read(cx).model.config_snapshot.is_none();
+                (
+                    st.settings_section,
+                    st.prefs_rev,
+                    cat_changed,
+                    fallback_sync,
+                )
+            };
 
-        let custom_model_id_editor =
-            cx.new(|cx| TextEditor::single_line("e.g. qwen3-coder-local", cx));
-        let custom_model_provider_editor =
-            cx.new(|cx| TextEditor::single_line("Optional (e.g. ollama)", cx));
-        let custom_model_base_url_editor =
-            cx.new(|cx| TextEditor::single_line("Optional (https://...)", cx));
-        let custom_model_context_editor = cx.new(|cx| TextEditor::single_line("e.g. 128000", cx));
-        let custom_model_max_out_editor = cx.new(|cx| TextEditor::single_line("e.g. 8192", cx));
-
-        let approver_timeout_editor = cx.new(|cx| {
-            let mut ed = TextEditor::single_line("1..300", cx);
-            ed.set_text("15", cx);
-            ed
-        });
-        let approver_name_editor = cx.new(|cx| TextEditor::single_line("e.g. claude-review", cx));
-        let approver_command_editor =
-            cx.new(|cx| TextEditor::single_line("e.g. claude or /usr/local/bin/reviewer", cx));
-        let approver_args_editor =
-            cx.new(|cx| TextEditor::single_line("--print --system-prompt {system_prompt}", cx));
-        let approver_pass_env_editor =
-            cx.new(|cx| TextEditor::single_line("Optional env vars (comma/space)", cx));
-        let approver_instructions_editor =
-            cx.new(|cx| TextEditor::single_line("Optional path (e.g. ~/.medal/rules.md)", cx));
-        let approver_agent_provider_editor =
-            cx.new(|cx| TextEditor::single_line("e.g. anthropic", cx));
-        let approver_agent_model_editor =
-            cx.new(|cx| TextEditor::single_line("e.g. claude-sonnet-5-6", cx));
-
-        let writable_path_editor = cx.new(|cx| TextEditor::single_line("/path/to/directory", cx));
-        let read_path_editor =
-            cx.new(|cx| TextEditor::single_line("~/.kube or ~/.docker/config.json", cx));
-        let socket_path_editor = cx.new(|cx| TextEditor::single_line("/var/run/docker.sock", cx));
-
-        let rule_pattern_editor =
-            cx.new(|cx| TextEditor::single_line("Optional tool glob, e.g. shell_*", cx));
-        let remove_selector_editor =
-            cx.new(|cx| TextEditor::single_line("Rule ID or 1-based #index", cx));
-
-        let runtime_max_tokens_editor = cx.new(|cx| TextEditor::single_line("Auto (default)", cx));
-        let runtime_max_turn_steps_editor =
-            cx.new(|cx| TextEditor::single_line("Unlimited (0)", cx));
-        let runtime_max_subagent_steps_editor =
-            cx.new(|cx| TextEditor::single_line("Unlimited (0)", cx));
-        let runtime_max_provider_retries_editor = cx.new(|cx| {
-            let mut ed = TextEditor::single_line("5", cx);
-            ed.set_text("5", cx);
-            ed
-        });
-        let runtime_subagent_timeout_editor =
-            cx.new(|cx| TextEditor::single_line("Default 600 (0 = unlimited)", cx));
-
-        let mut subscriptions = Vec::new();
-        subscriptions.push(cx.observe(&app_state, |this, state, cx| {
-            let desired = state.read(cx).settings_section;
+            let mut should_notify = false;
             if desired != this.last_app_section {
                 this.last_app_section = desired;
                 if this.active_section != desired {
                     this.active_section = desired;
                     this.scroll_handle.set_offset(gpui::Point::default());
                     this.feedback = None;
+                    this.ensure_section_editors(desired, cx);
                 }
+                should_notify = true;
             }
-            this.sync_from_snapshot(cx);
-            cx.notify();
-        }));
-
-        subscriptions.push(cx.subscribe(
-            &auth_panel,
-            |_this, _panel, event: &AuthModalEvent, cx| match event {
-                AuthModalEvent::SendCommand(cmd) => {
-                    cx.emit(SettingsModalEvent::SendCommand(cmd.clone()));
-                }
-                AuthModalEvent::RequestConfirm(action) => {
-                    cx.emit(SettingsModalEvent::RequestConfirm(action.clone()));
-                }
-                AuthModalEvent::Close => cx.emit(SettingsModalEvent::Close),
-            },
-        ));
-
-        for editor in [
-            &default_provider_editor,
-            &default_model_editor,
-            &custom_model_id_editor,
-            &custom_model_provider_editor,
-            &custom_model_base_url_editor,
-            &custom_model_context_editor,
-            &custom_model_max_out_editor,
-            &approver_timeout_editor,
-            &approver_name_editor,
-            &approver_command_editor,
-            &approver_args_editor,
-            &approver_pass_env_editor,
-            &approver_instructions_editor,
-            &approver_agent_provider_editor,
-            &approver_agent_model_editor,
-            &runtime_max_tokens_editor,
-            &runtime_max_turn_steps_editor,
-            &runtime_max_subagent_steps_editor,
-            &runtime_max_provider_retries_editor,
-            &runtime_subagent_timeout_editor,
-        ] {
-            subscriptions.push(
-                cx.subscribe(editor, |_this, _ed, event: &TextEditorEvent, cx| {
-                    if matches!(event, TextEditorEvent::Cancel) {
-                        cx.emit(SettingsModalEvent::Close);
-                    }
-                }),
-            );
-        }
-
-        subscriptions.push(cx.subscribe(
-            &writable_path_editor,
-            |this, _ed, event: &TextEditorEvent, cx| match event {
-                TextEditorEvent::Submit => this.add_writable_path(cx),
-                TextEditorEvent::Cancel => cx.emit(SettingsModalEvent::Close),
-                _ => {}
-            },
-        ));
-        subscriptions.push(cx.subscribe(
-            &read_path_editor,
-            |this, _ed, event: &TextEditorEvent, cx| match event {
-                TextEditorEvent::Submit => this.add_read_path(cx),
-                TextEditorEvent::Cancel => cx.emit(SettingsModalEvent::Close),
-                _ => {}
-            },
-        ));
-        subscriptions.push(cx.subscribe(
-            &socket_path_editor,
-            |this, _ed, event: &TextEditorEvent, cx| match event {
-                TextEditorEvent::Submit => this.add_unix_socket(cx),
-                TextEditorEvent::Cancel => cx.emit(SettingsModalEvent::Close),
-                _ => {}
-            },
-        ));
-        subscriptions.push(cx.subscribe(
-            &rule_pattern_editor,
-            |this, _ed, event: &TextEditorEvent, cx| match event {
-                TextEditorEvent::Submit => this.add_permission_rule(cx),
-                TextEditorEvent::Cancel => cx.emit(SettingsModalEvent::Close),
-                _ => {}
-            },
-        ));
-        subscriptions.push(cx.subscribe(
-            &remove_selector_editor,
-            |this, _ed, event: &TextEditorEvent, cx| match event {
-                TextEditorEvent::Submit => this.remove_permission_rule_from_input(cx),
-                TextEditorEvent::Cancel => cx.emit(SettingsModalEvent::Close),
-                _ => {}
-            },
-        ));
+            if prefs_rev != this.last_prefs_rev {
+                this.last_prefs_rev = prefs_rev;
+                should_notify = true;
+            }
+            if catalog_changed {
+                this.last_app_catalog = Arc::clone(&state.read(cx).catalog_models);
+                should_notify = true;
+            }
+            if (catalog_changed || needs_fallback_sync) && this.sync_from_snapshot(cx) {
+                should_notify = true;
+            }
+            if should_notify {
+                cx.notify();
+            }
+        });
 
         let session_subscription = Self::observe_session(&session, cx);
-        let last_app_section = app_state.read(cx).settings_section;
-        let last_seen_error_seq = session.read(cx).model.error_seq;
 
         let mut modal = Self {
             app_state,
             session,
             active_section: initial_section,
             last_app_section,
+            last_prefs_rev,
+            last_app_catalog,
+            last_session_revs,
+            last_policy_mode,
+            last_sandbox_enabled,
+            last_transcript_rev,
+            pending_initial_provider: initial_provider.map(str::to_owned),
             hydrated_defaults_key: None,
             hydrated_approval_key: None,
             hydrated_sandbox_key: None,
             hydrated_runtime_key: None,
             last_seen_error_seq,
             awaiting_command_result: false,
-            auth_panel,
-            default_provider_editor,
-            default_model_editor,
+            models_editors: None,
+            approver_editors: None,
+            sandbox_editors: None,
+            permissions_editors: None,
+            runtime_editors: None,
             default_effort: String::new(),
             default_cache_ttl: CacheTtl::Standard,
             models_syncing: false,
             editing_custom_model_id: None,
-            custom_model_id_editor,
-            custom_model_provider_editor,
             custom_model_protocol: None,
-            custom_model_base_url_editor,
-            custom_model_context_editor,
-            custom_model_max_out_editor,
             custom_model_thinking: false,
             custom_model_preserve_reasoning: false,
             approver_active: "human".to_owned(),
-            approver_timeout_editor,
             approver_on_timeout: Fallback::Deny,
             approver_on_error: Fallback::Deny,
             approver_on_escalate: Fallback::Deny,
             approver_on_restricted: Fallback::Deny,
             approver_form_kind: ApproverKind::Cli,
-            approver_name_editor,
-            approver_command_editor,
-            approver_args_editor,
-            approver_pass_env_editor,
-            approver_instructions_editor,
-            approver_agent_provider_editor,
-            approver_agent_model_editor,
             approver_testing: false,
             git_write_enabled: false,
             include_dev_caches: true,
             scrub_secrets: true,
-            writable_path_editor,
-            read_path_editor,
-            socket_path_editor,
+            sandbox_dirty: false,
             session_writable_paths: Vec::new(),
             session_read_paths: Vec::new(),
             session_sockets: Vec::new(),
             rule_action: PolicyAction::Allow,
             rule_hard_deny: false,
             rule_capability: Some(CapabilityKind::FsWrite),
-            rule_pattern_editor,
-            remove_selector_editor,
             runtime_load_skills: true,
             runtime_load_project_memory: true,
             runtime_strict_read_before_edit: true,
             runtime_synthesize_on_max_steps: true,
-            runtime_max_tokens_editor,
-            runtime_max_turn_steps_editor,
-            runtime_max_subagent_steps_editor,
-            runtime_max_provider_retries_editor,
-            runtime_subagent_timeout_editor,
             runtime_resume: ResumeConfig::default(),
             feedback: None,
             scroll_handle: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
-            _subscriptions: subscriptions,
+            _subscriptions: vec![app_subscription],
             session_subscription,
         };
         modal.sync_from_snapshot(cx);
+        modal.ensure_section_editors(initial_section, cx);
         modal
     }
 
     /// Rebind the modal and embedded panels to a newly active session's [`SessionViewModel`].
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
         self.session_subscription = Self::observe_session(&session, cx);
-        self.last_seen_error_seq = session.read(cx).model.error_seq;
+        let (revs_tuple, policy_mode, sandbox_enabled, transcript_rev, error_seq) = {
+            let vm = session.read(cx);
+            let revs = vm.revisions();
+            (
+                (revs.config, revs.modals),
+                vm.model.policy_mode,
+                vm.model.sandbox_enabled,
+                revs.transcript,
+                vm.model.error_seq,
+            )
+        };
+        self.last_session_revs = revs_tuple;
+        self.last_policy_mode = policy_mode;
+        self.last_sandbox_enabled = sandbox_enabled;
+        self.last_transcript_rev = transcript_rev;
+        self.last_seen_error_seq = error_seq;
         self.session = session.clone();
-        self.auth_panel
-            .update(cx, |panel, cx| panel.set_session(session, cx));
+        if let Some(models) = &self.models_editors {
+            models
+                .auth_panel
+                .update(cx, |panel, cx| panel.set_session(session, cx));
+        }
         self.models_syncing = false;
         self.approver_testing = false;
         self.awaiting_command_result = false;
+        self.sandbox_dirty = false;
         self.hydrated_defaults_key = None;
         self.hydrated_approval_key = None;
         self.hydrated_sandbox_key = None;
@@ -1134,6 +1101,7 @@ impl SettingsModal {
 
     /// Switch the active [`SettingsSection`] and synchronize [`AppState::settings_section`].
     pub fn select_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.ensure_section_editors(section, cx);
         if self.active_section != section {
             self.active_section = section;
             self.last_app_section = section;
@@ -1153,78 +1121,510 @@ impl SettingsModal {
 
     /// Pre-select a provider inside the embedded Providers & Credentials sub-panel.
     pub fn select_provider(&mut self, provider_id: &str, cx: &mut Context<Self>) {
-        self.auth_panel.update(cx, |panel, cx| {
-            panel.select_initial_provider(provider_id, cx);
+        self.pending_initial_provider = Some(provider_id.to_owned());
+        if let Some(models) = &self.models_editors {
+            models.auth_panel.update(cx, |panel, cx| {
+                panel.select_initial_provider(provider_id, cx);
+            });
+        }
+    }
+
+    /// Borrow the embedded [`AuthModal`] panel entity when the Models section has been initialized.
+    pub fn auth_panel(&self) -> Option<&Entity<AuthModal>> {
+        self.models_editors.as_ref().map(|m| &m.auth_panel)
+    }
+
+    /// Number of lazily allocated [`TextEditor`] entities currently instantiated across sections.
+    pub const fn initialized_editor_count(&self) -> usize {
+        let mut count = 0;
+        if self.models_editors.is_some() {
+            count += 7;
+        }
+        if self.approver_editors.is_some() {
+            count += 8;
+        }
+        if self.sandbox_editors.is_some() {
+            count += 3;
+        }
+        if self.permissions_editors.is_some() {
+            count += 2;
+        }
+        if self.runtime_editors.is_some() {
+            count += 5;
+        }
+        count
+    }
+
+    /// Whether any initialized text editor inside Settings (including embedded Providers) is
+    /// actively composing macOS CJK IME preedit text.
+    pub fn has_composing_editor(&self, cx: &App) -> bool {
+        if let Some(m) = &self.models_editors
+            && (m.auth_panel.read(cx).has_composing_editor(cx)
+                || [
+                    &m.default_provider_editor,
+                    &m.default_model_editor,
+                    &m.custom_model_id_editor,
+                    &m.custom_model_provider_editor,
+                    &m.custom_model_base_url_editor,
+                    &m.custom_model_context_editor,
+                    &m.custom_model_max_out_editor,
+                ]
+                .into_iter()
+                .any(|ed| ed.read(cx).is_composing()))
+        {
+            return true;
+        }
+        if let Some(a) = &self.approver_editors
+            && [
+                &a.timeout_editor,
+                &a.name_editor,
+                &a.command_editor,
+                &a.args_editor,
+                &a.pass_env_editor,
+                &a.instructions_editor,
+                &a.agent_provider_editor,
+                &a.agent_model_editor,
+            ]
+            .into_iter()
+            .any(|ed| ed.read(cx).is_composing())
+        {
+            return true;
+        }
+        if let Some(s) = &self.sandbox_editors
+            && [
+                &s.writable_path_editor,
+                &s.read_path_editor,
+                &s.socket_path_editor,
+            ]
+            .into_iter()
+            .any(|ed| ed.read(cx).is_composing())
+        {
+            return true;
+        }
+        if let Some(p) = &self.permissions_editors
+            && [&p.rule_pattern_editor, &p.remove_selector_editor]
+                .into_iter()
+                .any(|ed| ed.read(cx).is_composing())
+        {
+            return true;
+        }
+        if let Some(r) = &self.runtime_editors
+            && [
+                &r.max_tokens_editor,
+                &r.max_turn_steps_editor,
+                &r.max_subagent_steps_editor,
+                &r.max_provider_retries_editor,
+                &r.subagent_timeout_editor,
+            ]
+            .into_iter()
+            .any(|ed| ed.read(cx).is_composing())
+        {
+            return true;
+        }
+        false
+    }
+
+    fn ensure_section_editors(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        match section {
+            SettingsSection::Appearance => {}
+            SettingsSection::Models => self.ensure_models_editors(cx),
+            SettingsSection::Approver => self.ensure_approver_editors(cx),
+            SettingsSection::Sandbox => self.ensure_sandbox_editors(cx),
+            SettingsSection::Permissions => self.ensure_permissions_editors(cx),
+            SettingsSection::Runtime => self.ensure_runtime_editors(cx),
+        }
+    }
+
+    fn ensure_models_editors(&mut self, cx: &mut Context<Self>) {
+        if self.models_editors.is_some() {
+            return;
+        }
+        let (def_provider, def_model) = self.config_snapshot(cx).map_or_else(
+            || (String::new(), String::new()),
+            |snap| {
+                (
+                    snap.runtime.default_provider.clone().unwrap_or_default(),
+                    snap.runtime.default_model.clone().unwrap_or_default(),
+                )
+            },
+        );
+        let app_for_auth = self.app_state.clone();
+        let session_for_auth = self.session.clone();
+        let initial_provider = self.pending_initial_provider.clone();
+        let auth_panel = cx.new(|cx| {
+            AuthModal::new(
+                app_for_auth,
+                session_for_auth,
+                initial_provider.as_deref(),
+                false,
+                cx,
+            )
+        });
+        let default_provider_editor = cx.new(|cx| {
+            let mut ed = TextEditor::single_line("Auto (e.g. anthropic)", cx);
+            if !def_provider.is_empty() {
+                ed.set_text(def_provider, cx);
+            }
+            ed
+        });
+        let default_model_editor = cx.new(|cx| {
+            let mut ed = TextEditor::single_line("Auto (e.g. claude-sonnet-5-6)", cx);
+            if !def_model.is_empty() {
+                ed.set_text(def_model, cx);
+            }
+            ed
+        });
+        let custom_model_id_editor =
+            cx.new(|cx| TextEditor::single_line("e.g. qwen3-coder-local", cx));
+        let custom_model_provider_editor =
+            cx.new(|cx| TextEditor::single_line("Optional (e.g. ollama)", cx));
+        let custom_model_base_url_editor =
+            cx.new(|cx| TextEditor::single_line("Optional (https://...)", cx));
+        let custom_model_context_editor = cx.new(|cx| TextEditor::single_line("e.g. 128000", cx));
+        let custom_model_max_out_editor = cx.new(|cx| TextEditor::single_line("e.g. 8192", cx));
+
+        let mut subs = Vec::with_capacity(8);
+        subs.push(cx.subscribe(
+            &auth_panel,
+            |_this, _panel, event: &AuthModalEvent, cx| match event {
+                AuthModalEvent::SendCommand(cmd) => {
+                    cx.emit(SettingsModalEvent::SendCommand(cmd.clone()));
+                }
+                AuthModalEvent::RequestConfirm(action) => {
+                    cx.emit(SettingsModalEvent::RequestConfirm(action.clone()));
+                }
+                AuthModalEvent::Close => cx.emit(SettingsModalEvent::Close),
+            },
+        ));
+        for editor in [
+            &default_provider_editor,
+            &default_model_editor,
+            &custom_model_id_editor,
+            &custom_model_provider_editor,
+            &custom_model_base_url_editor,
+            &custom_model_context_editor,
+            &custom_model_max_out_editor,
+        ] {
+            subs.push(
+                cx.subscribe(editor, |_this, _ed, event: &TextEditorEvent, cx| {
+                    if matches!(event, TextEditorEvent::Cancel) {
+                        cx.emit(SettingsModalEvent::Close);
+                    }
+                }),
+            );
+        }
+
+        self.models_editors = Some(ModelsSectionEditors {
+            auth_panel,
+            default_provider_editor,
+            default_model_editor,
+            custom_model_id_editor,
+            custom_model_provider_editor,
+            custom_model_base_url_editor,
+            custom_model_context_editor,
+            custom_model_max_out_editor,
+            _subscriptions: subs,
         });
     }
 
-    /// Borrow the embedded [`AuthModal`] panel entity.
-    pub const fn auth_panel(&self) -> &Entity<AuthModal> {
-        &self.auth_panel
-    }
-
-    /// Whether any text editor inside Settings (including embedded Providers) is actively composing
-    /// macOS CJK IME preedit text.
-    pub fn has_composing_editor(&self, cx: &App) -> bool {
-        if self.auth_panel.read(cx).has_composing_editor(cx) {
-            return true;
+    fn ensure_approver_editors(&mut self, cx: &mut Context<Self>) {
+        if self.approver_editors.is_some() {
+            return;
         }
-        self.all_editors()
-            .into_iter()
-            .any(|ed| ed.read(cx).is_composing())
+        let initial_timeout = self
+            .config_snapshot(cx)
+            .map_or_else(|| "15".to_owned(), |s| s.approval.timeout_secs.to_string());
+
+        let timeout_editor = cx.new(|cx| {
+            let mut ed = TextEditor::single_line("1..300", cx);
+            ed.set_text(initial_timeout, cx);
+            ed
+        });
+        let name_editor = cx.new(|cx| TextEditor::single_line("e.g. claude-review", cx));
+        let command_editor =
+            cx.new(|cx| TextEditor::single_line("e.g. claude or /usr/local/bin/reviewer", cx));
+        let args_editor =
+            cx.new(|cx| TextEditor::single_line("--print --system-prompt {system_prompt}", cx));
+        let pass_env_editor =
+            cx.new(|cx| TextEditor::single_line("Optional env vars (comma/space)", cx));
+        let instructions_editor =
+            cx.new(|cx| TextEditor::single_line("Optional path (e.g. ~/.medal/rules.md)", cx));
+        let agent_provider_editor = cx.new(|cx| TextEditor::single_line("e.g. anthropic", cx));
+        let agent_model_editor = cx.new(|cx| TextEditor::single_line("e.g. claude-sonnet-5-6", cx));
+
+        let mut subs = Vec::with_capacity(8);
+        for editor in [
+            &timeout_editor,
+            &name_editor,
+            &command_editor,
+            &args_editor,
+            &pass_env_editor,
+            &instructions_editor,
+            &agent_provider_editor,
+            &agent_model_editor,
+        ] {
+            subs.push(
+                cx.subscribe(editor, |_this, _ed, event: &TextEditorEvent, cx| {
+                    if matches!(event, TextEditorEvent::Cancel) {
+                        cx.emit(SettingsModalEvent::Close);
+                    }
+                }),
+            );
+        }
+
+        self.approver_editors = Some(ApproverSectionEditors {
+            timeout_editor,
+            name_editor,
+            command_editor,
+            args_editor,
+            pass_env_editor,
+            instructions_editor,
+            agent_provider_editor,
+            agent_model_editor,
+            _subscriptions: subs,
+        });
     }
 
-    fn all_editors(&self) -> [&Entity<TextEditor>; 25] {
-        [
-            &self.default_provider_editor,
-            &self.default_model_editor,
-            &self.custom_model_id_editor,
-            &self.custom_model_provider_editor,
-            &self.custom_model_base_url_editor,
-            &self.custom_model_context_editor,
-            &self.custom_model_max_out_editor,
-            &self.approver_timeout_editor,
-            &self.approver_name_editor,
-            &self.approver_command_editor,
-            &self.approver_args_editor,
-            &self.approver_pass_env_editor,
-            &self.approver_instructions_editor,
-            &self.approver_agent_provider_editor,
-            &self.approver_agent_model_editor,
-            &self.writable_path_editor,
-            &self.read_path_editor,
-            &self.socket_path_editor,
-            &self.rule_pattern_editor,
-            &self.remove_selector_editor,
-            &self.runtime_max_tokens_editor,
-            &self.runtime_max_turn_steps_editor,
-            &self.runtime_max_subagent_steps_editor,
-            &self.runtime_max_provider_retries_editor,
-            &self.runtime_subagent_timeout_editor,
-        ]
+    fn ensure_sandbox_editors(&mut self, cx: &mut Context<Self>) {
+        if self.sandbox_editors.is_some() {
+            return;
+        }
+        let writable_path_editor = cx.new(|cx| TextEditor::single_line("/path/to/directory", cx));
+        let read_path_editor =
+            cx.new(|cx| TextEditor::single_line("~/.kube or ~/.docker/config.json", cx));
+        let socket_path_editor = cx.new(|cx| TextEditor::single_line("/var/run/docker.sock", cx));
+
+        let subs = vec![
+            cx.subscribe(
+                &writable_path_editor,
+                |this, _ed, event: &TextEditorEvent, cx| match event {
+                    TextEditorEvent::Submit => this.add_writable_path(cx),
+                    TextEditorEvent::Cancel => cx.emit(SettingsModalEvent::Close),
+                    _ => {}
+                },
+            ),
+            cx.subscribe(
+                &read_path_editor,
+                |this, _ed, event: &TextEditorEvent, cx| match event {
+                    TextEditorEvent::Submit => this.add_read_path(cx),
+                    TextEditorEvent::Cancel => cx.emit(SettingsModalEvent::Close),
+                    _ => {}
+                },
+            ),
+            cx.subscribe(
+                &socket_path_editor,
+                |this, _ed, event: &TextEditorEvent, cx| match event {
+                    TextEditorEvent::Submit => this.add_unix_socket(cx),
+                    TextEditorEvent::Cancel => cx.emit(SettingsModalEvent::Close),
+                    _ => {}
+                },
+            ),
+        ];
+
+        self.sandbox_editors = Some(SandboxSectionEditors {
+            writable_path_editor,
+            read_path_editor,
+            socket_path_editor,
+            _subscriptions: subs,
+        });
+    }
+
+    fn ensure_permissions_editors(&mut self, cx: &mut Context<Self>) {
+        if self.permissions_editors.is_some() {
+            return;
+        }
+        let rule_pattern_editor =
+            cx.new(|cx| TextEditor::single_line("Optional tool glob, e.g. shell_*", cx));
+        let remove_selector_editor =
+            cx.new(|cx| TextEditor::single_line("Rule ID or 1-based #index", cx));
+
+        let subs = vec![
+            cx.subscribe(
+                &rule_pattern_editor,
+                |this, _ed, event: &TextEditorEvent, cx| match event {
+                    TextEditorEvent::Submit => this.add_permission_rule(cx),
+                    TextEditorEvent::Cancel => cx.emit(SettingsModalEvent::Close),
+                    _ => {}
+                },
+            ),
+            cx.subscribe(
+                &remove_selector_editor,
+                |this, _ed, event: &TextEditorEvent, cx| match event {
+                    TextEditorEvent::Submit => this.remove_permission_rule_from_input(cx),
+                    TextEditorEvent::Cancel => cx.emit(SettingsModalEvent::Close),
+                    _ => {}
+                },
+            ),
+        ];
+
+        self.permissions_editors = Some(PermissionsSectionEditors {
+            rule_pattern_editor,
+            remove_selector_editor,
+            _subscriptions: subs,
+        });
+    }
+
+    fn ensure_runtime_editors(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_editors.is_some() {
+            return;
+        }
+        let texts = self.config_snapshot(cx).map_or_else(
+            || RuntimeEditorTexts {
+                max_tokens: String::new(),
+                max_turn_steps: String::new(),
+                max_subagent_steps: String::new(),
+                max_provider_retries: "5".to_owned(),
+                subagent_timeout: String::new(),
+            },
+            |snap| RuntimeEditorTexts {
+                max_tokens: snap
+                    .runtime
+                    .saved_max_tokens
+                    .map_or_else(String::new, |v| v.to_string()),
+                max_turn_steps: snap
+                    .runtime
+                    .max_turn_steps
+                    .map_or_else(String::new, |v| v.to_string()),
+                max_subagent_steps: snap
+                    .runtime
+                    .max_subagent_steps
+                    .map_or_else(String::new, |v| v.to_string()),
+                max_provider_retries: snap.runtime.max_provider_retries.to_string(),
+                subagent_timeout: snap
+                    .runtime
+                    .saved_subagent_timeout_secs
+                    .map_or_else(String::new, |v| v.to_string()),
+            },
+        );
+
+        let max_tokens_editor = cx.new(|cx| {
+            let mut ed = TextEditor::single_line("Auto (default)", cx);
+            if !texts.max_tokens.is_empty() {
+                ed.set_text(texts.max_tokens, cx);
+            }
+            ed
+        });
+        let max_turn_steps_editor = cx.new(|cx| {
+            let mut ed = TextEditor::single_line("Unlimited (0)", cx);
+            if !texts.max_turn_steps.is_empty() {
+                ed.set_text(texts.max_turn_steps, cx);
+            }
+            ed
+        });
+        let max_subagent_steps_editor = cx.new(|cx| {
+            let mut ed = TextEditor::single_line("Unlimited (0)", cx);
+            if !texts.max_subagent_steps.is_empty() {
+                ed.set_text(texts.max_subagent_steps, cx);
+            }
+            ed
+        });
+        let max_provider_retries_editor = cx.new(|cx| {
+            let mut ed = TextEditor::single_line("5", cx);
+            ed.set_text(texts.max_provider_retries, cx);
+            ed
+        });
+        let subagent_timeout_editor = cx.new(|cx| {
+            let mut ed = TextEditor::single_line("Default 600 (0 = unlimited)", cx);
+            if !texts.subagent_timeout.is_empty() {
+                ed.set_text(texts.subagent_timeout, cx);
+            }
+            ed
+        });
+
+        let mut subs = Vec::with_capacity(5);
+        for editor in [
+            &max_tokens_editor,
+            &max_turn_steps_editor,
+            &max_subagent_steps_editor,
+            &max_provider_retries_editor,
+            &subagent_timeout_editor,
+        ] {
+            subs.push(
+                cx.subscribe(editor, |_this, _ed, event: &TextEditorEvent, cx| {
+                    if matches!(event, TextEditorEvent::Cancel) {
+                        cx.emit(SettingsModalEvent::Close);
+                    }
+                }),
+            );
+        }
+
+        self.runtime_editors = Some(RuntimeSectionEditors {
+            max_tokens_editor,
+            max_turn_steps_editor,
+            max_subagent_steps_editor,
+            max_provider_retries_editor,
+            subagent_timeout_editor,
+            _subscriptions: subs,
+        });
     }
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
         cx.observe(session, |this, session, cx| {
-            let (sync_done, test_done, bridge_closed, error_seq, current_error) = {
-                let model = &session.read(cx).model;
+            let (
+                revs_tuple,
+                policy_mode,
+                sandbox_enabled,
+                transcript_rev,
+                bridge_closed,
+                error_seq,
+                sync_done,
+                test_done,
+                current_error,
+            ) = {
+                let vm = session.read(cx);
+                let revs = vm.revisions();
+                let tuple = (revs.config, revs.modals);
+                let policy_changed = vm.model.policy_mode != this.last_policy_mode
+                    || vm.model.sandbox_enabled != this.last_sandbox_enabled;
+                let relevant_changed = tuple != this.last_session_revs || policy_changed;
+                let new_error = vm.model.error_seq != this.last_seen_error_seq;
+                let closed_pending = vm.model.bridge_closed
+                    && (this.models_syncing
+                        || this.approver_testing
+                        || this.awaiting_command_result);
+                if !relevant_changed && !new_error && !closed_pending {
+                    return;
+                }
+                let err = if new_error && this.awaiting_command_result {
+                    vm.model.last_error.clone()
+                } else {
+                    None
+                };
                 (
-                    model.last_models_sync.is_some(),
-                    model.last_approver_test.is_some(),
-                    model.bridge_closed,
-                    model.error_seq,
-                    model.last_error.clone(),
+                    tuple,
+                    vm.model.policy_mode,
+                    vm.model.sandbox_enabled,
+                    revs.transcript,
+                    vm.model.bridge_closed,
+                    vm.model.error_seq,
+                    vm.model.last_models_sync.is_some(),
+                    vm.model.last_approver_test.is_some(),
+                    err,
                 )
             };
+
+            let relevant_changed = revs_tuple != this.last_session_revs
+                || policy_mode != this.last_policy_mode
+                || sandbox_enabled != this.last_sandbox_enabled;
+            let config_changed = revs_tuple.0 != this.last_session_revs.0;
+            this.last_session_revs = revs_tuple;
+            this.last_policy_mode = policy_mode;
+            this.last_sandbox_enabled = sandbox_enabled;
+            this.last_transcript_rev = transcript_rev;
+
             let new_error = error_seq != this.last_seen_error_seq;
             if new_error {
                 this.last_seen_error_seq = error_seq;
             }
+
+            let mut state_reset = false;
             if this.models_syncing && (sync_done || bridge_closed || new_error) {
                 this.models_syncing = false;
+                state_reset = true;
             }
             if this.approver_testing && (test_done || bridge_closed || new_error) {
                 this.approver_testing = false;
+                state_reset = true;
             }
             if new_error
                 && let Some(err) = current_error
@@ -1234,14 +1634,23 @@ impl SettingsModal {
                 this.awaiting_command_result = false;
                 // Re-hydrate optimistic Sandbox & Approver controls from the authoritative
                 // snapshot so rejected paths or failed removals never stick in local form state.
+                this.sandbox_dirty = false;
                 this.hydrated_sandbox_key = None;
                 this.hydrated_approval_key = None;
+                state_reset = true;
             } else if bridge_closed && this.awaiting_command_result {
                 this.awaiting_command_result = false;
+                this.sandbox_dirty = false;
                 this.hydrated_sandbox_key = None;
                 this.hydrated_approval_key = None;
+                state_reset = true;
             }
-            if this.sync_from_snapshot(cx) {
+
+            if !relevant_changed && !state_reset {
+                return;
+            }
+
+            if (config_changed || state_reset) && this.sync_from_snapshot(cx) {
                 this.awaiting_command_result = false;
             }
             cx.notify();
@@ -1258,148 +1667,189 @@ impl SettingsModal {
     }
 
     fn send_settings_command(&mut self, cmd: UiCommand, cx: &mut Context<Self>) {
-        self.last_seen_error_seq = self.session.read(cx).model.error_seq;
+        let vm = self.session.read(cx);
+        self.last_seen_error_seq = vm.model.error_seq;
+        self.last_transcript_rev = vm.revisions().transcript;
         self.awaiting_command_result = true;
         cx.emit(SettingsModalEvent::SendCommand(cmd));
     }
 
     #[allow(clippy::too_many_lines)]
     fn sync_from_snapshot(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(snapshot) = self.config_snapshot(cx).cloned() else {
-            return false;
-        };
+        let mut defaults_update: Option<(DefaultsSyncKey, String, String, String, CacheTtl)> = None;
+        let mut approval_update: Option<ApprovalConfig> = None;
+        let mut sandbox_update: Option<SandboxPreferences> = None;
+        let mut runtime_update: Option<(RuntimeSyncKey, RuntimeEditorTexts)> = None;
+
+        {
+            let Some(snapshot) = self.config_snapshot(cx) else {
+                return false;
+            };
+
+            // Defaults & Catalog: compare by ref first to avoid allocating when unchanged.
+            let defaults_changed = self.hydrated_defaults_key.as_ref().is_none_or(|k| {
+                k.default_provider != snapshot.runtime.default_provider
+                    || k.default_model != snapshot.runtime.default_model
+                    || k.default_effort != snapshot.runtime.default_effort
+                    || k.cache_ttl != snapshot.runtime.cache_ttl
+            });
+            if defaults_changed {
+                let key = DefaultsSyncKey {
+                    default_provider: snapshot.runtime.default_provider.clone(),
+                    default_model: snapshot.runtime.default_model.clone(),
+                    default_effort: snapshot.runtime.default_effort.clone(),
+                    cache_ttl: snapshot.runtime.cache_ttl,
+                };
+                let def_provider = snapshot
+                    .runtime
+                    .default_provider
+                    .clone()
+                    .unwrap_or_default();
+                let def_model = snapshot.runtime.default_model.clone().unwrap_or_default();
+                let def_effort = snapshot
+                    .runtime
+                    .default_effort
+                    .as_deref()
+                    .map_or_else(String::new, |s| s.trim().to_ascii_lowercase());
+                defaults_update = Some((
+                    key,
+                    def_provider,
+                    def_model,
+                    def_effort,
+                    snapshot.runtime.cache_ttl,
+                ));
+            }
+
+            // Approver
+            if self.hydrated_approval_key.as_ref() != Some(&snapshot.approval) {
+                approval_update = Some(snapshot.approval.clone());
+            }
+
+            // Sandbox: protect unsaved local defaults/removals from live ConfigSnapshot echoes.
+            let skip_sandbox = self.sandbox_dirty && self.hydrated_sandbox_key.is_some();
+            if !skip_sandbox && self.hydrated_sandbox_key.as_ref() != Some(&snapshot.sandbox_prefs)
+            {
+                sandbox_update = Some(snapshot.sandbox_prefs.clone());
+            }
+
+            // Skills & Runtime
+            let runtime_key = RuntimeSyncKey {
+                load_skills: snapshot.runtime.load_skills,
+                load_project_memory: snapshot.runtime.load_project_memory,
+                strict_read_before_edit: snapshot.runtime.strict_read_before_edit,
+                synthesize_on_max_steps: snapshot.runtime.synthesize_on_max_steps,
+                saved_max_tokens: snapshot.runtime.saved_max_tokens,
+                max_turn_steps: snapshot.runtime.max_turn_steps,
+                max_subagent_steps: snapshot.runtime.max_subagent_steps,
+                max_provider_retries: snapshot.runtime.max_provider_retries,
+                saved_subagent_timeout_secs: snapshot.runtime.saved_subagent_timeout_secs,
+                resume: snapshot.runtime.resume,
+            };
+            if self.hydrated_runtime_key.as_ref() != Some(&runtime_key) {
+                let texts = RuntimeEditorTexts {
+                    max_tokens: snapshot
+                        .runtime
+                        .saved_max_tokens
+                        .map_or_else(String::new, |v| v.to_string()),
+                    max_turn_steps: snapshot
+                        .runtime
+                        .max_turn_steps
+                        .map_or_else(String::new, |v| v.to_string()),
+                    max_subagent_steps: snapshot
+                        .runtime
+                        .max_subagent_steps
+                        .map_or_else(String::new, |v| v.to_string()),
+                    max_provider_retries: snapshot.runtime.max_provider_retries.to_string(),
+                    subagent_timeout: snapshot
+                        .runtime
+                        .saved_subagent_timeout_secs
+                        .map_or_else(String::new, |v| v.to_string()),
+                };
+                runtime_update = Some((runtime_key, texts));
+            }
+        }
+
         let mut hydrated_any = false;
 
-        // Defaults & Catalog
-        let defaults_key = DefaultsSyncKey {
-            default_provider: snapshot.runtime.default_provider.clone(),
-            default_model: snapshot.runtime.default_model.clone(),
-            default_effort: snapshot.runtime.default_effort.clone(),
-            cache_ttl: snapshot.runtime.cache_ttl,
-        };
-        if self.hydrated_defaults_key.as_ref() != Some(&defaults_key) {
-            self.hydrated_defaults_key = Some(defaults_key);
+        if let Some((key, def_provider, def_model, def_effort, cache_ttl)) = defaults_update {
+            self.hydrated_defaults_key = Some(key);
             hydrated_any = true;
-            let def_provider = snapshot
-                .runtime
-                .default_provider
-                .clone()
-                .unwrap_or_default();
-            let def_model = snapshot.runtime.default_model.clone().unwrap_or_default();
-            self.default_provider_editor
-                .update(cx, |ed, cx| ed.set_text(def_provider, cx));
-            self.default_model_editor
-                .update(cx, |ed, cx| ed.set_text(def_model, cx));
-            self.default_effort = snapshot
-                .runtime
-                .default_effort
-                .as_deref()
-                .map_or_else(String::new, |s| s.trim().to_ascii_lowercase());
-            self.default_cache_ttl = snapshot.runtime.cache_ttl;
+            if let Some(models) = &self.models_editors {
+                models
+                    .default_provider_editor
+                    .update(cx, |ed, cx| ed.set_text(def_provider, cx));
+                models
+                    .default_model_editor
+                    .update(cx, |ed, cx| ed.set_text(def_model, cx));
+            }
+            self.default_effort = def_effort;
+            self.default_cache_ttl = cache_ttl;
         }
 
-        // Approver
-        if self.hydrated_approval_key.as_ref() != Some(&snapshot.approval) {
-            self.hydrated_approval_key = Some(snapshot.approval.clone());
+        if let Some(approval) = approval_update {
+            let timeout_str = approval.timeout_secs.to_string();
+            self.approver_active.clone_from(&approval.provider);
+            self.approver_on_timeout = approval.on_timeout;
+            self.approver_on_error = approval.on_error;
+            self.approver_on_escalate = approval.on_escalate;
+            self.approver_on_restricted = approval.on_restricted;
+            self.hydrated_approval_key = Some(approval);
             hydrated_any = true;
-            self.approver_active.clone_from(&snapshot.approval.provider);
-            self.approver_timeout_editor.update(cx, |ed, cx| {
-                ed.set_text(snapshot.approval.timeout_secs.to_string(), cx);
-            });
-            self.approver_on_timeout = snapshot.approval.on_timeout;
-            self.approver_on_error = snapshot.approval.on_error;
-            self.approver_on_escalate = snapshot.approval.on_escalate;
-            self.approver_on_restricted = snapshot.approval.on_restricted;
+            if let Some(approver) = &self.approver_editors {
+                approver
+                    .timeout_editor
+                    .update(cx, |ed, cx| ed.set_text(timeout_str, cx));
+            }
         }
 
-        // Sandbox
-        if self.hydrated_sandbox_key.as_ref() != Some(&snapshot.sandbox_prefs) {
-            self.hydrated_sandbox_key = Some(snapshot.sandbox_prefs.clone());
-            hydrated_any = true;
-            self.git_write_enabled = snapshot.sandbox_prefs.allow_git_write;
-            self.include_dev_caches = snapshot.sandbox_prefs.include_dev_caches;
-            self.scrub_secrets = snapshot.sandbox_prefs.scrub_secrets;
-            self.session_writable_paths = snapshot
-                .sandbox_prefs
+        if let Some(sandbox_prefs) = sandbox_update {
+            self.git_write_enabled = sandbox_prefs.allow_git_write;
+            self.include_dev_caches = sandbox_prefs.include_dev_caches;
+            self.scrub_secrets = sandbox_prefs.scrub_secrets;
+            self.session_writable_paths = sandbox_prefs
                 .extra_writable_paths
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect();
-            self.session_read_paths = snapshot
-                .sandbox_prefs
+            self.session_read_paths = sandbox_prefs
                 .allow_read_paths
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect();
-            self.session_sockets = snapshot
-                .sandbox_prefs
+            self.session_sockets = sandbox_prefs
                 .allow_unix_sockets
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect();
+            self.hydrated_sandbox_key = Some(sandbox_prefs);
+            hydrated_any = true;
         }
 
-        // Skills & Runtime
-        let runtime_key = RuntimeSyncKey {
-            load_skills: snapshot.runtime.load_skills,
-            load_project_memory: snapshot.runtime.load_project_memory,
-            strict_read_before_edit: snapshot.runtime.strict_read_before_edit,
-            synthesize_on_max_steps: snapshot.runtime.synthesize_on_max_steps,
-            saved_max_tokens: snapshot.runtime.saved_max_tokens,
-            max_turn_steps: snapshot.runtime.max_turn_steps,
-            max_subagent_steps: snapshot.runtime.max_subagent_steps,
-            max_provider_retries: snapshot.runtime.max_provider_retries,
-            saved_subagent_timeout_secs: snapshot.runtime.saved_subagent_timeout_secs,
-            resume: snapshot.runtime.resume,
-        };
-        if self.hydrated_runtime_key.as_ref() != Some(&runtime_key) {
+        if let Some((runtime_key, texts)) = runtime_update {
+            self.runtime_load_skills = runtime_key.load_skills;
+            self.runtime_load_project_memory = runtime_key.load_project_memory;
+            self.runtime_strict_read_before_edit = runtime_key.strict_read_before_edit;
+            self.runtime_synthesize_on_max_steps = runtime_key.synthesize_on_max_steps;
+            self.runtime_resume = runtime_key.resume;
             self.hydrated_runtime_key = Some(runtime_key);
             hydrated_any = true;
-            self.runtime_load_skills = snapshot.runtime.load_skills;
-            self.runtime_load_project_memory = snapshot.runtime.load_project_memory;
-            self.runtime_strict_read_before_edit = snapshot.runtime.strict_read_before_edit;
-            self.runtime_synthesize_on_max_steps = snapshot.runtime.synthesize_on_max_steps;
-            self.runtime_max_tokens_editor.update(cx, |ed, cx| {
-                ed.set_text(
-                    snapshot
-                        .runtime
-                        .saved_max_tokens
-                        .map_or_else(String::new, |v| v.to_string()),
-                    cx,
-                );
-            });
-            self.runtime_max_turn_steps_editor.update(cx, |ed, cx| {
-                ed.set_text(
-                    snapshot
-                        .runtime
-                        .max_turn_steps
-                        .map_or_else(String::new, |v| v.to_string()),
-                    cx,
-                );
-            });
-            self.runtime_max_subagent_steps_editor.update(cx, |ed, cx| {
-                ed.set_text(
-                    snapshot
-                        .runtime
-                        .max_subagent_steps
-                        .map_or_else(String::new, |v| v.to_string()),
-                    cx,
-                );
-            });
-            self.runtime_max_provider_retries_editor
-                .update(cx, |ed, cx| {
-                    ed.set_text(snapshot.runtime.max_provider_retries.to_string(), cx);
-                });
-            self.runtime_subagent_timeout_editor.update(cx, |ed, cx| {
-                ed.set_text(
-                    snapshot
-                        .runtime
-                        .saved_subagent_timeout_secs
-                        .map_or_else(String::new, |v| v.to_string()),
-                    cx,
-                );
-            });
-            self.runtime_resume = snapshot.runtime.resume;
+            if let Some(runtime) = &self.runtime_editors {
+                runtime
+                    .max_tokens_editor
+                    .update(cx, |ed, cx| ed.set_text(texts.max_tokens, cx));
+                runtime
+                    .max_turn_steps_editor
+                    .update(cx, |ed, cx| ed.set_text(texts.max_turn_steps, cx));
+                runtime
+                    .max_subagent_steps_editor
+                    .update(cx, |ed, cx| ed.set_text(texts.max_subagent_steps, cx));
+                runtime
+                    .max_provider_retries_editor
+                    .update(cx, |ed, cx| ed.set_text(texts.max_provider_retries, cx));
+                runtime
+                    .subagent_timeout_editor
+                    .update(cx, |ed, cx| ed.set_text(texts.subagent_timeout, cx));
+            }
         }
 
         hydrated_any
@@ -1417,9 +1867,13 @@ impl SettingsModal {
     // --- Section 2: Models & Providers actions ---
 
     fn save_default_settings(&mut self, cx: &mut Context<Self>) {
+        self.ensure_models_editors(cx);
+        let Some(models) = &self.models_editors else {
+            return;
+        };
         let patch = build_default_settings_patch(
-            self.default_provider_editor.read(cx).text(),
-            self.default_model_editor.read(cx).text(),
+            models.default_provider_editor.read(cx).text(),
+            models.default_model_editor.read(cx).text(),
             &self.default_effort,
             self.default_cache_ttl,
         );
@@ -1452,24 +1906,29 @@ impl SettingsModal {
         cfg: &CustomModelConfig,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_models_editors(cx);
+        let Some(models) = &self.models_editors else {
+            return;
+        };
         self.editing_custom_model_id = Some(id.clone());
-        self.custom_model_id_editor
+        models
+            .custom_model_id_editor
             .update(cx, |ed, cx| ed.set_text(id, cx));
-        self.custom_model_provider_editor.update(cx, |ed, cx| {
+        models.custom_model_provider_editor.update(cx, |ed, cx| {
             ed.set_text(cfg.provider.clone().unwrap_or_default(), cx);
         });
         self.custom_model_protocol = cfg.protocol;
-        self.custom_model_base_url_editor.update(cx, |ed, cx| {
+        models.custom_model_base_url_editor.update(cx, |ed, cx| {
             ed.set_text(cfg.base_url.clone().unwrap_or_default(), cx);
         });
-        self.custom_model_context_editor.update(cx, |ed, cx| {
+        models.custom_model_context_editor.update(cx, |ed, cx| {
             ed.set_text(
                 cfg.context_window
                     .map_or_else(String::new, |n| n.to_string()),
                 cx,
             );
         });
-        self.custom_model_max_out_editor.update(cx, |ed, cx| {
+        models.custom_model_max_out_editor.update(cx, |ed, cx| {
             ed.set_text(
                 cfg.max_output_tokens
                     .map_or_else(String::new, |n| n.to_string()),
@@ -1484,29 +1943,55 @@ impl SettingsModal {
 
     fn clear_custom_model_form(&mut self, cx: &mut Context<Self>) {
         self.editing_custom_model_id = None;
-        self.custom_model_id_editor.update(cx, TextEditor::clear);
-        self.custom_model_provider_editor
-            .update(cx, TextEditor::clear);
+        if let Some(models) = &self.models_editors {
+            models.custom_model_id_editor.update(cx, TextEditor::clear);
+            models
+                .custom_model_provider_editor
+                .update(cx, TextEditor::clear);
+            models
+                .custom_model_base_url_editor
+                .update(cx, TextEditor::clear);
+            models
+                .custom_model_context_editor
+                .update(cx, TextEditor::clear);
+            models
+                .custom_model_max_out_editor
+                .update(cx, TextEditor::clear);
+        }
         self.custom_model_protocol = None;
-        self.custom_model_base_url_editor
-            .update(cx, TextEditor::clear);
-        self.custom_model_context_editor
-            .update(cx, TextEditor::clear);
-        self.custom_model_max_out_editor
-            .update(cx, TextEditor::clear);
         self.custom_model_thinking = false;
         self.custom_model_preserve_reasoning = false;
         cx.notify();
     }
 
     fn save_custom_model(&mut self, cx: &mut Context<Self>) {
+        self.ensure_models_editors(cx);
+        let Some(models) = &self.models_editors else {
+            return;
+        };
         let draft = CustomModelDraft {
-            model_id: self.custom_model_id_editor.read(cx).text().to_owned(),
-            provider: self.custom_model_provider_editor.read(cx).text().to_owned(),
+            model_id: models.custom_model_id_editor.read(cx).text().to_owned(),
+            provider: models
+                .custom_model_provider_editor
+                .read(cx)
+                .text()
+                .to_owned(),
             protocol: self.custom_model_protocol,
-            base_url: self.custom_model_base_url_editor.read(cx).text().to_owned(),
-            context_window: self.custom_model_context_editor.read(cx).text().to_owned(),
-            max_output_tokens: self.custom_model_max_out_editor.read(cx).text().to_owned(),
+            base_url: models
+                .custom_model_base_url_editor
+                .read(cx)
+                .text()
+                .to_owned(),
+            context_window: models
+                .custom_model_context_editor
+                .read(cx)
+                .text()
+                .to_owned(),
+            max_output_tokens: models
+                .custom_model_max_out_editor
+                .read(cx)
+                .text()
+                .to_owned(),
             supports_thinking: self.custom_model_thinking,
             preserve_reasoning_content: self.custom_model_preserve_reasoning,
         };
@@ -1565,9 +2050,16 @@ impl SettingsModal {
     }
 
     fn current_approval_policy_draft(&self, cx: &App) -> ApprovalPolicyDraft {
+        let timeout_secs = self.approver_editors.as_ref().map_or_else(
+            || {
+                self.config_snapshot(cx)
+                    .map_or_else(|| "15".to_owned(), |s| s.approval.timeout_secs.to_string())
+            },
+            |ed| ed.timeout_editor.read(cx).text().to_owned(),
+        );
         ApprovalPolicyDraft {
             active_provider: self.approver_active.clone(),
-            timeout_secs: self.approver_timeout_editor.read(cx).text().to_owned(),
+            timeout_secs,
             on_timeout: self.approver_on_timeout,
             on_error: self.approver_on_error,
             on_escalate: self.approver_on_escalate,
@@ -1627,19 +2119,21 @@ impl SettingsModal {
     }
 
     fn current_approver_profile_form(&self, cx: &App) -> ApproverProfileForm {
+        let Some(ed) = &self.approver_editors else {
+            return ApproverProfileForm {
+                kind: self.approver_form_kind,
+                ..ApproverProfileForm::default()
+            };
+        };
         ApproverProfileForm {
             kind: self.approver_form_kind,
-            name: self.approver_name_editor.read(cx).text().to_owned(),
-            command: self.approver_command_editor.read(cx).text().to_owned(),
-            args: self.approver_args_editor.read(cx).text().to_owned(),
-            pass_env: self.approver_pass_env_editor.read(cx).text().to_owned(),
-            instructions_file: self.approver_instructions_editor.read(cx).text().to_owned(),
-            provider: self
-                .approver_agent_provider_editor
-                .read(cx)
-                .text()
-                .to_owned(),
-            model: self.approver_agent_model_editor.read(cx).text().to_owned(),
+            name: ed.name_editor.read(cx).text().to_owned(),
+            command: ed.command_editor.read(cx).text().to_owned(),
+            args: ed.args_editor.read(cx).text().to_owned(),
+            pass_env: ed.pass_env_editor.read(cx).text().to_owned(),
+            instructions_file: ed.instructions_editor.read(cx).text().to_owned(),
+            provider: ed.agent_provider_editor.read(cx).text().to_owned(),
+            model: ed.agent_model_editor.read(cx).text().to_owned(),
         }
     }
 
@@ -1647,6 +2141,7 @@ impl SettingsModal {
         if self.approver_testing {
             return;
         }
+        self.ensure_approver_editors(cx);
         let form = self.current_approver_profile_form(cx);
         match build_approver_profile_draft(&form) {
             Ok(ApproverProfileDraft::Cli {
@@ -1685,6 +2180,7 @@ impl SettingsModal {
     }
 
     fn save_approver_profile(&mut self, cx: &mut Context<Self>) {
+        self.ensure_approver_editors(cx);
         let form = self.current_approver_profile_form(cx);
         let draft = match build_approver_profile_draft(&form) {
             Ok(d) => d,
@@ -1720,27 +2216,28 @@ impl SettingsModal {
     }
 
     fn clear_approver_profile_form(&mut self, cx: &mut Context<Self>) {
-        self.approver_name_editor.update(cx, TextEditor::clear);
-        self.approver_command_editor.update(cx, TextEditor::clear);
-        self.approver_args_editor.update(cx, TextEditor::clear);
-        self.approver_pass_env_editor.update(cx, TextEditor::clear);
-        self.approver_instructions_editor
-            .update(cx, TextEditor::clear);
-        self.approver_agent_provider_editor
-            .update(cx, TextEditor::clear);
-        self.approver_agent_model_editor
-            .update(cx, TextEditor::clear);
+        if let Some(ed) = &self.approver_editors {
+            ed.name_editor.update(cx, TextEditor::clear);
+            ed.command_editor.update(cx, TextEditor::clear);
+            ed.args_editor.update(cx, TextEditor::clear);
+            ed.pass_env_editor.update(cx, TextEditor::clear);
+            ed.instructions_editor.update(cx, TextEditor::clear);
+            ed.agent_provider_editor.update(cx, TextEditor::clear);
+            ed.agent_model_editor.update(cx, TextEditor::clear);
+        }
     }
 
     // --- Section 4: Sandbox actions ---
 
     fn toggle_git_write(&mut self, allow: bool, cx: &mut Context<Self>) {
         self.git_write_enabled = allow;
+        self.sandbox_dirty = true;
         self.feedback = Some((
             if allow {
-                "Enabled session .git write access.".to_owned()
+                "Enabled session .git write access (Save Sandbox Defaults to persist).".to_owned()
             } else {
-                "Set .git directory back to read-only.".to_owned()
+                "Set .git directory back to read-only (Save Sandbox Defaults to persist)."
+                    .to_owned()
             },
             false,
         ));
@@ -1754,7 +2251,11 @@ impl SettingsModal {
     }
 
     fn add_writable_path(&mut self, cx: &mut Context<Self>) {
-        let raw = self.writable_path_editor.read(cx).text().trim().to_owned();
+        self.ensure_sandbox_editors(cx);
+        let Some(sb) = &self.sandbox_editors else {
+            return;
+        };
+        let raw = sb.writable_path_editor.read(cx).text().trim().to_owned();
         if raw.is_empty() {
             self.feedback = Some(("Enter a directory path to allow writes.".to_owned(), true));
             cx.notify();
@@ -1763,8 +2264,12 @@ impl SettingsModal {
         if !self.session_writable_paths.contains(&raw) {
             self.session_writable_paths.push(raw.clone());
         }
-        self.writable_path_editor.update(cx, TextEditor::clear);
-        self.feedback = Some((format!("Added writable path '{raw}'."), false));
+        sb.writable_path_editor.update(cx, TextEditor::clear);
+        self.sandbox_dirty = true;
+        self.feedback = Some((
+            format!("Added writable path '{raw}' for this session (Save Defaults to persist)."),
+            false,
+        ));
         self.send_settings_command(
             UiCommand::UpdateSandboxPolicy {
                 update: SandboxPolicyUpdate::AllowWrite(PathBuf::from(raw)),
@@ -1777,13 +2282,21 @@ impl SettingsModal {
     fn remove_writable_path(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.session_writable_paths.len() {
             self.session_writable_paths.remove(idx);
-            self.feedback = Some(("Removed path (Save Defaults to persist).".to_owned(), false));
+            self.sandbox_dirty = true;
+            self.feedback = Some((
+                "Removed path from defaults (Save Sandbox Defaults to persist).".to_owned(),
+                false,
+            ));
             cx.notify();
         }
     }
 
     fn add_read_path(&mut self, cx: &mut Context<Self>) {
-        let raw = self.read_path_editor.read(cx).text().trim().to_owned();
+        self.ensure_sandbox_editors(cx);
+        let Some(sb) = &self.sandbox_editors else {
+            return;
+        };
+        let raw = sb.read_path_editor.read(cx).text().trim().to_owned();
         if raw.is_empty() {
             self.feedback = Some(("Enter a path to allow read access.".to_owned(), true));
             cx.notify();
@@ -1792,8 +2305,12 @@ impl SettingsModal {
         if !self.session_read_paths.contains(&raw) {
             self.session_read_paths.push(raw.clone());
         }
-        self.read_path_editor.update(cx, TextEditor::clear);
-        self.feedback = Some((format!("Added read-exempt path '{raw}'."), false));
+        sb.read_path_editor.update(cx, TextEditor::clear);
+        self.sandbox_dirty = true;
+        self.feedback = Some((
+            format!("Added read-exempt path '{raw}' for this session (Save Defaults to persist)."),
+            false,
+        ));
         self.send_settings_command(
             UiCommand::UpdateSandboxPolicy {
                 update: SandboxPolicyUpdate::AllowRead(PathBuf::from(raw)),
@@ -1806,13 +2323,21 @@ impl SettingsModal {
     fn remove_read_path(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.session_read_paths.len() {
             self.session_read_paths.remove(idx);
-            self.feedback = Some(("Removed path (Save Defaults to persist).".to_owned(), false));
+            self.sandbox_dirty = true;
+            self.feedback = Some((
+                "Removed path from defaults (Save Sandbox Defaults to persist).".to_owned(),
+                false,
+            ));
             cx.notify();
         }
     }
 
     fn add_unix_socket(&mut self, cx: &mut Context<Self>) {
-        let raw = self.socket_path_editor.read(cx).text().trim().to_owned();
+        self.ensure_sandbox_editors(cx);
+        let Some(sb) = &self.sandbox_editors else {
+            return;
+        };
+        let raw = sb.socket_path_editor.read(cx).text().trim().to_owned();
         if raw.is_empty() {
             self.feedback = Some(("Enter a Unix socket path to allow.".to_owned(), true));
             cx.notify();
@@ -1821,8 +2346,12 @@ impl SettingsModal {
         if !self.session_sockets.contains(&raw) {
             self.session_sockets.push(raw.clone());
         }
-        self.socket_path_editor.update(cx, TextEditor::clear);
-        self.feedback = Some((format!("Allowed Unix socket '{raw}'."), false));
+        sb.socket_path_editor.update(cx, TextEditor::clear);
+        self.sandbox_dirty = true;
+        self.feedback = Some((
+            format!("Allowed Unix socket '{raw}' for this session (Save Defaults to persist)."),
+            false,
+        ));
         self.send_settings_command(
             UiCommand::UpdateSandboxPolicy {
                 update: SandboxPolicyUpdate::AllowSocket(PathBuf::from(raw)),
@@ -1835,8 +2364,9 @@ impl SettingsModal {
     fn remove_unix_socket(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.session_sockets.len() {
             self.session_sockets.remove(idx);
+            self.sandbox_dirty = true;
             self.feedback = Some((
-                "Removed socket (Save Defaults to persist).".to_owned(),
+                "Removed socket from defaults (Save Sandbox Defaults to persist).".to_owned(),
                 false,
             ));
             cx.notify();
@@ -1848,6 +2378,7 @@ impl SettingsModal {
         self.session_writable_paths.clear();
         self.session_read_paths.clear();
         self.session_sockets.clear();
+        self.sandbox_dirty = false;
         self.hydrated_sandbox_key = None;
         self.feedback = Some(("Reset session sandbox overrides.".to_owned(), false));
         self.send_settings_command(
@@ -1872,6 +2403,8 @@ impl SettingsModal {
                 allow_unix_sockets: self.session_sockets.clone(),
             },
         );
+        self.sandbox_dirty = false;
+        self.hydrated_sandbox_key = None;
         self.feedback = Some(("Saved sandbox defaults to config.toml.".to_owned(), false));
         self.send_settings_command(
             UiCommand::SaveRuntimePreferences {
@@ -1888,7 +2421,11 @@ impl SettingsModal {
     // --- Section 5: Permissions actions ---
 
     fn add_permission_rule(&mut self, cx: &mut Context<Self>) {
-        let pattern = self.rule_pattern_editor.read(cx).text().to_owned();
+        self.ensure_permissions_editors(cx);
+        let Some(perms) = &self.permissions_editors else {
+            return;
+        };
+        let pattern = perms.rule_pattern_editor.read(cx).text().to_owned();
         match build_permission_rule(
             self.rule_action,
             self.rule_hard_deny,
@@ -1897,7 +2434,7 @@ impl SettingsModal {
         ) {
             Ok(rule) => {
                 let id = rule.id.clone();
-                self.rule_pattern_editor.update(cx, TextEditor::clear);
+                perms.rule_pattern_editor.update(cx, TextEditor::clear);
                 self.feedback = Some((format!("Added rule '{id}'."), false));
                 self.send_settings_command(UiCommand::AddPermissionRule { rule }, cx);
                 cx.notify();
@@ -1922,9 +2459,13 @@ impl SettingsModal {
     }
 
     fn remove_permission_rule_from_input(&mut self, cx: &mut Context<Self>) {
-        let selector = self.remove_selector_editor.read(cx).text().to_owned();
+        self.ensure_permissions_editors(cx);
+        let Some(perms) = &self.permissions_editors else {
+            return;
+        };
+        let selector = perms.remove_selector_editor.read(cx).text().to_owned();
         if !selector.trim().is_empty() {
-            self.remove_selector_editor.update(cx, TextEditor::clear);
+            perms.remove_selector_editor.update(cx, TextEditor::clear);
         }
         self.remove_permission_rule(&selector, cx);
     }
@@ -1962,32 +2503,24 @@ impl SettingsModal {
     // --- Section 6: Skills & Runtime actions ---
 
     fn save_runtime_preferences(&mut self, cx: &mut Context<Self>) {
+        self.ensure_runtime_editors(cx);
+        let Some(runtime) = &self.runtime_editors else {
+            return;
+        };
         let draft = RuntimePreferencesDraft {
             load_skills: self.runtime_load_skills,
             load_project_memory: self.runtime_load_project_memory,
             strict_read_before_edit: self.runtime_strict_read_before_edit,
             synthesize_on_max_steps: self.runtime_synthesize_on_max_steps,
-            max_tokens: self.runtime_max_tokens_editor.read(cx).text().to_owned(),
-            max_turn_steps: self
-                .runtime_max_turn_steps_editor
+            max_tokens: runtime.max_tokens_editor.read(cx).text().to_owned(),
+            max_turn_steps: runtime.max_turn_steps_editor.read(cx).text().to_owned(),
+            max_subagent_steps: runtime.max_subagent_steps_editor.read(cx).text().to_owned(),
+            max_provider_retries: runtime
+                .max_provider_retries_editor
                 .read(cx)
                 .text()
                 .to_owned(),
-            max_subagent_steps: self
-                .runtime_max_subagent_steps_editor
-                .read(cx)
-                .text()
-                .to_owned(),
-            max_provider_retries: self
-                .runtime_max_provider_retries_editor
-                .read(cx)
-                .text()
-                .to_owned(),
-            subagent_timeout_secs: self
-                .runtime_subagent_timeout_editor
-                .read(cx)
-                .text()
-                .to_owned(),
+            subagent_timeout_secs: runtime.subagent_timeout_editor.read(cx).text().to_owned(),
             resume: self.runtime_resume,
         };
         match build_runtime_preferences_patch(&draft) {
@@ -2095,12 +2628,18 @@ impl SettingsModal {
             }
             let active = self.active_section == section;
             let show_attention = section == SettingsSection::Models && !provider_ready;
-            let (bg, text_color, weight) = if active {
-                (theme.accent_subtle, theme.accent, FontWeight::SEMIBOLD)
+            let (bg, text_color, icon_color, weight) = if active {
+                (
+                    theme.accent_subtle,
+                    theme.accent,
+                    theme.accent,
+                    FontWeight::SEMIBOLD,
+                )
             } else {
                 (
                     theme.bg_canvas.opacity(0.0),
                     theme.text_secondary,
+                    theme.text_muted,
                     FontWeight::MEDIUM,
                 )
             };
@@ -2125,7 +2664,13 @@ impl SettingsModal {
                     .font_weight(weight)
                     .text_color(text_color)
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.bg_surface_hover).text_color(theme.text_primary))
+                    .hover(|s| {
+                        if active {
+                            s.bg(theme.accent_subtle).text_color(theme.accent)
+                        } else {
+                            s.bg(theme.bg_surface_hover).text_color(theme.text_primary)
+                        }
+                    })
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.select_section(section, cx);
                     }))
@@ -2135,13 +2680,7 @@ impl SettingsModal {
                             .items_center()
                             .gap(MedalTheme::space_2())
                             .min_w_0()
-                            .child(
-                                div()
-                                    .w(px(14.0))
-                                    .flex_shrink_0()
-                                    .text_size(MedalTheme::text_xs())
-                                    .child(section_rail_glyph(section)),
-                            )
+                            .child(icons::icon_sm(section_rail_icon(section), icon_color))
                             .child(div().truncate().child(section_rail_label(section))),
                     )
                     .when(show_attention, |el| {
@@ -2155,6 +2694,7 @@ impl SettingsModal {
 
     // --- Section 1: Appearance ---
 
+    #[allow(clippy::too_many_lines)]
     fn render_appearance_section(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
         let prefs = &self.app_state.read(cx).preferences;
         let current_pref = prefs.theme;
@@ -2167,6 +2707,11 @@ impl SettingsModal {
             (ThemePreference::Light, "Porcelain"),
         ] {
             let selected = current_pref == pref;
+            let icon_color = if selected {
+                theme.accent
+            } else {
+                theme.text_secondary
+            };
             theme_cards = theme_cards.child(
                 div()
                     .id(SharedString::from(format!(
@@ -2191,7 +2736,14 @@ impl SettingsModal {
                         theme.border_subtle
                     })
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.bg_surface_hover))
+                    .hover(|s| {
+                        if selected {
+                            s.bg(theme.accent_subtle).border_color(theme.accent)
+                        } else {
+                            s.bg(theme.bg_surface_hover)
+                                .border_color(theme.border_strong)
+                        }
+                    })
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.feedback = Some((format!("Theme set to {}.", pref.label()), false));
                         cx.emit(SettingsModalEvent::SetThemePreference(pref));
@@ -2202,16 +2754,24 @@ impl SettingsModal {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(MedalTheme::space_1())
                             .child(
                                 div()
-                                    .text_size(MedalTheme::text_sm())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if selected {
-                                        theme.accent
-                                    } else {
-                                        theme.text_primary
-                                    })
-                                    .child(pref.label()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icons::icon_sm(theme_preference_icon(pref), icon_color))
+                                    .child(
+                                        div()
+                                            .text_size(MedalTheme::text_sm())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if selected {
+                                                theme.accent
+                                            } else {
+                                                theme.text_primary
+                                            })
+                                            .child(pref.label()),
+                                    ),
                             )
                             .when(selected, |el| {
                                 el.child(chrome::badge("Active", BadgeTone::Accent, theme))
@@ -2235,8 +2795,18 @@ impl SettingsModal {
                     .child(card_heading("Theme", theme))
                     .child(theme_cards),
             )
-            .child(group_card(theme).child(toggle_row(
+            .child(group_card(theme).child(toggle_row_with_icon(
                 "settings-notifications-toggle",
+                if notifications_enabled {
+                    IconName::Bell
+                } else {
+                    IconName::BellOff
+                },
+                if notifications_enabled {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                },
                 "Desktop Notifications",
                 "Alert when approvals, questions, or turns finish in background.",
                 notifications_enabled,
@@ -2263,6 +2833,9 @@ impl SettingsModal {
 
     #[allow(clippy::too_many_lines)]
     fn render_models_section(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(models_ed) = &self.models_editors else {
+            return div();
+        };
         let catalog_count = self
             .config_snapshot(cx)
             .map(|snap| snap.catalog_model_count)
@@ -2356,12 +2929,12 @@ impl SettingsModal {
                     .gap(MedalTheme::space_2())
                     .child(div().flex_1().min_w_0().child(labeled_field(
                         "Default Provider",
-                        self.default_provider_editor.clone(),
+                        models_ed.default_provider_editor.clone(),
                         theme,
                     )))
                     .child(div().flex_1().min_w_0().child(labeled_field(
                         "Default Model",
-                        self.default_model_editor.clone(),
+                        models_ed.default_model_editor.clone(),
                         theme,
                     ))),
             )
@@ -2626,12 +3199,12 @@ impl SettingsModal {
                     .gap(MedalTheme::space_2())
                     .child(div().flex_1().min_w_0().child(labeled_field(
                         "Model ID",
-                        self.custom_model_id_editor.clone(),
+                        models_ed.custom_model_id_editor.clone(),
                         theme,
                     )))
                     .child(div().flex_1().min_w_0().child(labeled_field(
                         "Provider",
-                        self.custom_model_provider_editor.clone(),
+                        models_ed.custom_model_provider_editor.clone(),
                         theme,
                     ))),
             )
@@ -2645,7 +3218,7 @@ impl SettingsModal {
             )
             .child(labeled_field(
                 "Base URL",
-                self.custom_model_base_url_editor.clone(),
+                models_ed.custom_model_base_url_editor.clone(),
                 theme,
             ))
             .child(
@@ -2655,12 +3228,12 @@ impl SettingsModal {
                     .gap(MedalTheme::space_2())
                     .child(div().flex_1().min_w_0().child(labeled_field(
                         "Context Window",
-                        self.custom_model_context_editor.clone(),
+                        models_ed.custom_model_context_editor.clone(),
                         theme,
                     )))
                     .child(div().flex_1().min_w_0().child(labeled_field(
                         "Max Output Tokens",
-                        self.custom_model_max_out_editor.clone(),
+                        models_ed.custom_model_max_out_editor.clone(),
                         theme,
                     ))),
             )
@@ -2758,7 +3331,7 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap(MedalTheme::space_3())
-            .child(self.auth_panel.clone())
+            .child(models_ed.auth_panel.clone())
             .child(defaults_card)
             .child(custom_models_card)
     }
@@ -2767,6 +3340,9 @@ impl SettingsModal {
 
     #[allow(clippy::too_many_lines)]
     fn render_approver_section(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(approver_ed) = &self.approver_editors else {
+            return div();
+        };
         let approval = self.current_approval_config(cx);
         let session_model = &self.session.read(cx).model;
         let sandbox_enabled = session_model.sandbox_enabled;
@@ -2839,7 +3415,7 @@ impl SettingsModal {
                     .gap(MedalTheme::space_3())
                     .child(div().w(px(140.0)).child(labeled_field(
                         "Timeout (1-300s)",
-                        self.approver_timeout_editor.clone(),
+                        approver_ed.timeout_editor.clone(),
                         theme,
                     )))
                     .child(div().flex_1()),
@@ -3105,7 +3681,7 @@ impl SettingsModal {
             )
             .child(labeled_field(
                 "Profile Name",
-                self.approver_name_editor.clone(),
+                approver_ed.name_editor.clone(),
                 theme,
             ));
 
@@ -3114,12 +3690,12 @@ impl SettingsModal {
                 add_card = add_card
                     .child(labeled_field(
                         "Command",
-                        self.approver_command_editor.clone(),
+                        approver_ed.command_editor.clone(),
                         theme,
                     ))
                     .child(labeled_field(
                         "Args",
-                        self.approver_args_editor.clone(),
+                        approver_ed.args_editor.clone(),
                         theme,
                     ))
                     .child(
@@ -3129,12 +3705,12 @@ impl SettingsModal {
                             .gap(MedalTheme::space_2())
                             .child(div().flex_1().min_w_0().child(labeled_field(
                                 "Pass Env",
-                                self.approver_pass_env_editor.clone(),
+                                approver_ed.pass_env_editor.clone(),
                                 theme,
                             )))
                             .child(div().flex_1().min_w_0().child(labeled_field(
                                 "Instructions File",
-                                self.approver_instructions_editor.clone(),
+                                approver_ed.instructions_editor.clone(),
                                 theme,
                             ))),
                     );
@@ -3148,18 +3724,18 @@ impl SettingsModal {
                             .gap(MedalTheme::space_2())
                             .child(div().flex_1().min_w_0().child(labeled_field(
                                 "Provider",
-                                self.approver_agent_provider_editor.clone(),
+                                approver_ed.agent_provider_editor.clone(),
                                 theme,
                             )))
                             .child(div().flex_1().min_w_0().child(labeled_field(
                                 "Model",
-                                self.approver_agent_model_editor.clone(),
+                                approver_ed.agent_model_editor.clone(),
                                 theme,
                             ))),
                     )
                     .child(labeled_field(
                         "Instructions File",
-                        self.approver_instructions_editor.clone(),
+                        approver_ed.instructions_editor.clone(),
                         theme,
                     ));
             }
@@ -3167,7 +3743,7 @@ impl SettingsModal {
                 add_card = add_card
                     .child(labeled_field(
                         "Command (Absolute Path)",
-                        self.approver_command_editor.clone(),
+                        approver_ed.command_editor.clone(),
                         theme,
                     ))
                     .child(
@@ -3177,12 +3753,12 @@ impl SettingsModal {
                             .gap(MedalTheme::space_2())
                             .child(div().flex_1().min_w_0().child(labeled_field(
                                 "Args",
-                                self.approver_args_editor.clone(),
+                                approver_ed.args_editor.clone(),
                                 theme,
                             )))
                             .child(div().flex_1().min_w_0().child(labeled_field(
                                 "Pass Env",
-                                self.approver_pass_env_editor.clone(),
+                                approver_ed.pass_env_editor.clone(),
                                 theme,
                             ))),
                     );
@@ -3242,18 +3818,33 @@ impl SettingsModal {
 
     #[allow(clippy::too_many_lines)]
     fn render_sandbox_section(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(sandbox_ed) = &self.sandbox_editors else {
+            return div();
+        };
         let sandbox_enabled = self.config_snapshot(cx).map_or_else(
             || self.session.read(cx).model.sandbox_enabled,
             |s| s.sandbox_enabled,
         );
         let read_only = self.config_snapshot(cx).is_some_and(|s| s.read_only);
 
-        let status_badge = if !sandbox_enabled {
-            chrome::badge("Disabled", BadgeTone::Danger, theme)
+        let (status_badge, shield_icon, shield_color) = if !sandbox_enabled {
+            (
+                chrome::badge("Disabled", BadgeTone::Danger, theme),
+                IconName::ShieldAlert,
+                theme.danger,
+            )
         } else if read_only {
-            chrome::badge("Read-Only", BadgeTone::Warning, theme)
+            (
+                chrome::badge("Read-Only", BadgeTone::Warning, theme),
+                IconName::ShieldAlert,
+                theme.warning,
+            )
         } else {
-            chrome::badge("Active", BadgeTone::Success, theme)
+            (
+                chrome::badge("Active", BadgeTone::Success, theme),
+                IconName::ShieldCheck,
+                theme.success,
+            )
         };
 
         div()
@@ -3261,48 +3852,67 @@ impl SettingsModal {
             .flex_col()
             .gap(MedalTheme::space_3())
             .child(
-                group_card(theme).child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(MedalTheme::space_2())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(MedalTheme::space_2())
-                                .child(card_heading("OS Process Sandbox", theme))
-                                .child(status_badge),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(MedalTheme::space_2())
-                                .child(
-                                    chrome::button(
-                                        "sandbox-reset-btn",
-                                        "Reset Session",
-                                        ButtonVariant::Secondary,
-                                        ButtonSize::Sm,
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _ev, _window, cx| {
-                                            this.reset_sandbox_policy(cx);
-                                        },
-                                    )),
-                                ),
-                        ),
-                ),
+                group_card(theme)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(MedalTheme::space_2())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(MedalTheme::space_2())
+                                    .child(icons::icon_sm(shield_icon, shield_color))
+                                    .child(card_heading("OS Process Sandbox", theme))
+                                    .child(status_badge)
+                                    .when(self.sandbox_dirty, |el| {
+                                        el.child(chrome::badge(
+                                            "Unsaved defaults",
+                                            BadgeTone::Warning,
+                                            theme,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(MedalTheme::space_2())
+                                    .child(
+                                        chrome::button(
+                                            "sandbox-reset-btn",
+                                            "Reset Session",
+                                            ButtonVariant::Secondary,
+                                            ButtonSize::Sm,
+                                            theme,
+                                        )
+                                        .on_click(cx.listener(
+                                            |this, _ev, _window, cx| {
+                                                this.reset_sandbox_policy(cx);
+                                            },
+                                        )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(MedalTheme::text_xs())
+                            .text_color(theme.text_muted)
+                            .child(
+                                "Session overrides (.git write and added paths) apply immediately; \
+                                 click Save Sandbox Defaults to persist all toggles and path edits.",
+                            ),
+                    ),
             )
             .child(
                 group_card(theme)
                     .child(toggle_row(
                         "sandbox-git-write-toggle",
                         ".git Write Access",
-                        ".git/hooks and .git/config remain protected.",
+                        "Applies live to this session; .git/hooks and .git/config stay protected.",
                         self.git_write_enabled,
                         theme,
                         cx.listener(|this, _ev, _window, cx| {
@@ -3313,11 +3923,17 @@ impl SettingsModal {
                     .child(toggle_row(
                         "sandbox-dev-caches-toggle",
                         "Include Dev Caches",
-                        "Allow writes to existing Cargo, npm, Go, and XDG caches.",
+                        "Allow writes to existing Cargo, npm, Go, and XDG caches (saved default).",
                         self.include_dev_caches,
                         theme,
                         cx.listener(|this, _ev, _window, cx| {
                             this.include_dev_caches = !this.include_dev_caches;
+                            this.sandbox_dirty = true;
+                            this.feedback = Some((
+                                "Updated dev cache default (Save Sandbox Defaults to persist)."
+                                    .to_owned(),
+                                false,
+                            ));
                             cx.notify();
                         }),
                     ))
@@ -3325,11 +3941,17 @@ impl SettingsModal {
                     .child(toggle_row(
                         "sandbox-scrub-secrets-toggle",
                         "Scrub Secret Env Vars",
-                        "Strip API keys and cloud tokens from child processes.",
+                        "Strip API keys and cloud tokens from child processes (saved default).",
                         self.scrub_secrets,
                         theme,
                         cx.listener(|this, _ev, _window, cx| {
                             this.scrub_secrets = !this.scrub_secrets;
+                            this.sandbox_dirty = true;
+                            this.feedback = Some((
+                                "Updated secret scrubbing default (Save Sandbox Defaults to persist)."
+                                    .to_owned(),
+                                false,
+                            ));
                             cx.notify();
                         }),
                     )),
@@ -3340,7 +3962,7 @@ impl SettingsModal {
                         "Extra Writable Paths",
                         "sandbox-add-write-btn",
                         "sandbox-rm-write",
-                        self.writable_path_editor.clone(),
+                        sandbox_ed.writable_path_editor.clone(),
                         &self.session_writable_paths,
                         BadgeTone::Accent,
                         theme,
@@ -3353,7 +3975,7 @@ impl SettingsModal {
                         "Allow Read Paths",
                         "sandbox-add-read-btn",
                         "sandbox-rm-read",
-                        self.read_path_editor.clone(),
+                        sandbox_ed.read_path_editor.clone(),
                         &self.session_read_paths,
                         BadgeTone::Info,
                         theme,
@@ -3366,7 +3988,7 @@ impl SettingsModal {
                         "Allowed Unix Sockets",
                         "sandbox-add-socket-btn",
                         "sandbox-rm-socket",
-                        self.socket_path_editor.clone(),
+                        sandbox_ed.socket_path_editor.clone(),
                         &self.session_sockets,
                         BadgeTone::Warning,
                         theme,
@@ -3414,13 +4036,19 @@ impl SettingsModal {
             );
 
         if !paths.is_empty() {
-            let mut chips = div().flex().flex_wrap().gap(MedalTheme::space_1());
+            let mut chips = div()
+                .flex()
+                .flex_wrap()
+                .gap(MedalTheme::space_1())
+                .min_w_0();
             for (idx, path) in paths.iter().enumerate() {
                 chips = chips.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(5.0))
+                        .min_w_0()
+                        .max_w(px(360.0))
                         .pl(px(8.0))
                         .pr(px(4.0))
                         .py(px(2.0))
@@ -3431,26 +4059,29 @@ impl SettingsModal {
                         .child(chrome::status_dot(tone, theme))
                         .child(
                             div()
+                                .min_w_0()
+                                .flex_1()
                                 .font_family(MedalTheme::mono_font())
                                 .text_size(MedalTheme::text_xs())
                                 .text_color(theme.text_secondary)
+                                .truncate()
                                 .child(path.clone()),
                         )
                         .child(
                             div()
                                 .id((remove_id_prefix, idx))
-                                .px(px(4.0))
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .size(px(16.0))
                                 .rounded_full()
-                                .text_size(MedalTheme::text_xs())
-                                .text_color(theme.text_muted)
                                 .cursor_pointer()
-                                .hover(|s| {
-                                    s.bg(theme.bg_surface_hover).text_color(theme.text_primary)
-                                })
+                                .hover(|s| s.bg(theme.bg_surface_hover))
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     on_remove(this, idx, cx);
                                 }))
-                                .child("×"),
+                                .child(icons::icon_xs(IconName::X, theme.text_muted)),
                         ),
                 );
             }
@@ -3464,6 +4095,9 @@ impl SettingsModal {
 
     #[allow(clippy::too_many_lines)]
     fn render_permissions_section(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(perms_ed) = &self.permissions_editors else {
+            return div();
+        };
         let rules: Vec<PolicyRule> = self.permission_rules(cx).to_vec();
         let (has_project_cfg, trust_project) =
             self.config_snapshot(cx).map_or((false, false), |s| {
@@ -3619,7 +4253,7 @@ impl SettingsModal {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(self.rule_pattern_editor.clone()),
+                                    .child(perms_ed.rule_pattern_editor.clone()),
                             )
                             .child(
                                 chrome::button(
@@ -3661,7 +4295,7 @@ impl SettingsModal {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(self.remove_selector_editor.clone()),
+                                    .child(perms_ed.remove_selector_editor.clone()),
                             )
                             .child(
                                 chrome::button(
@@ -3782,6 +4416,9 @@ impl SettingsModal {
 
     #[allow(clippy::too_many_lines)]
     fn render_runtime_section(&self, theme: &MedalTheme, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(runtime_ed) = &self.runtime_editors else {
+            return div();
+        };
         let (skills, memory_files): (Vec<SkillSummary>, Vec<MemoryFileSummary>) =
             self.config_snapshot(cx).map_or_else(
                 || (Vec::new(), Vec::new()),
@@ -4010,17 +4647,17 @@ impl SettingsModal {
                     .gap(MedalTheme::space_2())
                     .child(div().flex_1().min_w_0().child(labeled_field(
                         "Max Tokens",
-                        self.runtime_max_tokens_editor.clone(),
+                        runtime_ed.max_tokens_editor.clone(),
                         theme,
                     )))
                     .child(div().flex_1().min_w_0().child(labeled_field(
                         "Max Turn Steps",
-                        self.runtime_max_turn_steps_editor.clone(),
+                        runtime_ed.max_turn_steps_editor.clone(),
                         theme,
                     )))
                     .child(div().flex_1().min_w_0().child(labeled_field(
                         "Max Subagent Steps",
-                        self.runtime_max_subagent_steps_editor.clone(),
+                        runtime_ed.max_subagent_steps_editor.clone(),
                         theme,
                     ))),
             )
@@ -4031,12 +4668,12 @@ impl SettingsModal {
                     .gap(MedalTheme::space_2())
                     .child(div().flex_1().min_w_0().child(labeled_field(
                         "Max Provider Retries",
-                        self.runtime_max_provider_retries_editor.clone(),
+                        runtime_ed.max_provider_retries_editor.clone(),
                         theme,
                     )))
                     .child(div().flex_1().min_w_0().child(labeled_field(
                         "Subagent Timeout (s)",
-                        self.runtime_subagent_timeout_editor.clone(),
+                        runtime_ed.subagent_timeout_editor.clone(),
                         theme,
                     ))),
             );
@@ -4106,6 +4743,7 @@ impl Render for SettingsModal {
     #[allow(clippy::too_many_lines)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
+        self.ensure_section_editors(self.active_section, cx);
 
         let body = match self.active_section {
             SettingsSection::Appearance => self.render_appearance_section(&theme, cx),
@@ -4117,17 +4755,29 @@ impl Render for SettingsModal {
         };
 
         let footer_feedback = match &self.feedback {
-            Some((msg, is_error)) => div()
-                .flex_1()
-                .min_w_0()
-                .text_size(MedalTheme::text_xs())
-                .text_color(if *is_error {
-                    theme.danger
+            Some((msg, is_error)) => {
+                let (icon_name, color) = if *is_error {
+                    (IconName::AlertTriangle, theme.danger)
                 } else {
-                    theme.success
-                })
-                .truncate()
-                .child(msg.clone()),
+                    (IconName::CheckCircle, theme.success)
+                };
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icons::icon_xs(icon_name, color))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(MedalTheme::text_xs())
+                            .text_color(color)
+                            .truncate()
+                            .child(msg.clone()),
+                    )
+            }
             None => div().flex_1(),
         };
 
@@ -4165,15 +4815,25 @@ impl Render for SettingsModal {
                                     .py(MedalTheme::space_3())
                                     .child(
                                         div()
-                                            .text_size(MedalTheme::text_lg())
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_primary)
-                                            .child(section_heading(self.active_section)),
+                                            .flex()
+                                            .items_center()
+                                            .gap(MedalTheme::space_2())
+                                            .child(icons::icon_md(
+                                                section_rail_icon(self.active_section),
+                                                theme.text_secondary,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(MedalTheme::text_lg())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child(section_heading(self.active_section)),
+                                            ),
                                     )
                                     .child(
-                                        chrome::icon_button(
+                                        chrome::svg_icon_button(
                                             "settings-close-btn",
-                                            "×",
+                                            IconName::X,
                                             ButtonVariant::Ghost,
                                             &theme,
                                         )
@@ -4305,6 +4965,40 @@ fn toggle_row(
     theme: &MedalTheme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Div {
+    toggle_row_inner(id, None, title, caption, enabled, theme, on_click)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_row_with_icon(
+    id: &'static str,
+    icon: IconName,
+    icon_color: gpui::Hsla,
+    title: &'static str,
+    caption: &'static str,
+    enabled: bool,
+    theme: &MedalTheme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    toggle_row_inner(
+        id,
+        Some((icon, icon_color)),
+        title,
+        caption,
+        enabled,
+        theme,
+        on_click,
+    )
+}
+
+fn toggle_row_inner(
+    id: &'static str,
+    leading_icon: Option<(IconName, gpui::Hsla)>,
+    title: &'static str,
+    caption: &'static str,
+    enabled: bool,
+    theme: &MedalTheme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
     let hover = theme.bg_surface_hover;
     div().child(
         div()
@@ -4322,41 +5016,36 @@ fn toggle_row(
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .items_center()
+                    .gap(MedalTheme::space_2())
                     .min_w_0()
                     .flex_1()
+                    .when_some(leading_icon, |el, (icon, color)| {
+                        el.child(icons::icon_sm(icon, color))
+                    })
                     .child(
                         div()
-                            .text_size(MedalTheme::text_sm())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_primary)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(MedalTheme::text_xs())
-                            .text_color(theme.text_muted)
-                            .child(caption),
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_size(MedalTheme::text_sm())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text_primary)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(MedalTheme::text_xs())
+                                    .text_color(theme.text_muted)
+                                    .child(caption),
+                            ),
                     ),
             )
-            .child(
-                div()
-                    .w(px(34.))
-                    .h(px(20.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(if enabled {
-                        theme.accent
-                    } else {
-                        theme.text_muted
-                    })
-                    .p(px(3.))
-                    .flex()
-                    .items_center()
-                    .when(enabled, gpui::Styled::justify_end)
-                    .child(div().size(px(14.)).rounded_full().bg(gpui::white())),
-            ),
+            .child(chrome::toggle_switch_track(enabled, theme)),
     )
 }
 
@@ -4413,9 +5102,10 @@ fn render_approver_test_box(
     result: Option<&Result<String, String>>,
     theme: &MedalTheme,
 ) -> gpui::Div {
-    let (badge_label, tone, text_color, bg, border, body) = if testing {
+    let (badge_label, icon_name, tone, text_color, bg, border, body) = if testing {
         (
             "Testing",
+            IconName::Info,
             BadgeTone::Info,
             theme.info,
             theme.info_subtle,
@@ -4426,6 +5116,7 @@ fn render_approver_test_box(
         match result {
             Some(Ok(report)) => (
                 "Passed",
+                IconName::CheckCircle,
                 BadgeTone::Success,
                 theme.success,
                 theme.success_subtle,
@@ -4434,6 +5125,7 @@ fn render_approver_test_box(
             ),
             Some(Err(err)) => (
                 "Failed",
+                IconName::XCircle,
                 BadgeTone::Danger,
                 theme.danger,
                 theme.danger_subtle,
@@ -4442,6 +5134,7 @@ fn render_approver_test_box(
             ),
             None => (
                 "Idle",
+                IconName::Info,
                 BadgeTone::Neutral,
                 theme.text_muted,
                 theme.bg_canvas,
@@ -4466,6 +5159,7 @@ fn render_approver_test_box(
                 .flex()
                 .items_center()
                 .gap(MedalTheme::space_2())
+                .child(icons::icon_xs(icon_name, text_color))
                 .child(chrome::badge(badge_label, tone, theme))
                 .child(
                     div()
@@ -4876,9 +5570,12 @@ mod tests {
         });
         vcx.run_until_parked();
 
-        // Hydrated from ConfigSnapshot on open (fixing sandbox reset-on-reopen).
+        // Hydrated from ConfigSnapshot on open (fixing sandbox reset-on-reopen) while keeping
+        // section editors lazily unallocated on Appearance.
         modal.read_with(vcx, |m, cx| {
             assert_eq!(m.active_section(), SettingsSection::Appearance);
+            assert_eq!(m.initialized_editor_count(), 0);
+            assert!(m.auth_panel().is_none());
             assert!(m.git_write_enabled);
             assert!(!m.include_dev_caches);
             assert_eq!(m.session_writable_paths, vec!["/tmp/medal-out".to_owned()]);
@@ -4894,13 +5591,17 @@ mod tests {
             m.select_section(SettingsSection::Models, cx);
             m.save_default_settings(cx);
             m.sync_models_dev(cx);
-            m.custom_model_id_editor
+            let models = m.models_editors.as_ref().expect("models editors");
+            models
+                .custom_model_id_editor
                 .update(cx, |ed, cx| ed.set_text("my-llama", cx));
-            m.custom_model_provider_editor
+            models
+                .custom_model_provider_editor
                 .update(cx, |ed, cx| ed.set_text("ollama", cx));
-            m.custom_model_protocol = Some(WireProtocol::OllamaNative);
-            m.custom_model_context_editor
+            models
+                .custom_model_context_editor
                 .update(cx, |ed, cx| ed.set_text("65536", cx));
+            m.custom_model_protocol = Some(WireProtocol::OllamaNative);
             m.custom_model_thinking = true;
             m.save_custom_model(cx);
             m.remove_custom_model("local-qwen".to_owned(), cx);
@@ -4919,11 +5620,15 @@ mod tests {
         vcx.run_until_parked();
         modal.update(vcx, |m, cx| {
             m.approver_form_kind = ApproverKind::Cli;
-            m.approver_name_editor
+            let approver = m.approver_editors.as_ref().expect("approver editors");
+            approver
+                .name_editor
                 .update(cx, |ed, cx| ed.set_text("codex-check", cx));
-            m.approver_command_editor
+            approver
+                .command_editor
                 .update(cx, |ed, cx| ed.set_text("codex", cx));
-            m.approver_args_editor
+            approver
+                .args_editor
                 .update(cx, |ed, cx| ed.set_text("exec --sandbox read-only", cx));
             m.test_cli_approver_draft(cx);
             m.save_approver_profile(cx);
@@ -4935,7 +5640,9 @@ mod tests {
         modal.update(vcx, |m, cx| {
             m.select_section(SettingsSection::Sandbox, cx);
             m.toggle_git_write(false, cx);
-            m.writable_path_editor
+            let sandbox = m.sandbox_editors.as_ref().expect("sandbox editors");
+            sandbox
+                .writable_path_editor
                 .update(cx, |ed, cx| ed.set_text("/tmp/cache", cx));
             m.add_writable_path(cx);
             m.save_sandbox_defaults(cx);
@@ -4946,7 +5653,9 @@ mod tests {
         // Section 5: Permissions (add rule, remove rule, toggle project trust).
         modal.update(vcx, |m, cx| {
             m.select_section(SettingsSection::Permissions, cx);
-            m.rule_pattern_editor
+            let perms = m.permissions_editors.as_ref().expect("permissions editors");
+            perms
+                .rule_pattern_editor
                 .update(cx, |ed, cx| ed.set_text("write_file", cx));
             m.add_permission_rule(cx);
             m.remove_permission_rule("user-allow-fs-write-write_file", cx);
@@ -5070,7 +5779,13 @@ mod tests {
         // Pre-selected provider and models.dev sync result clear syncing state.
         modal.update(vcx, |m, cx| {
             assert_eq!(m.active_section(), SettingsSection::Models);
-            assert_eq!(m.auth_panel().read(cx).selected_preset(), "gemini");
+            assert_eq!(
+                m.auth_panel()
+                    .expect("models auth panel initialized")
+                    .read(cx)
+                    .selected_preset(),
+                "gemini"
+            );
             m.sync_models_dev(cx);
             assert!(m.models_syncing);
         });
@@ -5091,8 +5806,12 @@ mod tests {
                 .cloned()
                 .expect("sample custom model");
             m.load_custom_model_for_edit("local-qwen".to_owned(), &existing, cx);
-            assert_eq!(m.custom_model_id_editor.read(cx).text(), "local-qwen");
-            assert_eq!(m.custom_model_provider_editor.read(cx).text(), "ollama");
+            let models = m.models_editors.as_ref().expect("models editors");
+            assert_eq!(models.custom_model_id_editor.read(cx).text(), "local-qwen");
+            assert_eq!(
+                models.custom_model_provider_editor.read(cx).text(),
+                "ollama"
+            );
             assert_eq!(m.custom_model_protocol, Some(WireProtocol::OllamaNative));
             assert!(m.custom_model_thinking);
             assert!(m.custom_model_preserve_reasoning);
@@ -5129,5 +5848,242 @@ mod tests {
             modal.update(vcx, |m, cx| m.select_section(section, cx));
             vcx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    fn settings_modal_lazily_initializes_section_editors_and_hydrates_on_first_visit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::runtime::protocol::BridgeEvent;
+        use crate::state::types::{DesktopPreferences, TabId};
+
+        let app_state = cx.update(|cx| {
+            cx.set_global(MedalTheme::dark());
+            AppState::create(DesktopPreferences::default(), cx)
+        });
+        let session = cx.update(|cx| {
+            let s = SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/medal-lazy"), cx);
+            s.update(cx, |vm, cx| {
+                let _ = vm.apply_event(
+                    BridgeEvent::ConfigSnapshot(Box::new(sample_config_snapshot())),
+                    cx,
+                );
+            });
+            s
+        });
+
+        let app_clone = app_state.clone();
+        let session_clone = session.clone();
+        let (modal, vcx) =
+            cx.add_window_view(|_window, cx| SettingsModal::new(app_clone, session_clone, cx));
+        vcx.run_until_parked();
+
+        // Opening on Appearance creates 0 TextEditors and 0 AuthModal entities.
+        modal.read_with(vcx, |m, _| {
+            assert_eq!(m.active_section(), SettingsSection::Appearance);
+            assert_eq!(m.initialized_editor_count(), 0);
+            assert!(m.auth_panel().is_none());
+        });
+
+        // Visiting Runtime allocates only Runtime's 5 editors and hydrates from snapshot.
+        modal.update(vcx, |m, cx| m.select_section(SettingsSection::Runtime, cx));
+        vcx.run_until_parked();
+        modal.read_with(vcx, |m, cx| {
+            assert_eq!(m.initialized_editor_count(), 5);
+            assert!(m.auth_panel().is_none());
+            let rt = m.runtime_editors.as_ref().expect("runtime editors");
+            assert_eq!(rt.max_turn_steps_editor.read(cx).text(), "40");
+            assert_eq!(rt.max_provider_retries_editor.read(cx).text(), "4");
+            assert_eq!(rt.subagent_timeout_editor.read(cx).text(), "300");
+        });
+
+        // Visiting Approver adds 8 editors hydrated with snapshot timeout (45).
+        modal.update(vcx, |m, cx| m.select_section(SettingsSection::Approver, cx));
+        vcx.run_until_parked();
+        modal.read_with(vcx, |m, cx| {
+            assert_eq!(m.initialized_editor_count(), 13);
+            let ap = m.approver_editors.as_ref().expect("approver editors");
+            assert_eq!(ap.timeout_editor.read(cx).text(), "45");
+        });
+
+        // Visiting Models allocates Models' 7 editors + AuthModal hydrated with default model.
+        modal.update(vcx, |m, cx| m.select_section(SettingsSection::Models, cx));
+        vcx.run_until_parked();
+        modal.read_with(vcx, |m, cx| {
+            assert_eq!(m.initialized_editor_count(), 20);
+            assert!(m.auth_panel().is_some());
+            let md = m.models_editors.as_ref().expect("models editors");
+            assert_eq!(md.default_provider_editor.read(cx).text(), "anthropic");
+            assert_eq!(md.default_model_editor.read(cx).text(), "claude-sonnet-5-6");
+        });
+
+        // Visiting Sandbox and Permissions fills out the remaining 3 + 2 = 25 editors.
+        modal.update(vcx, |m, cx| m.select_section(SettingsSection::Sandbox, cx));
+        modal.update(vcx, |m, cx| {
+            m.select_section(SettingsSection::Permissions, cx);
+        });
+        vcx.run_until_parked();
+        modal.read_with(vcx, |m, _| {
+            assert_eq!(m.initialized_editor_count(), 25);
+        });
+    }
+
+    #[gpui::test]
+    fn settings_modal_gates_observers_against_streaming_and_unrelated_app_updates(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use medal_protocol::TurnId;
+
+        use crate::runtime::protocol::BridgeEvent;
+        use crate::state::types::{DesktopPreferences, TabId};
+
+        let app_state = cx.update(|cx| {
+            cx.set_global(MedalTheme::dark());
+            AppState::create(DesktopPreferences::default(), cx)
+        });
+        let session = cx.update(|cx| {
+            let s =
+                SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/medal-obs-gate"), cx);
+            s.update(cx, |vm, cx| {
+                let _ = vm.apply_event(
+                    BridgeEvent::ConfigSnapshot(Box::new(sample_config_snapshot())),
+                    cx,
+                );
+            });
+            s
+        });
+
+        let app_clone = app_state.clone();
+        let session_clone = session.clone();
+        let (modal, vcx) =
+            cx.add_window_view(|_window, cx| SettingsModal::new(app_clone, session_clone, cx));
+        vcx.run_until_parked();
+
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&notify_count);
+        let _sub = vcx.update(|_window, cx| {
+            cx.observe(&modal, move |_entity, _cx| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+
+        // Streaming deltas and unrelated AppState updates must produce 0 SettingsModal notifies.
+        let turn_id = TurnId::new();
+        for _ in 0..10 {
+            session.update(vcx, |vm, cx| {
+                let _ = vm.apply_event(
+                    BridgeEvent::StreamBatch {
+                        turn_id,
+                        text_delta: "chunk ".to_owned(),
+                        thinking_delta: String::new(),
+                    },
+                    cx,
+                );
+            });
+        }
+        app_state.update(vcx, |st, cx| {
+            st.set_window_focused(false, cx);
+            st.set_session_search("query".to_owned(), cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            notify_count.load(Ordering::SeqCst),
+            0,
+            "streaming deltas and unrelated AppState changes must not notify SettingsModal"
+        );
+
+        // Preference updates (prefs_rev) and ConfigSnapshot updates MUST notify SettingsModal.
+        app_state.update(vcx, |st, cx| {
+            st.set_notifications_enabled(false, cx);
+        });
+        vcx.run_until_parked();
+        let after_pref = notify_count.load(Ordering::SeqCst);
+        assert!(
+            after_pref >= 1,
+            "prefs_rev update must notify SettingsModal"
+        );
+
+        let mut updated_snap = sample_config_snapshot();
+        updated_snap.runtime.max_provider_retries = 7;
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(BridgeEvent::ConfigSnapshot(Box::new(updated_snap)), cx);
+        });
+        vcx.run_until_parked();
+        assert!(
+            notify_count.load(Ordering::SeqCst) > after_pref,
+            "ConfigSnapshot update must notify SettingsModal"
+        );
+    }
+
+    #[gpui::test]
+    fn settings_modal_preserves_unsaved_sandbox_edits_across_live_snapshots(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::runtime::protocol::BridgeEvent;
+        use crate::state::types::{DesktopPreferences, TabId};
+
+        let app_state = cx.update(|cx| {
+            cx.set_global(MedalTheme::dark());
+            AppState::create(DesktopPreferences::default(), cx)
+        });
+        let session = cx.update(|cx| {
+            let s = SessionViewModel::create(
+                TabId::new(),
+                PathBuf::from("/tmp/medal-sandbox-dirty"),
+                cx,
+            );
+            s.update(cx, |vm, cx| {
+                let _ = vm.apply_event(
+                    BridgeEvent::ConfigSnapshot(Box::new(sample_config_snapshot())),
+                    cx,
+                );
+            });
+            s
+        });
+
+        let app_clone = app_state.clone();
+        let session_clone = session.clone();
+        let (modal, vcx) = cx.add_window_view(|_window, cx| {
+            SettingsModal::new_for_section(
+                app_clone,
+                session_clone,
+                SettingsSection::Sandbox,
+                None,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        // Make a deferred local edit (remove a path & toggle include_dev_caches), marking dirty.
+        modal.update(vcx, |m, cx| {
+            m.include_dev_caches = true;
+            m.remove_writable_path(0, cx);
+            assert!(m.sandbox_dirty);
+            assert!(m.session_writable_paths.is_empty());
+        });
+
+        // Simulate a live ConfigSnapshot arriving (e.g. after toggling .git write) that still
+        // contains the old persisted sandbox_prefs. Unsaved local edits must NOT be clobbered!
+        let mut live_snap = sample_config_snapshot();
+        live_snap.sandbox_prefs.allow_git_write = false;
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(BridgeEvent::ConfigSnapshot(Box::new(live_snap)), cx);
+        });
+        vcx.run_until_parked();
+
+        modal.read_with(vcx, |m, _| {
+            assert!(m.sandbox_dirty);
+            assert!(m.include_dev_caches);
+            assert!(m.session_writable_paths.is_empty());
+        });
+
+        // Saving sandbox defaults clears dirty state so the persisted snapshot syncs cleanly.
+        modal.update(vcx, |m, cx| {
+            m.save_sandbox_defaults(cx);
+            assert!(!m.sandbox_dirty);
+        });
     }
 }

@@ -3,12 +3,14 @@
 //! Renders dual line-number gutters (`old | new`), soft emerald/coral line tints, and brighter
 //! intra-line word-change highlights matching `medal-tui/src/diff.rs` safety thresholds.
 
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
-    AnyElement, ElementId, Font, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    AnyElement, App, ElementId, Font, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
-    TextRun, div, font, px, relative,
+    TextRun, Window, div, font, px, relative,
 };
 use similar::{ChangeTag, TextDiff};
 
@@ -18,6 +20,17 @@ use crate::ui::primitives::DiffLineKind;
 /// Lines exceeding this UTF-8 byte length skip `similar::TextDiff::from_words` to prevent CPU
 /// spikes on minified or generated files.
 pub const MAX_WORD_DIFF_LINE_BYTES: usize = 512;
+
+/// Default maximum number of parsed diffs retained in the process-global LRU cache.
+pub const DEFAULT_DIFF_CACHE_CAPACITY: usize = 64;
+
+/// Default maximum estimated memory footprint (`4 MiB`) retained in the process-global diff cache.
+pub const DEFAULT_DIFF_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Callback invoked when the user clicks the `Show all ... lines` button in a truncated diff.
+pub type DiffExpandHandler = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
+
+static DIFF_CACHE: OnceLock<Mutex<DiffCache>> = OnceLock::new();
 
 /// A single parsed line from a unified diff with dual line numbers and intra-line highlights.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,10 +56,219 @@ pub struct ParsedDiff {
     pub lines: Vec<ParsedDiffLine>,
     /// Number of trailing diff lines omitted due to `max_lines`.
     pub hidden_lines: usize,
+    /// Total number of raw lines in the source diff (including hidden lines).
+    pub total_lines: usize,
+    /// Total number of added lines (`+`) across the entire diff.
+    pub added_lines: usize,
+    /// Total number of removed lines (`-`) across the entire diff.
+    pub removed_lines: usize,
     /// Minimum digit width required to align line numbers in each gutter column.
     pub gutter_width: usize,
     /// `true` if the input contained standard `@@ -a,b +c,d @@` hunk headers.
     pub has_hunks: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DiffCacheKey {
+    hash_primary: u64,
+    hash_secondary: u64,
+    len: usize,
+    max_lines: Option<usize>,
+}
+
+impl DiffCacheKey {
+    fn new(diff_text: &str, max_lines: Option<usize>) -> Self {
+        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+        for &byte in diff_text.as_bytes() {
+            h1 ^= u64::from(byte);
+            h1 = h1.wrapping_mul(0x0100_0000_01b3);
+
+            h2 = h2.rotate_left(7) ^ u64::from(byte);
+            h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        h2 ^= h2 >> 30;
+        h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h2 ^= h2 >> 27;
+        Self {
+            hash_primary: h1,
+            hash_secondary: h2,
+            len: diff_text.len(),
+            max_lines,
+        }
+    }
+}
+
+/// Estimate the heap + struct byte footprint of a [`ParsedDiff`] for bounded cache accounting.
+pub fn estimate_parsed_diff_bytes(parsed: &ParsedDiff) -> usize {
+    let base = std::mem::size_of::<ParsedDiff>();
+    let vec_buf = parsed
+        .lines
+        .capacity()
+        .saturating_mul(std::mem::size_of::<ParsedDiffLine>());
+    let line_heap: usize = parsed
+        .lines
+        .iter()
+        .map(|line| {
+            line.text.capacity().saturating_add(
+                line.word_highlights
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Range<usize>>()),
+            )
+        })
+        .sum();
+    base.saturating_add(vec_buf).saturating_add(line_heap)
+}
+
+struct CachedDiffEntry {
+    parsed: Arc<ParsedDiff>,
+    approx_bytes: usize,
+    last_used: u64,
+}
+
+/// Bounded entry- and byte-budgeted LRU cache storing parsed [`ParsedDiff`] documents.
+pub struct DiffCache {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    tick: u64,
+    entries: HashMap<DiffCacheKey, CachedDiffEntry>,
+}
+
+impl std::fmt::Debug for DiffCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiffCache")
+            .field("entries", &self.entries.len())
+            .field("max_entries", &self.max_entries)
+            .field("total_bytes", &self.total_bytes)
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DiffCache {
+    /// Create a bounded diff cache enforcing both `max_entries` and `max_bytes`.
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            max_entries: cap,
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
+            tick: 0,
+            entries: HashMap::with_capacity(cap.min(128)),
+        }
+    }
+
+    /// Return the current number of cached diffs.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Return `true` when no diffs are cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Return the estimated retained memory footprint in bytes.
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Remove all cached diffs and reset byte accounting.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    /// Look up or parse and cache `diff_text` under `max_lines`.
+    pub fn get_or_parse(&mut self, diff_text: &str, max_lines: Option<usize>) -> Arc<ParsedDiff> {
+        let key = DiffCacheKey::new(diff_text, max_lines);
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = now;
+            return Arc::clone(&entry.parsed);
+        }
+
+        let parsed = Arc::new(parse_unified_diff(diff_text, max_lines));
+        self.insert_entry(key, Arc::clone(&parsed), now);
+        parsed
+    }
+
+    fn get(&mut self, key: DiffCacheKey) -> Option<Arc<ParsedDiff>> {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used = now;
+        Some(Arc::clone(&entry.parsed))
+    }
+
+    fn insert_entry(&mut self, key: DiffCacheKey, parsed: Arc<ParsedDiff>, now: u64) {
+        let approx_bytes = estimate_parsed_diff_bytes(&parsed);
+        if approx_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+        }
+
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(approx_bytes) > self.max_bytes)
+        {
+            let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+            }
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            key,
+            CachedDiffEntry {
+                parsed,
+                approx_bytes,
+                last_used: now,
+            },
+        );
+    }
+}
+
+fn global_diff_cache() -> &'static Mutex<DiffCache> {
+    DIFF_CACHE.get_or_init(|| {
+        Mutex::new(DiffCache::with_limits(
+            DEFAULT_DIFF_CACHE_CAPACITY,
+            DEFAULT_DIFF_CACHE_MAX_BYTES,
+        ))
+    })
+}
+
+/// Parse `diff_text` through the process-global bounded byte-capped LRU cache keyed by
+/// `(content_digest, len, max_lines)`, returning a zero-clone `Arc<ParsedDiff>` on cache hits.
+pub fn parse_unified_diff_cached(diff_text: &str, max_lines: Option<usize>) -> Arc<ParsedDiff> {
+    let key = DiffCacheKey::new(diff_text, max_lines);
+    let cache = global_diff_cache();
+    if let Ok(mut guard) = cache.lock()
+        && let Some(hit) = guard.get(key)
+    {
+        return hit;
+    }
+
+    let parsed = Arc::new(parse_unified_diff(diff_text, max_lines));
+    if let Ok(mut guard) = cache.lock() {
+        guard.tick = guard.tick.wrapping_add(1);
+        let now = guard.tick;
+        guard.insert_entry(key, Arc::clone(&parsed), now);
+    }
+    parsed
 }
 
 /// Return `true` if `text` resembles a standard unified diff snippet.
@@ -260,8 +482,17 @@ fn append_paired_block(
     out.extend(add_out);
 }
 
-fn diff_stats(diff_text: &str) -> (usize, Option<usize>) {
+struct DiffStats {
+    total_lines: usize,
+    added_lines: usize,
+    removed_lines: usize,
+    max_line_no: Option<usize>,
+}
+
+fn diff_stats(diff_text: &str) -> DiffStats {
     let mut total = 0usize;
+    let mut added = 0usize;
+    let mut removed = 0usize;
     let mut has_hunk = false;
     let mut max_no = 1usize;
     let mut old_ln = 0usize;
@@ -281,9 +512,11 @@ fn diff_stats(diff_text: &str) -> (usize, Option<usize>) {
             old_rem = 0;
             new_rem = 0;
         } else if raw.starts_with('-') && (old_rem > 0 || !is_file_header_line(raw)) {
+            removed = removed.saturating_add(1);
             old_ln = old_ln.saturating_add(1);
             old_rem = old_rem.saturating_sub(1);
         } else if raw.starts_with('+') && (new_rem > 0 || !is_file_header_line(raw)) {
+            added = added.saturating_add(1);
             new_ln = new_ln.saturating_add(1);
             new_rem = new_rem.saturating_sub(1);
         } else if raw.starts_with(' ') {
@@ -295,10 +528,16 @@ fn diff_stats(diff_text: &str) -> (usize, Option<usize>) {
         max_no = max_no.max(old_ln).max(new_ln);
     }
 
-    (total, has_hunk.then_some(max_no))
+    DiffStats {
+        total_lines: total,
+        added_lines: added,
+        removed_lines: removed,
+        max_line_no: has_hunk.then_some(max_no),
+    }
 }
 
-fn parse_plain_diff(diff_text: &str, total: usize, max_lines: Option<usize>) -> ParsedDiff {
+fn parse_plain_diff(diff_text: &str, stats: &DiffStats, max_lines: Option<usize>) -> ParsedDiff {
+    let total = stats.total_lines;
     let limit = max_lines.unwrap_or(total);
     let shown = total.min(limit);
     let mut lines = Vec::with_capacity(shown);
@@ -328,6 +567,9 @@ fn parse_plain_diff(diff_text: &str, total: usize, max_lines: Option<usize>) -> 
     ParsedDiff {
         lines,
         hidden_lines: total.saturating_sub(shown),
+        total_lines: total,
+        added_lines: stats.added_lines,
+        removed_lines: stats.removed_lines,
         gutter_width: 2,
         has_hunks: false,
     }
@@ -421,11 +663,12 @@ impl HunkCursor {
 /// Parse `diff_text` into dual-gutter, word-diff-annotated [`ParsedDiff`] lines bounded by
 /// optional `max_lines`.
 pub fn parse_unified_diff(diff_text: &str, max_lines: Option<usize>) -> ParsedDiff {
-    let (total_lines, max_no_opt) = diff_stats(diff_text);
-    let Some(max_no) = max_no_opt else {
-        return parse_plain_diff(diff_text, total_lines, max_lines);
+    let stats = diff_stats(diff_text);
+    let Some(max_no) = stats.max_line_no else {
+        return parse_plain_diff(diff_text, &stats, max_lines);
     };
 
+    let total_lines = stats.total_lines;
     let limit = max_lines.unwrap_or(total_lines);
     let gutter_width = max_no.to_string().len().max(2);
     let mut out = Vec::with_capacity(limit.min(total_lines));
@@ -521,6 +764,9 @@ pub fn parse_unified_diff(diff_text: &str, max_lines: Option<usize>) -> ParsedDi
     ParsedDiff {
         lines: out,
         hidden_lines,
+        total_lines,
+        added_lines: stats.added_lines,
+        removed_lines: stats.removed_lines,
         gutter_width,
         has_hunks: true,
     }
@@ -598,16 +844,51 @@ fn build_diff_line_runs(
 
 /// Render a unified diff with dual line-number gutters (`old | new`), soft emerald/coral line
 /// tints, brighter inline word-change highlights, and an optional truncation footer.
+///
+/// Reuses the process-global bounded [`DiffCache`] so unchanged diffs do not re-run parsing or
+/// word-level diffing across frames.
 pub fn render_unified_diff(
     id: impl Into<ElementId>,
     diff_text: &str,
     max_lines: Option<usize>,
     theme: &MedalTheme,
 ) -> AnyElement {
+    render_unified_diff_with_limit(id, diff_text, max_lines, theme, None)
+}
+
+/// Render a cached unified diff with an optional `Show all` callback button in the truncation
+/// footer when `max_lines` hides trailing lines.
+pub fn render_unified_diff_with_limit(
+    id: impl Into<ElementId>,
+    diff_text: &str,
+    max_lines: Option<usize>,
+    theme: &MedalTheme,
+    on_expand: Option<DiffExpandHandler>,
+) -> AnyElement {
+    let parsed = parse_unified_diff_cached(diff_text, max_lines);
+    render_parsed_diff_with_expand(id, &parsed, theme, on_expand)
+}
+
+/// Render a pre-parsed [`ParsedDiff`] directly without consulting or modifying the cache.
+pub fn render_parsed_diff(
+    id: impl Into<ElementId>,
+    parsed: &ParsedDiff,
+    theme: &MedalTheme,
+) -> AnyElement {
+    render_parsed_diff_with_expand(id, parsed, theme, None)
+}
+
+/// Render a pre-parsed [`ParsedDiff`] with an optional `Show all` callback button when truncated.
+pub fn render_parsed_diff_with_expand(
+    id: impl Into<ElementId>,
+    parsed: &ParsedDiff,
+    theme: &MedalTheme,
+    on_expand: Option<DiffExpandHandler>,
+) -> AnyElement {
     let root_id: ElementId = id.into();
-    let parsed = parse_unified_diff(diff_text, max_lines);
     let mono_font = font(MedalTheme::mono_font());
     let scroll_id = ElementId::NamedChild(Box::new(root_id.clone()), SharedString::new_static("x"));
+    let blank_gutter = SharedString::from(" ".repeat(parsed.gutter_width));
 
     let mut inner_rows = div().min_w_full().flex_shrink_0().flex().flex_col();
 
@@ -616,6 +897,7 @@ pub fn render_unified_diff(
             line,
             parsed.has_hunks,
             parsed.gutter_width,
+            &blank_gutter,
             &mono_font,
             theme,
         ));
@@ -630,7 +912,7 @@ pub fn render_unified_diff(
         .child(inner_rows);
 
     let mut container = div()
-        .id(root_id)
+        .id(root_id.clone())
         .w_full()
         .flex()
         .flex_col()
@@ -650,22 +932,57 @@ pub fn render_unified_diff(
         } else {
             "lines"
         };
-        container = container.child(
-            div()
-                .w_full()
-                .px(MedalTheme::space_3())
-                .py(px(6.0))
-                .bg(theme.bg_sidebar)
-                .border_t_1()
-                .border_color(theme.border_subtle)
-                .font_family(MedalTheme::ui_font())
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.text_muted)
-                .child(SharedString::from(format!(
-                    "... {} more {noun}",
-                    parsed.hidden_lines
-                ))),
-        );
+        let mut footer = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(MedalTheme::space_2())
+            .px(MedalTheme::space_3())
+            .py(px(6.0))
+            .bg(theme.bg_sidebar)
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .font_family(MedalTheme::ui_font())
+            .text_size(MedalTheme::text_xs())
+            .text_color(theme.text_muted)
+            .child(SharedString::from(format!(
+                "... {} more {noun} ({} total)",
+                parsed.hidden_lines, parsed.total_lines
+            )));
+
+        if let Some(expand_cb) = on_expand {
+            let expand_id =
+                ElementId::NamedChild(Box::new(root_id), SharedString::new_static("expand"));
+            let hover_bg = theme.bg_surface_hover;
+            let hover_text = theme.text_primary;
+            let active_bg = theme.bg_surface_active;
+            footer = footer.child(
+                div()
+                    .id(expand_id)
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(MedalTheme::radius_sm())
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(MedalTheme::text_xs())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg).text_color(hover_text))
+                    .active(move |s| s.bg(active_bg))
+                    .on_click(move |_ev, window, cx| {
+                        expand_cb(window, cx);
+                    })
+                    .child(SharedString::from(format!(
+                        "Show all {} lines",
+                        parsed.total_lines
+                    ))),
+            );
+        }
+
+        container = container.child(footer);
     }
 
     container.into_any_element()
@@ -675,6 +992,7 @@ fn render_diff_row(
     line: &ParsedDiffLine,
     show_gutter: bool,
     gutter_width: usize,
+    blank_gutter: &SharedString,
     mono_font: &Font,
     theme: &MedalTheme,
 ) -> AnyElement {
@@ -701,7 +1019,14 @@ fn render_diff_row(
             .child(SharedString::from(line.text.clone()))
             .into_any_element(),
         DiffLineKind::Added | DiffLineKind::Removed | DiffLineKind::Context => {
-            render_diff_content_row(line, show_gutter, gutter_width, mono_font, theme)
+            render_diff_content_row(
+                line,
+                show_gutter,
+                gutter_width,
+                blank_gutter,
+                mono_font,
+                theme,
+            )
         }
     }
 }
@@ -710,6 +1035,7 @@ fn render_diff_content_row(
     line: &ParsedDiffLine,
     show_gutter: bool,
     gutter_width: usize,
+    blank_gutter: &SharedString,
     mono_font: &Font,
     theme: &MedalTheme,
 ) -> AnyElement {
@@ -736,8 +1062,18 @@ fn render_diff_content_row(
 
     if show_gutter {
         row = row
-            .child(render_gutter_cell(line.old_line, gutter_width, theme))
-            .child(render_gutter_cell(line.new_line, gutter_width, theme));
+            .child(render_gutter_cell(
+                line.old_line,
+                gutter_width,
+                blank_gutter,
+                theme,
+            ))
+            .child(render_gutter_cell(
+                line.new_line,
+                gutter_width,
+                blank_gutter,
+                theme,
+            ));
     }
 
     let sign_str = match line.sign {
@@ -782,8 +1118,13 @@ fn render_diff_content_row(
 fn render_gutter_cell(
     line_no: Option<usize>,
     gutter_width: usize,
+    blank_gutter: &SharedString,
     theme: &MedalTheme,
 ) -> gpui::Div {
+    let label = match line_no {
+        Some(n) => SharedString::from(format!("{n:>gutter_width$}")),
+        None => blank_gutter.clone(),
+    };
     div()
         .flex_shrink_0()
         .px(px(6.0))
@@ -791,17 +1132,7 @@ fn render_gutter_cell(
         .border_color(theme.border_subtle)
         .text_color(theme.text_muted)
         .whitespace_nowrap()
-        .child(SharedString::from(format_gutter_number(
-            line_no,
-            gutter_width,
-        )))
-}
-
-fn format_gutter_number(num: Option<usize>, width: usize) -> String {
-    match num {
-        Some(n) => format!("{n:>width$}"),
-        None => " ".repeat(width),
-    }
+        .child(label)
 }
 
 #[cfg(test)]
@@ -984,5 +1315,59 @@ mod tests {
         let _el_full = render_unified_diff("diff-full", &diff, None, &dark);
         let _el_capped = render_unified_diff("diff-capped", &diff, Some(3), &light);
         let _el_empty = render_unified_diff("diff-empty", "", None, &dark);
+        let expand: DiffExpandHandler = Arc::new(|_w, _cx| {});
+        let _el_expand =
+            render_unified_diff_with_limit("diff-expand", &diff, Some(3), &dark, Some(expand));
+    }
+
+    #[test]
+    fn diff_cache_reuses_arc_tracks_stats_and_enforces_entry_and_byte_caps() {
+        let diff_a = compute_unified_diff("a.rs", "let x = 1;\n", "let x = 2;\nlet y = 3;\n");
+        let diff_b = compute_unified_diff("b.rs", "fn old() {}\n", "fn new() {}\n");
+        let diff_c = compute_unified_diff("c.rs", "alpha\n", "beta\n");
+
+        let mut cache = DiffCache::with_limits(2, 64 * 1024);
+        let a1 = cache.get_or_parse(&diff_a, None);
+        let a2 = cache.get_or_parse(&diff_a, None);
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert_eq!(a1.added_lines, 2);
+        assert_eq!(a1.removed_lines, 1);
+        assert_eq!(a1.total_lines, a1.lines.len());
+        assert_eq!(cache.len(), 1);
+
+        // Different max_lines creates a distinct cache key while keeping full diff stats.
+        let a_capped = cache.get_or_parse(&diff_a, Some(3));
+        assert!(!Arc::ptr_eq(&a1, &a_capped));
+        assert_eq!(a_capped.added_lines, 2);
+        assert_eq!(a_capped.removed_lines, 1);
+        assert_eq!(a_capped.total_lines, a1.total_lines);
+        assert_eq!(cache.len(), 2);
+
+        // Touch a1 so a_capped is LRU, then insert diff_b -> evicts a_capped.
+        let _ = cache.get_or_parse(&diff_a, None);
+        let b1 = cache.get_or_parse(&diff_b, None);
+        assert_eq!(cache.len(), 2);
+        assert!(Arc::ptr_eq(&a1, &cache.get_or_parse(&diff_a, None)));
+        assert!(Arc::ptr_eq(&b1, &cache.get_or_parse(&diff_b, None)));
+
+        // Byte cap evicts older diffs cleanly and skips oversized diffs without nuking cache.
+        let tight = estimate_parsed_diff_bytes(&b1).saturating_add(64);
+        let mut byte_cache = DiffCache::with_limits(16, tight);
+        let _ = byte_cache.get_or_parse(&diff_b, None);
+        let _ = byte_cache.get_or_parse(&diff_c, None);
+        assert!(byte_cache.total_bytes() <= tight);
+
+        let before = byte_cache.len();
+        let big_old = "line_old\n".repeat(120);
+        let big_new = "line_new\n".repeat(120);
+        let big_diff = compute_unified_diff("big.rs", &big_old, &big_new);
+        let parsed_big = byte_cache.get_or_parse(&big_diff, None);
+        assert_eq!(parsed_big.added_lines, 120);
+        assert_eq!(byte_cache.len(), before);
+
+        // Process-global cached helper returns identical Arc on hit.
+        let g1 = parse_unified_diff_cached(&diff_a, None);
+        let g2 = parse_unified_diff_cached(&diff_a, None);
+        assert!(Arc::ptr_eq(&g1, &g2));
     }
 }

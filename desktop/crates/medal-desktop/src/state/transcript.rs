@@ -18,9 +18,20 @@ use serde_json::Value;
 use crate::runtime::protocol::AttachmentDraft;
 use crate::state::types::{DesktopTranscriptItem, ToolCardState, ToolStatus, UserAttachmentChip};
 
-/// Maximum decoded byte length accepted when decoding inline Base64 image previews during
-/// hydration (16 MiB cap guards against corrupted or adversarial session logs).
-const MAX_INLINE_IMAGE_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum decoded byte length accepted for a single inline Base64 image preview during hydration.
+const MAX_INLINE_IMAGE_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
+
+/// Rolling session-wide RAM budget across all retained inline `UserAttachmentChip::preview_bytes`.
+/// Older messages drop their decoded preview bytes first while preserving metadata chips.
+pub const MAX_SESSION_IMAGE_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum UTF-8 byte length retained per JSON string leaf inside a settled non-diff tool card's
+/// `input` (prevents 200 KiB `write_file` payloads from staying resident forever in transcript RAM).
+pub const MAX_SETTLED_INPUT_STRING_BYTES: usize = 4 * 1024;
+
+/// Maximum UTF-8 byte length retained per JSON string leaf inside a settled diff-bearing tool card
+/// (the diff itself is already rendered; short metadata like `path` is preserved).
+const MAX_SETTLED_DIFF_INPUT_STRING_BYTES: usize = 256;
 
 /// Maximum character width for single-line output previews stored on collapsed tool cards.
 const MAX_OUTPUT_PREVIEW_CHARS: usize = 160;
@@ -223,7 +234,65 @@ pub fn hydrate_entries_with_id_start(
     }
 
     flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+    enforce_image_preview_budget(&mut out, MAX_SESSION_IMAGE_PREVIEW_BYTES);
     out
+}
+
+/// Enforce a rolling byte cap across all `UserAttachmentChip::preview_bytes` in `items`,
+/// retaining previews for the newest messages and evicting the oldest once `max_bytes` is reached.
+pub(crate) fn enforce_image_preview_budget(items: &mut [DesktopTranscriptItem], max_bytes: usize) {
+    let mut used = 0usize;
+    for item in items.iter_mut().rev() {
+        let DesktopTranscriptItem::UserMessage { attachments, .. } = item else {
+            continue;
+        };
+        for chip in attachments.iter_mut().rev() {
+            let Some(bytes) = chip.preview_bytes.as_ref() else {
+                continue;
+            };
+            let len = bytes.len();
+            if len > max_bytes || used.saturating_add(len) > max_bytes {
+                chip.preview_bytes = None;
+            } else {
+                used = used.saturating_add(len);
+            }
+        }
+    }
+}
+
+/// Trim oversized string blobs from a settled tool call's `input` JSON while preserving keys and
+/// concise metadata (`path`, `command`, `pattern`, line ranges, etc.).
+pub(crate) fn trim_settled_tool_input(input: Option<Value>, has_diff: bool) -> Option<Value> {
+    let mut val = input?;
+    let max_str_bytes = if has_diff {
+        MAX_SETTLED_DIFF_INPUT_STRING_BYTES
+    } else {
+        MAX_SETTLED_INPUT_STRING_BYTES
+    };
+    trim_json_value_strings(&mut val, max_str_bytes);
+    Some(val)
+}
+
+fn trim_json_value_strings(val: &mut Value, max_str_bytes: usize) {
+    match val {
+        Value::String(s) if s.len() > max_str_bytes => {
+            let original = s.len();
+            let (prefix, _) = medal_protocol::truncate_utf8_prefix(s, max_str_bytes);
+            let trimmed = format!("{prefix}… [trimmed {original} bytes]");
+            *s = trimmed;
+        }
+        Value::Array(items) => {
+            for item in items {
+                trim_json_value_strings(item, max_str_bytes);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                trim_json_value_strings(v, max_str_bytes);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Format a concise human-readable label for a [`ThinkingConfig`].
@@ -837,6 +906,10 @@ fn hydrate_tool_results(
             .map_or((None, 0, 0), |(diff, added, removed)| {
                 (Some(diff), added, removed)
             });
+        let has_diff = diff_text.is_some();
+        // Avoid storing two full owned copies of a unified diff in both `output` and `diff_text`.
+        let output = (!has_diff && !full.trim().is_empty()).then_some(full);
+        let trimmed_input = trim_settled_tool_input(input, has_diff);
 
         let card = ToolCardState {
             item_id: alloc_id(next_id),
@@ -848,12 +921,12 @@ fn hydrate_tool_results(
             } else {
                 ToolStatus::Succeeded
             },
-            input,
+            input: trimmed_input,
             raw_args: String::new(),
             summary_target,
             progress_message: None,
             output_preview,
-            output: (!full.trim().is_empty()).then_some(full),
+            output,
             diff_text,
             added_lines,
             removed_lines,
@@ -1361,6 +1434,56 @@ applied 1 edit(s) to 'src/main.rs':
         assert!(!file_chip.is_image);
         assert_eq!(file_chip.media_type, "application/pdf");
         assert_eq!(file_chip.byte_len, 2048);
+    }
+
+    #[test]
+    fn enforces_rolling_image_preview_budget_and_deduplicates_diff_and_trims_input() {
+        let mut items = vec![
+            DesktopTranscriptItem::UserMessage {
+                id: 1,
+                entry_id: None,
+                text: "old screenshot".to_owned(),
+                attachments: vec![UserAttachmentChip {
+                    label: "old.png".to_owned(),
+                    media_type: "image/png".to_owned(),
+                    byte_len: 100,
+                    is_image: true,
+                    preview_bytes: Some(Arc::new(vec![1u8; 100])),
+                }],
+                timestamp_ms: 1,
+            },
+            DesktopTranscriptItem::UserMessage {
+                id: 2,
+                entry_id: None,
+                text: "new screenshot".to_owned(),
+                attachments: vec![UserAttachmentChip {
+                    label: "new.png".to_owned(),
+                    media_type: "image/png".to_owned(),
+                    byte_len: 100,
+                    is_image: true,
+                    preview_bytes: Some(Arc::new(vec![2u8; 100])),
+                }],
+                timestamp_ms: 2,
+            },
+        ];
+
+        enforce_image_preview_budget(&mut items, 120);
+        if let DesktopTranscriptItem::UserMessage { attachments, .. } = &items[0] {
+            assert!(attachments[0].preview_bytes.is_none());
+            assert_eq!(attachments[0].byte_len, 100);
+        }
+        if let DesktopTranscriptItem::UserMessage { attachments, .. } = &items[1] {
+            assert!(attachments[0].preview_bytes.is_some());
+        }
+
+        let big_input = json!({
+            "path": "src/big.rs",
+            "content": "x".repeat(MAX_SETTLED_INPUT_STRING_BYTES + 2048),
+        });
+        let trimmed = trim_settled_tool_input(Some(big_input), true).expect("trimmed");
+        assert_eq!(trimmed["path"], "src/big.rs");
+        assert!(trimmed["content"].as_str().unwrap().contains("[trimmed"));
+        assert!(trimmed["content"].as_str().unwrap().len() < 400);
     }
 
     #[test]

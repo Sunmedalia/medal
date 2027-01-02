@@ -1,6 +1,7 @@
 //! Sleek multiline chat composer — single home for Model, Effort, Policy, attachments,
 //! `@path` autocomplete, clipboard image paste, and Finder drag-and-drop.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use crate::runtime::workspace_index::WorkspaceIndexHandle;
 use crate::state::SessionViewModel;
 use crate::theme::MedalTheme;
 use crate::ui::at_popup::{AtMentionSelection, AtPopupEvent, AtPopupView, detect_at_mention};
-use crate::ui::primitives::chrome::{ToolbarIcon, toolbar_icon};
+use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, TextEditorMode, chrome,
 };
@@ -57,8 +58,6 @@ pub enum ComposerEvent {
     OpenModelPicker,
     /// Pick a new workspace folder.
     OpenProject,
-    /// Show repository status for the workspace.
-    OpenGit,
     /// Open Settings directly on the Models & Providers section (when provider is unconfigured).
     OpenModelsSettings,
     /// Explicitly select a target [`PolicyMode`] from the anchored policy popover.
@@ -306,6 +305,56 @@ pub fn format_byte_size(bytes: u64) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum BranchMenuMode {
+    #[default]
+    Closed,
+    List,
+    Create,
+}
+
+/// Compact snapshot of [`SessionViewModel`] domains that affect [`ComposerView`] rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // Flat render fingerprint compared by value, not state.
+struct ComposerSessionSnapshot {
+    composer_rev: u64,
+    context_rev: u64,
+    header_rev: u64,
+    is_busy: bool,
+    policy_mode: PolicyMode,
+    provider_ready: bool,
+    attachments_len: usize,
+    has_prefill: bool,
+    git_branch: Option<String>,
+    workspace_root: PathBuf,
+    branch_pending: bool,
+    has_branch_error: bool,
+    /// Git-domain revision, tracked only while the branch popover is open so background
+    /// overview refreshes do not repaint a closed composer.
+    git_rev: u64,
+}
+
+impl ComposerSessionSnapshot {
+    fn capture(vm: &SessionViewModel, branch_menu_open: bool) -> Self {
+        let revs = vm.revisions();
+        Self {
+            composer_rev: revs.composer,
+            context_rev: revs.context,
+            header_rev: revs.header,
+            is_busy: vm.model.is_busy,
+            policy_mode: vm.model.policy_mode,
+            provider_ready: vm.model.provider_ready,
+            attachments_len: vm.attachments.len(),
+            has_prefill: vm.composer_prefill.is_some(),
+            git_branch: vm.model.git_branch.clone(),
+            workspace_root: vm.model.workspace_root.clone(),
+            branch_pending: vm.model.branch_pending,
+            has_branch_error: vm.model.branch_error.is_some(),
+            git_rev: if branch_menu_open { revs.git } else { 0 },
+        }
+    }
+}
+
 /// Multiline composer card with embedded [`TextEditor`], `@path` popup, staged attachments strip,
 /// interactive Model · Effort & Policy controls, drag-and-drop, and Send / Steer / Stop actions.
 pub struct ComposerView {
@@ -316,8 +365,13 @@ pub struct ComposerView {
     pub(super) context_open: bool,
     compact_input: Entity<TextEditor>,
     _compact_subscription: Subscription,
+    branch_menu: BranchMenuMode,
+    branch_switch_requested: bool,
+    branch_input: Entity<TextEditor>,
+    _branch_subscription: Subscription,
     policy_cursor: Option<PolicyMode>,
     dismissed_mention: Option<(usize, String)>,
+    observed_snapshot: ComposerSessionSnapshot,
     session_subscription: Subscription,
     _editor_subscription: Subscription,
     _at_popup_subscription: Subscription,
@@ -328,6 +382,7 @@ impl fmt::Debug for ComposerView {
         f.debug_struct("ComposerView")
             .field("has_workspace_index", &self.workspace_index.is_some())
             .field("policy_menu_open", &self.policy_cursor.is_some())
+            .field("branch_menu", &self.branch_menu)
             .field("dismissed_mention", &self.dismissed_mention)
             .finish_non_exhaustive()
     }
@@ -375,6 +430,7 @@ impl ComposerView {
         );
 
         let session_subscription = Self::observe_session(&session, cx);
+        let observed_snapshot = ComposerSessionSnapshot::capture(session.read(cx), false);
 
         let compact_input =
             cx.new(|cx| TextEditor::single_line("Optional focus instructions…", cx));
@@ -385,16 +441,47 @@ impl ComposerView {
             }
             _ => {}
         });
+        let branch_input = cx.new(|cx| TextEditor::single_line("Search or create branch…", cx));
+        let branch_sub = cx.subscribe(&branch_input, |this, input, event, cx| match event {
+            TextEditorEvent::Change(_) => {
+                if this.session.read(cx).model.branch_error.is_some() {
+                    this.session.update(cx, |vm, cx| {
+                        vm.model.branch_error = None;
+                        vm.model.revisions.bump_git();
+                        cx.notify();
+                    });
+                }
+                cx.notify();
+            }
+            TextEditorEvent::Submit => {
+                let name = input.read(cx).text().trim().to_owned();
+                this.submit_branch_input(&name, cx);
+            }
+            TextEditorEvent::Cancel => {
+                if this.branch_menu == BranchMenuMode::Create {
+                    input.update(cx, TextEditor::clear);
+                    this.exit_branch_create_mode(cx);
+                } else {
+                    this.close_branch(cx);
+                }
+            }
+            _ => {}
+        });
         let mut view = Self {
             context_open: false,
             compact_input,
             _compact_subscription: compact_sub,
+            branch_menu: BranchMenuMode::Closed,
+            branch_switch_requested: false,
+            branch_input,
+            _branch_subscription: branch_sub,
             session,
             workspace_index,
             editor,
             at_popup,
             policy_cursor: None,
             dismissed_mention: None,
+            observed_snapshot,
             session_subscription,
             _editor_subscription: editor_subscription,
             _at_popup_subscription: at_popup_subscription,
@@ -412,11 +499,14 @@ impl ComposerView {
         cx: &mut Context<Self>,
     ) {
         self.close_context(cx);
+        self.close_branch(cx);
+        self.branch_switch_requested = false;
         self.compact_input.update(cx, TextEditor::clear);
         self.session = session;
         self.workspace_index = workspace_index;
         self.policy_cursor = None;
         self.dismissed_mention = None;
+        self.observed_snapshot = ComposerSessionSnapshot::capture(self.session.read(cx), false);
         self.session_subscription = Self::observe_session(&self.session, cx);
         self.consume_session_prefill(cx);
         self.sync_placeholder(cx);
@@ -440,11 +530,29 @@ impl ComposerView {
     pub(crate) fn compact_editor(&self) -> &Entity<TextEditor> {
         &self.compact_input
     }
+    pub(crate) fn branch_editor(&self) -> &Entity<TextEditor> {
+        &self.branch_input
+    }
     pub(crate) fn session(&self) -> &Entity<SessionViewModel> {
         &self.session
     }
     pub(crate) fn close_context(&mut self, cx: &mut Context<Self>) -> bool {
         let open = std::mem::take(&mut self.context_open);
+        if open {
+            cx.notify();
+        }
+        open
+    }
+    pub(crate) fn is_branch_menu_open(&self) -> bool {
+        self.branch_menu != BranchMenuMode::Closed
+    }
+    pub(crate) fn close_branch(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.is_branch_menu_open();
+        self.branch_menu = BranchMenuMode::Closed;
+        self.branch_input.update(cx, |ed, cx| {
+            ed.clear(cx);
+            ed.set_placeholder("Search or create branch…", cx);
+        });
         if open {
             cx.notify();
         }
@@ -480,52 +588,115 @@ impl ComposerView {
         }
     }
 
-    /// Validate, classify, deduplicate, and stage one or more filesystem paths into `session`.
+    /// Validate, classify, deduplicate, and stage one or more filesystem paths into `session`
+    /// without blocking the UI thread on disk I/O.
     pub fn attach_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        let workspace_root = self.session.read(cx).model.workspace_root.clone();
+        if paths.is_empty() {
+            return;
+        }
+        let target_session = self.session.clone();
+        let (workspace_root, existing_paths) = {
+            let vm = self.session.read(cx);
+            let existing: Vec<PathBuf> = vm
+                .attachments
+                .iter()
+                .filter_map(|draft| match draft {
+                    AttachmentDraft::File { path, .. } => Some(path.clone()),
+                    AttachmentDraft::ClipboardImage(_) => None,
+                })
+                .collect();
+            (vm.model.workspace_root.clone(), existing)
+        };
+        let requested_paths = paths.to_vec();
 
-        for path in paths {
-            match classify_attachment_path(path, &workspace_root) {
-                Ok(classified) => {
-                    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-                    let already_staged =
-                        self.session
-                            .read(cx)
-                            .attachments
-                            .iter()
-                            .any(|existing| match existing {
-                                AttachmentDraft::File {
-                                    path: existing_path,
-                                    ..
-                                } => {
-                                    let existing_canon = std::fs::canonicalize(existing_path)
-                                        .unwrap_or_else(|_| existing_path.clone());
-                                    existing_canon == canonical
-                                }
-                                AttachmentDraft::ClipboardImage(_) => false,
-                            });
-                    if !already_staged {
-                        self.session.update(cx, |session, cx| {
-                            session.push_attachment(classified.draft, cx);
-                        });
+        let task = cx.background_executor().spawn(async move {
+            let mut seen_canonical: HashSet<PathBuf> = existing_paths
+                .into_iter()
+                .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+                .collect();
+            let mut results: Vec<Result<AttachmentDraft, String>> =
+                Vec::with_capacity(requested_paths.len());
+
+            for path in requested_paths {
+                match classify_attachment_path(&path, &workspace_root) {
+                    Ok(classified) => {
+                        let canonical =
+                            std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        if seen_canonical.insert(canonical) {
+                            results.push(Ok(classified.draft));
+                        }
                     }
-                }
-                Err(message) => {
-                    cx.emit(ComposerEvent::Notice {
-                        text: message,
-                        is_error: true,
-                    });
+                    Err(message) => results.push(Err(message)),
                 }
             }
-        }
-        cx.notify();
+            results
+        });
+
+        cx.spawn(async move |weak, cx| {
+            let results = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.session != target_session {
+                    return;
+                }
+                let mut staged_any = false;
+                for result in results {
+                    match result {
+                        Ok(draft) => {
+                            let duplicate =
+                                this.session.read(cx).attachments.iter().any(|existing| {
+                                    match (existing, &draft) {
+                                        (
+                                            AttachmentDraft::File { path: a, .. },
+                                            AttachmentDraft::File { path: b, .. },
+                                        ) => a == b,
+                                        _ => false,
+                                    }
+                                });
+                            if !duplicate {
+                                this.session.update(cx, |session, cx| {
+                                    session.push_attachment(draft, cx);
+                                });
+                                staged_any = true;
+                            }
+                        }
+                        Err(message) => {
+                            cx.emit(ComposerEvent::Notice {
+                                text: message,
+                                is_error: true,
+                            });
+                        }
+                    }
+                }
+                if staged_any {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn observe_session(session: &Entity<SessionViewModel>, cx: &mut Context<Self>) -> Subscription {
-        cx.observe(session, |this, _session, cx| {
-            this.consume_session_prefill(cx);
-            this.sync_placeholder(cx);
-            cx.notify();
+        cx.observe(session, |this, session, cx| {
+            let (next, branch_pending, has_branch_error) = {
+                let vm = session.read(cx);
+                (
+                    ComposerSessionSnapshot::capture(vm, this.is_branch_menu_open()),
+                    vm.model.branch_pending,
+                    vm.model.branch_error.is_some(),
+                )
+            };
+            if this.branch_switch_requested && !branch_pending {
+                this.branch_switch_requested = false;
+                if !has_branch_error {
+                    this.close_branch(cx);
+                }
+            }
+            if next != this.observed_snapshot {
+                this.observed_snapshot = next;
+                this.consume_session_prefill(cx);
+                this.sync_placeholder(cx);
+                cx.notify();
+            }
         })
     }
 
@@ -538,6 +709,7 @@ impl ComposerView {
             .update(cx, SessionViewModel::take_composer_prefill);
         if let Some(text) = prefill {
             self.close_context(cx);
+            self.close_branch(cx);
             self.dismissed_mention = None;
             self.editor
                 .update(cx, |editor, cx| editor.set_text(text, cx));
@@ -584,6 +756,10 @@ impl ComposerView {
                 self.apply_at_selection(&selection, cx);
                 return;
             }
+        } else if self.at_popup.read(cx).is_open() {
+            // Popup is still indexing workspace files for an active `@` mention; avoid submitting
+            // an incomplete `@query` until matches arrive or the user presses Escape.
+            return;
         }
 
         self.submit_prompt_or_steer(cx);
@@ -600,10 +776,13 @@ impl ComposerView {
         let attachments = self.session.update(cx, SessionViewModel::take_attachments);
 
         self.policy_cursor = None;
+        self.close_context(cx);
+        self.close_branch(cx);
         self.dismissed_mention = None;
         self.at_popup.update(cx, |popup, cx| {
-            popup.dismiss();
-            cx.notify();
+            if popup.dismiss_changed() {
+                cx.notify();
+            }
         });
         self.editor.update(cx, TextEditor::clear);
 
@@ -663,24 +842,28 @@ impl ComposerView {
 
     /// Recompute `@path` popup matches against the current workspace index.
     pub fn refresh_at_popup(&mut self, cx: &mut Context<Self>) {
-        if self.editor.read(cx).is_composing() {
+        let (is_composing, detected) = {
+            let ed = self.editor.read(cx);
+            if ed.is_composing() {
+                (true, None)
+            } else {
+                (false, detect_at_mention(ed.text(), ed.cursor_byte_offset()))
+            }
+        };
+
+        if is_composing {
             // Dismiss any open popup when IME composition starts so stale byte ranges cannot
             // overwrite preedit text out from under AppKit.
             if self.at_popup.read(cx).is_open() {
                 self.at_popup.update(cx, |popup, cx| {
-                    popup.dismiss();
-                    cx.notify();
+                    if popup.dismiss_changed() {
+                        cx.notify();
+                    }
                 });
             }
             return;
         }
 
-        let (text, cursor) = {
-            let ed = self.editor.read(cx);
-            (ed.text().to_owned(), ed.cursor_byte_offset())
-        };
-
-        let detected = detect_at_mention(&text, cursor);
         if let Some(span) = detected.as_ref() {
             if self
                 .dismissed_mention
@@ -694,12 +877,16 @@ impl ComposerView {
             self.dismissed_mention = None;
         } else {
             self.dismissed_mention = None;
+            if !self.at_popup.read(cx).is_open() {
+                return;
+            }
         }
 
         let index = self.workspace_index.clone();
         self.at_popup.update(cx, |popup, cx| {
-            popup.update_from_span(detected, index.as_ref());
-            cx.notify();
+            if popup.update_from_span_changed(detected, index.as_ref()) {
+                cx.notify();
+            }
         });
         if self.at_popup.read(cx).is_open() {
             self.policy_cursor = None;
@@ -723,8 +910,9 @@ impl ComposerView {
             editor.replace_byte_range(selection.replace_range.clone(), &replacement, cx);
         });
         self.at_popup.update(cx, |popup, cx| {
-            popup.dismiss();
-            cx.notify();
+            if popup.dismiss_changed() {
+                cx.notify();
+            }
         });
         cx.notify();
     }
@@ -739,7 +927,7 @@ impl ComposerView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.context_open || self.editor.read(cx).is_composing() {
+        if self.context_open || self.is_branch_menu_open() || self.editor.read(cx).is_composing() {
             return;
         }
 
@@ -769,7 +957,15 @@ impl ComposerView {
             cx.notify();
             return;
         }
-        if !self.at_popup.read(cx).has_selection() {
+        let popup_open = self.at_popup.read(cx).is_open();
+        let has_selection = self.at_popup.read(cx).has_selection();
+        if !popup_open {
+            return;
+        }
+        if !has_selection {
+            if matches!(event.keystroke.key.as_str(), "tab" | "enter") {
+                cx.stop_propagation();
+            }
             return;
         }
 
@@ -855,7 +1051,6 @@ impl ComposerView {
 
             let remove_hover = theme.bg_surface_hover;
             let remove_text = theme.text_muted;
-            let remove_hover_text = theme.danger;
 
             chip = chip.child(
                 div()
@@ -865,17 +1060,15 @@ impl ComposerView {
                     .justify_center()
                     .size(px(18.0))
                     .rounded(MedalTheme::radius_sm())
-                    .text_size(MedalTheme::text_xs())
-                    .text_color(remove_text)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(remove_hover).text_color(remove_hover_text))
+                    .hover(move |s| s.bg(remove_hover))
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.session.update(cx, |session, cx| {
                             let _ = session.remove_attachment(idx, cx);
                         });
                         cx.notify();
                     }))
-                    .child("×"),
+                    .child(icons::icon_xs(IconName::X, remove_text)),
             );
 
             strip = strip.child(chip);
@@ -921,6 +1114,8 @@ impl ComposerView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
                 this.policy_cursor = None;
+                this.close_context(cx);
+                this.close_branch(cx);
                 if provider_ready {
                     cx.emit(ComposerEvent::OpenModelPicker);
                 } else {
@@ -929,10 +1124,7 @@ impl ComposerView {
                 cx.notify();
             }))
             .child(div().min_w_0().truncate().child(label))
-            .child(toolbar_icon(
-                ToolbarIcon::Chevron(false),
-                theme.text_secondary,
-            ))
+            .child(icons::icon_xs(IconName::ChevronDown, theme.text_secondary))
     }
 
     fn render_policy_control(
@@ -947,6 +1139,11 @@ impl ComposerView {
             theme.danger
         } else {
             theme.text_primary
+        };
+        let policy_icon = if mode == PolicyMode::Yolo {
+            icons::icon_sm(IconName::ShieldAlert, color).into_any_element()
+        } else {
+            chrome::toolbar_icon(chrome::ToolbarIcon::Permissions, color).into_any_element()
         };
         let trigger = div()
             .id("composer-policy-pill")
@@ -969,6 +1166,7 @@ impl ComposerView {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     this.close_context(cx);
+                    this.close_branch(cx);
                     this.focus_editor(window, cx);
                     this.policy_cursor = (!open && !ev.modifiers.shift).then_some(mode);
                     if ev.modifiers.shift {
@@ -977,9 +1175,12 @@ impl ComposerView {
                     cx.notify();
                 }),
             )
-            .child(toolbar_icon(ToolbarIcon::Permissions, color))
+            .child(policy_icon)
             .child(policy_mode_label(mode))
-            .child(toolbar_icon(ToolbarIcon::Chevron(open), color));
+            .child(chrome::toolbar_icon(
+                chrome::ToolbarIcon::Chevron(open),
+                color,
+            ));
 
         div()
             .relative()
@@ -1083,7 +1284,10 @@ impl ComposerView {
                             ),
                     )
                     .when(selected, |row| {
-                        row.child(toolbar_icon(ToolbarIcon::Check, label_color))
+                        row.child(chrome::toolbar_icon(
+                            chrome::ToolbarIcon::Check,
+                            label_color,
+                        ))
                     }),
             );
         }
@@ -1138,10 +1342,605 @@ impl ComposerView {
             self.focus_editor(window, cx);
         } else {
             self.policy_cursor = None;
+            self.close_branch(cx);
             self.context_open = true;
             cx.emit(ComposerEvent::SendCommand(UiCommand::RefreshStatus));
             cx.notify();
         }
+    }
+
+    fn toggle_branch(&mut self, was_open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if was_open {
+            self.close_branch(cx);
+            self.focus_editor(window, cx);
+        } else {
+            self.policy_cursor = None;
+            self.close_context(cx);
+            self.branch_menu = BranchMenuMode::List;
+            self.branch_input.update(cx, |ed, cx| {
+                ed.clear(cx);
+                ed.set_placeholder("Search or create branch…", cx);
+                ed.focus(window, cx);
+            });
+            if self.session.read(cx).model.branch_error.is_some() {
+                self.session.update(cx, |vm, cx| {
+                    vm.model.branch_error = None;
+                    vm.model.revisions.bump_git();
+                    cx.notify();
+                });
+            }
+            cx.emit(ComposerEvent::SendCommand(UiCommand::RefreshGitOverview));
+            cx.notify();
+        }
+    }
+
+    fn enter_branch_create_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.branch_menu = BranchMenuMode::Create;
+        self.branch_input.update(cx, |ed, cx| {
+            ed.set_placeholder("New branch name…", cx);
+            ed.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn exit_branch_create_mode(&mut self, cx: &mut Context<Self>) {
+        self.branch_menu = BranchMenuMode::List;
+        self.branch_input.update(cx, |ed, cx| {
+            ed.set_placeholder("Search or create branch…", cx);
+        });
+        cx.notify();
+    }
+
+    fn submit_branch_input(&mut self, name: &str, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let exists = {
+            let model = &self.session.read(cx).model;
+            model.git_overview.as_ref().is_some_and(|ov| {
+                ov.branches.iter().any(|b| b == trimmed) || ov.branch.as_deref() == Some(trimmed)
+            })
+        };
+        if self.branch_menu == BranchMenuMode::Create {
+            if exists {
+                self.session.update(cx, |vm, cx| {
+                    vm.model.branch_error = Some(format!("Branch '{trimmed}' already exists."));
+                    vm.model.revisions.bump_git();
+                    cx.notify();
+                });
+                return;
+            }
+            self.switch_branch(trimmed, true, cx);
+        } else if exists {
+            self.switch_branch(trimmed, false, cx);
+        } else {
+            self.switch_branch(trimmed, true, cx);
+        }
+    }
+
+    fn switch_branch(&mut self, name: &str, create: bool, cx: &mut Context<Self>) {
+        let name = name.trim().to_owned();
+        let (can_proceed, already_current) = {
+            let model = &self.session.read(cx).model;
+            let Some(overview) = &model.git_overview else {
+                return;
+            };
+            let is_current = overview.branch.as_ref() == Some(&name);
+            let exists = overview.branches.contains(&name);
+            let ok = !model.is_busy
+                && !model.branch_pending
+                && !model.git_action_pending
+                && !name.is_empty()
+                && !is_current
+                && (exists != create);
+            (ok, is_current)
+        };
+        if already_current && !create {
+            self.close_branch(cx);
+            return;
+        }
+        if !can_proceed {
+            return;
+        }
+        self.branch_switch_requested = true;
+        self.session.update(cx, |vm, cx| {
+            vm.model.branch_pending = true;
+            vm.model.branch_error = None;
+            vm.model.revisions.bump_git();
+            cx.notify();
+        });
+        cx.emit(ComposerEvent::SendCommand(UiCommand::SwitchGitBranch {
+            name,
+            create,
+        }));
+    }
+
+    fn render_branch_control(
+        &self,
+        branch: &str,
+        window: &Window,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let hover = theme.bg_surface_hover;
+        let was_open = self.is_branch_menu_open();
+        let trigger = div()
+            .id("composer-branch")
+            .debug_selector(|| "composer-branch".into())
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap(px(6.))
+            .h(px(24.))
+            .px(px(7.))
+            .rounded(px(6.))
+            .when(was_open, |s| s.bg(hover).text_color(theme.text_primary))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover).text_color(theme.text_primary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_branch(was_open, window, cx);
+                }),
+            )
+            .child(icons::icon_sm(IconName::GitBranch, theme.text_muted))
+            .child(div().min_w_0().truncate().child(branch.to_owned()))
+            .child(chrome::toolbar_icon(
+                chrome::ToolbarIcon::Chevron(was_open),
+                theme.text_muted,
+            ));
+
+        let popup = self.branch_popup(window, theme, cx);
+        div()
+            .relative()
+            .flex()
+            .min_w_0()
+            .child(trigger)
+            .child(div().absolute().left_0().top_0().children(popup))
+    }
+
+    fn branch_popup(
+        &self,
+        window: &Window,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Option<Deferred> {
+        self.is_branch_menu_open().then(|| {
+            let size = window.viewport_size();
+            let content = self.render_branch_popover_content(size.height, theme, cx);
+            deferred(
+                anchored()
+                    .anchor(Corner::BottomLeft)
+                    .snap_to_window_with_margin(px(8.))
+                    .offset(point(px(0.), px(-6.)))
+                    .child(
+                        chrome::card_shell(theme)
+                            .id("branch-popover")
+                            .debug_selector(|| "branch-popover".into())
+                            .occlude()
+                            .w(px(292.).min(size.width - px(32.)))
+                            .p(px(8.))
+                            .rounded(px(13.))
+                            .gap(px(6.))
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.close_branch(cx);
+                            }))
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                            .child(content),
+                    ),
+            )
+            .with_priority(2)
+        })
+    }
+
+    fn render_branch_popover_content(
+        &self,
+        viewport_height: gpui::Pixels,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let (overview, fallback_branch, is_busy, branch_pending, git_action_pending, branch_error) = {
+            let model = &self.session.read(cx).model;
+            (
+                model.git_overview.clone(),
+                model.git_branch.clone(),
+                model.is_busy,
+                model.branch_pending,
+                model.git_action_pending,
+                model.branch_error.clone(),
+            )
+        };
+        let creating = self.branch_menu == BranchMenuMode::Create;
+        let typed = self.branch_input.read(cx).text().trim().to_owned();
+        let disabled = branch_pending || is_busy || git_action_pending;
+        let is_git_repo = overview.as_ref().is_some_and(|ov| ov.is_git_repo);
+        let name_exists = overview
+            .as_ref()
+            .is_some_and(|ov| ov.branches.contains(&typed) || ov.branch.as_ref() == Some(&typed));
+        let can_create_typed = !disabled && is_git_repo && !typed.is_empty() && !name_exists;
+
+        let header = Self::render_branch_popover_header(
+            overview.as_ref(),
+            creating,
+            branch_pending,
+            is_busy,
+            theme,
+            cx,
+        );
+        let input_row = self.render_branch_input_row(creating, can_create_typed, &typed, theme, cx);
+
+        let mut body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(header)
+            .child(input_row);
+
+        if let Some(err) = branch_error {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(MedalTheme::radius_sm())
+                    .bg(theme.danger_subtle)
+                    .text_size(MedalTheme::text_xs())
+                    .text_color(theme.danger)
+                    .child(err),
+            );
+        }
+
+        if creating {
+            let head = overview
+                .as_ref()
+                .and_then(|ov| ov.branch.as_deref())
+                .or(fallback_branch.as_deref())
+                .unwrap_or("HEAD");
+            return body.child(Self::render_branch_create_hint(
+                &typed,
+                name_exists,
+                head,
+                theme,
+            ));
+        }
+
+        let needle = typed.to_lowercase();
+        let list_max_h = px(220.).min((viewport_height - px(180.)).max(px(80.)));
+        body = body.child(Self::render_branch_list(
+            overview.as_ref(),
+            &needle,
+            disabled,
+            list_max_h,
+            theme,
+            cx,
+        ));
+
+        if is_git_repo && !disabled {
+            body = body
+                .child(chrome::divider(theme))
+                .child(Self::render_branch_footer_action(
+                    can_create_typed,
+                    &typed,
+                    theme,
+                    cx,
+                ));
+        }
+
+        body
+    }
+
+    fn render_branch_popover_header(
+        overview: Option<&crate::runtime::protocol::GitOverviewView>,
+        creating: bool,
+        branch_pending: bool,
+        is_busy: bool,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let title = if branch_pending {
+            "Switching branch…"
+        } else if is_busy {
+            "Branches · Agent running"
+        } else if creating {
+            "Create branch"
+        } else {
+            "Branches"
+        };
+
+        let mut header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(4.))
+            .h(px(22.))
+            .text_size(MedalTheme::text_xs())
+            .text_color(theme.text_muted)
+            .child(div().font_weight(FontWeight::MEDIUM).child(title));
+
+        if creating {
+            header = header.child(
+                chrome::button(
+                    "composer-branch-back",
+                    "Back",
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    theme,
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.branch_input.update(cx, TextEditor::clear);
+                    this.exit_branch_create_mode(cx);
+                    this.branch_input.update(cx, |ed, cx| ed.focus(window, cx));
+                })),
+            );
+        } else if let Some(ov) = overview.filter(|ov| ov.is_git_repo) {
+            let count = ov.branches.len().max(usize::from(ov.branch.is_some()));
+            header = header.child(format!("{count} local"));
+        }
+
+        header
+    }
+
+    fn render_branch_input_row(
+        &self,
+        creating: bool,
+        can_create_typed: bool,
+        typed: &str,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Div {
+        let leading = if creating {
+            IconName::GitBranch
+        } else {
+            IconName::Search
+        };
+        let mut row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pl(px(4.))
+                    .child(icons::icon_xs(leading, theme.text_muted)),
+            )
+            .child(div().flex_1().min_w_0().child(self.branch_input.clone()));
+
+        if creating {
+            let create_target = typed.to_owned();
+            let mut create_btn = chrome::button(
+                "composer-branch-create",
+                "Create",
+                if can_create_typed {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                },
+                ButtonSize::Sm,
+                theme,
+            )
+            .debug_selector(|| "composer-branch-create".into())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            if can_create_typed {
+                create_btn = create_btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_branch(&create_target, true, cx);
+                }));
+            } else {
+                create_btn = create_btn.opacity(0.5);
+            }
+            row = row.child(create_btn);
+        }
+
+        row
+    }
+
+    fn render_branch_create_hint(
+        typed: &str,
+        name_exists: bool,
+        head: &str,
+        theme: &MedalTheme,
+    ) -> Div {
+        if !typed.is_empty() && name_exists {
+            div()
+                .px(px(4.))
+                .text_size(MedalTheme::text_xs())
+                .text_color(theme.warning)
+                .child(format!("Branch '{typed}' already exists."))
+        } else {
+            div()
+                .px(px(4.))
+                .text_size(MedalTheme::text_xs())
+                .text_color(theme.text_muted)
+                .child(format!("Creates and switches from {head}"))
+        }
+    }
+
+    fn render_branch_footer_action(
+        can_create_typed: bool,
+        typed: &str,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let hover = theme.bg_surface_hover;
+        if can_create_typed {
+            let create_target = typed.to_owned();
+            div()
+                .id("composer-branch-create")
+                .debug_selector(|| "composer-branch-create".into())
+                .flex()
+                .w_full()
+                .items_center()
+                .gap(px(7.))
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(px(7.))
+                .text_size(MedalTheme::text_xs())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.accent)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_branch(&create_target, true, cx);
+                }))
+                .child(icons::icon_sm(IconName::Plus, theme.accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Create branch \"{typed}\"")),
+                )
+        } else {
+            div()
+                .id("composer-branch-create-mode")
+                .debug_selector(|| "composer-branch-create-mode".into())
+                .flex()
+                .w_full()
+                .items_center()
+                .gap(px(7.))
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(px(7.))
+                .text_size(MedalTheme::text_xs())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover).text_color(theme.text_primary))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.enter_branch_create_mode(window, cx);
+                }))
+                .child(icons::icon_sm(IconName::Plus, theme.text_secondary))
+                .child("Create new branch…")
+        }
+    }
+
+    fn render_branch_list(
+        overview: Option<&crate::runtime::protocol::GitOverviewView>,
+        needle: &str,
+        disabled: bool,
+        max_h: gpui::Pixels,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let mut list = div()
+            .id("composer-branch-list")
+            .w_full()
+            .max_h(max_h)
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(1.));
+
+        let Some(ov) = overview else {
+            return list.child(Self::render_branch_empty_note("Loading branches…", theme));
+        };
+        if !ov.is_git_repo {
+            return list.child(Self::render_branch_empty_note(
+                "Not a Git repository",
+                theme,
+            ));
+        }
+
+        let candidates: Vec<&str> = if ov.branches.is_empty() {
+            ov.branch.as_deref().into_iter().collect()
+        } else {
+            ov.branches.iter().map(String::as_str).collect()
+        };
+        let mut shown = 0usize;
+        for branch in candidates
+            .into_iter()
+            .filter(|b| b.to_lowercase().contains(needle))
+        {
+            shown += 1;
+            let current = ov.branch.as_deref() == Some(branch);
+            list = list.child(Self::render_branch_row(
+                branch, current, disabled, theme, cx,
+            ));
+        }
+
+        if shown == 0 {
+            list = list.child(Self::render_branch_empty_note(
+                "No matching branches",
+                theme,
+            ));
+        }
+        list
+    }
+
+    fn render_branch_empty_note(text: &'static str, theme: &MedalTheme) -> Div {
+        div()
+            .px(px(8.))
+            .py(px(10.))
+            .text_size(MedalTheme::text_xs())
+            .text_color(theme.text_muted)
+            .child(text)
+    }
+
+    fn render_branch_row(
+        branch: &str,
+        current: bool,
+        disabled: bool,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let hover = theme.bg_surface_hover;
+        let name = branch.to_owned();
+        let mut row = div()
+            .id(SharedString::from(format!("composer-branch-opt-{name}")))
+            .debug_selector({
+                let name = name.clone();
+                move || format!("branch-opt-{name}")
+            })
+            .flex()
+            .w_full()
+            .items_center()
+            .gap(px(7.))
+            .h(px(28.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .text_color(theme.text_primary)
+            .child(icons::icon_sm(
+                IconName::GitBranch,
+                if current {
+                    theme.text_primary
+                } else {
+                    theme.text_muted
+                },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(MedalTheme::mono_font())
+                    .text_size(MedalTheme::text_xs())
+                    .font_weight(if current {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .child(name.clone()),
+            );
+        if current {
+            row = row
+                .bg(theme.bg_surface_active)
+                .child(icons::icon_sm(IconName::Check, theme.text_primary));
+        } else if !disabled {
+            row = row
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_branch(&name, false, cx);
+                }));
+        }
+        row
     }
 
     fn render_context(&self, window: &Window, theme: &MedalTheme, cx: &mut Context<Self>) -> Div {
@@ -1176,6 +1975,7 @@ impl ComposerView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
                     this.toggle_context(was_open, window, cx);
                 }),
             )
@@ -1194,7 +1994,7 @@ impl ComposerView {
             .child(div().absolute().right_0().top_0().children(popup))
     }
 
-    fn render_status(&self, theme: &MedalTheme, cx: &Context<Self>) -> Div {
+    fn render_status(&self, window: &Window, theme: &MedalTheme, cx: &Context<Self>) -> Div {
         use crate::ui::inspector::context_tab::format_compact_tokens;
         let model = &self.session.read(cx).model;
         let project = crate::ui::titlebar::format_workspace_badge_name(&model.workspace_root);
@@ -1231,18 +2031,15 @@ impl ComposerView {
             .child(
                 item("composer-project")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::OpenProject)))
-                    .child(toolbar_icon(ToolbarIcon::Folder, theme.text_muted))
+                    .child(chrome::toolbar_icon(
+                        chrome::ToolbarIcon::Folder,
+                        theme.text_muted,
+                    ))
                     .child(div().min_w_0().truncate().child(project)),
             )
             .when_some(model.git_branch.as_ref(), |row, branch| {
                 row.child(div().w(px(1.)).h(px(12.)).flex_shrink_0().bg(theme.border))
-                    .child(
-                        item("composer-branch")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::OpenGit)))
-                            .child(toolbar_icon(ToolbarIcon::Branch, theme.text_muted))
-                            .child(div().min_w_0().truncate().child(branch.clone()))
-                            .child(toolbar_icon(ToolbarIcon::Chevron(false), theme.text_muted)),
-                    )
+                    .child(self.render_branch_control(branch, window, theme, cx))
             })
             .child(div().flex_1().min_w_0())
             .children(usage.map(|b| {
@@ -1252,6 +2049,7 @@ impl ComposerView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
                             this.toggle_context(was_open, window, cx);
                         }),
                     )
@@ -1281,17 +2079,22 @@ impl ComposerView {
         theme: &MedalTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let attach_btn =
-            chrome::icon_button("composer-attach-btn", "+", ButtonVariant::Ghost, theme)
-                .debug_selector(|| "composer-attach".into())
-                .size(px(28.))
-                .text_size(px(19.))
-                .rounded(px(8.))
-                .text_color(theme.text_primary)
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.policy_cursor = None;
-                    cx.emit(ComposerEvent::OpenAttachPicker);
-                }));
+        let attach_btn = chrome::svg_icon_button_sized(
+            "composer-attach-btn",
+            IconName::Paperclip,
+            px(15.0),
+            ButtonVariant::Ghost,
+            theme,
+        )
+        .debug_selector(|| "composer-attach".into())
+        .size(px(28.))
+        .rounded(px(8.))
+        .on_click(cx.listener(|this, _ev, _window, cx| {
+            this.policy_cursor = None;
+            this.close_context(cx);
+            this.close_branch(cx);
+            cx.emit(ComposerEvent::OpenAttachPicker);
+        }));
 
         let model_pill = Self::render_model_pill(model_id, thinking, provider_ready, theme, cx);
         let policy_control = self.render_policy_control(policy_mode, theme, cx);
@@ -1343,31 +2146,47 @@ impl ComposerView {
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    chrome::button(
-                        "composer-stop-btn",
-                        "Stop",
-                        ButtonVariant::Danger,
-                        ButtonSize::Sm,
-                        theme,
-                    )
-                    .on_click(cx.listener(|_this, _ev, _window, cx| {
-                        cx.emit(ComposerEvent::SendCommand(UiCommand::Cancel));
-                    })),
+                    div()
+                        .id("composer-stop-btn")
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(MedalTheme::radius_md())
+                        .bg(theme.danger)
+                        .text_color(theme.text_inverse)
+                        .text_size(MedalTheme::text_xs())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover({
+                            let hover = theme.danger.opacity(0.90);
+                            move |s| s.bg(hover)
+                        })
+                        .active({
+                            let active = theme.danger.opacity(0.80);
+                            move |s| s.bg(active)
+                        })
+                        .on_click(cx.listener(|_this, _ev, _window, cx| {
+                            cx.emit(ComposerEvent::SendCommand(UiCommand::Cancel));
+                        }))
+                        .child(icons::icon(IconName::Square, px(10.0), theme.text_inverse))
+                        .child("Stop"),
                 )
                 .child(steer_btn);
         }
 
-        let mut send_btn = chrome::button(
+        let mut send_btn = chrome::svg_icon_button_sized(
             "composer-send-btn",
-            "↑",
+            IconName::ArrowUp,
+            px(15.0),
             ButtonVariant::Primary,
-            ButtonSize::Sm,
             theme,
         )
         .size(px(30.))
         .rounded_full()
-        .text_size(px(18.))
-        .px(px(0.))
         .on_click(cx.listener(|this, _ev, _window, cx| {
             this.submit_prompt_or_steer(cx);
         }));
@@ -1376,6 +2195,32 @@ impl ComposerView {
         }
 
         div().flex().items_center().child(send_btn)
+    }
+    fn should_show_at_popup(&self, cx: &Context<Self>) -> bool {
+        !self.context_open
+            && !self.is_branch_menu_open()
+            && !self.is_policy_menu_open()
+            && self.at_popup.read(cx).is_open()
+    }
+
+    fn render_at_popup_overlay(&self, window: &Window) -> Div {
+        let popup_width = (window.viewport_size().width - px(32.0)).min(px(860.0));
+        div().absolute().top_0().left_0().child(
+            deferred(
+                anchored()
+                    .anchor(Corner::BottomLeft)
+                    .snap_to_window_with_margin(px(8.0))
+                    .offset(point(px(0.0), px(-6.0)))
+                    .child(
+                        div()
+                            .w(popup_width)
+                            .occlude()
+                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                            .child(self.at_popup.clone()),
+                    ),
+            )
+            .with_priority(2),
+        )
     }
 }
 
@@ -1399,10 +2244,8 @@ impl Render for ComposerView {
         };
 
         let editor_focused = self.editor.read(cx).focus_handle().is_focused(window);
-        let has_text = !self.editor.read(cx).text().trim().is_empty();
-        let can_send = has_text || !attachments.is_empty();
-        let popup_open =
-            !self.context_open && !self.is_policy_menu_open() && self.at_popup.read(cx).is_open();
+        let can_send = !self.editor.read(cx).text().trim().is_empty() || !attachments.is_empty();
+        let popup_open = self.should_show_at_popup(cx);
 
         let drop_border = theme.accent;
         let drop_bg = theme.accent_subtle;
@@ -1438,9 +2281,9 @@ impl Render for ComposerView {
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_color(theme.accent)
-                            .font_weight(FontWeight::BOLD)
-                            .child("›"),
+                            .mt(px(3.0))
+                            .flex_shrink_0()
+                            .child(icons::icon_sm(IconName::ChevronRight, theme.accent)),
                     )
                     .child(div().flex_1().min_w_0().child(self.editor.clone())),
             )
@@ -1465,15 +2308,7 @@ impl Render for ComposerView {
             .capture_key_down(cx.listener(Self::on_capture_key_down));
 
         if popup_open {
-            anchor = anchor.child(
-                div()
-                    .absolute()
-                    .bottom_full()
-                    .left_0()
-                    .right_0()
-                    .mb(MedalTheme::space_2())
-                    .child(self.at_popup.clone()),
-            );
+            anchor = anchor.child(self.render_at_popup_overlay(window));
         }
 
         div()
@@ -1485,24 +2320,42 @@ impl Render for ComposerView {
             .px(MedalTheme::space_4())
             .pt(MedalTheme::space_2())
             .pb(MedalTheme::space_3())
-            .child(anchor.child(card).child(self.render_status(&theme, cx)))
+            .child(
+                anchor
+                    .child(card)
+                    .child(self.render_status(window, &theme, cx)),
+            )
     }
 }
 
 fn context_ring(used: u8, track: gpui::Hsla, accent: gpui::Hsla) -> impl IntoElement {
+    const SEGMENTS: u8 = 36;
     gpui::canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
             let center = bounds.center();
-            for (percent, color) in [(100, track), (used.min(100), accent)] {
+            for (percent, color) in [(100_u8, track), (used.min(100), accent)] {
                 if percent == 0 {
                     continue;
                 }
                 let mut path = gpui::PathBuilder::stroke(px(2.));
                 path.move_to(center + point(px(0.), px(-6.)));
-                for step in 1..=percent {
-                    let angle = std::f32::consts::TAU * f32::from(step) / 100.;
-                    path.line_to(center + point(px(6. * angle.sin()), px(-6. * angle.cos())));
+                if percent >= 100 {
+                    for step in 1..SEGMENTS {
+                        let angle = std::f32::consts::TAU * f32::from(step) / f32::from(SEGMENTS);
+                        path.line_to(center + point(px(6. * angle.sin()), px(-6. * angle.cos())));
+                    }
+                    path.close();
+                } else {
+                    let steps = ((u16::from(percent) * u16::from(SEGMENTS)).div_ceil(100))
+                        .max(1)
+                        .min(u16::from(SEGMENTS));
+                    for step in 1..=steps {
+                        let frac =
+                            (f32::from(percent) / 100.0) * (f32::from(step) / f32::from(steps));
+                        let angle = std::f32::consts::TAU * frac;
+                        path.line_to(center + point(px(6. * angle.sin()), px(-6. * angle.cos())));
+                    }
                 }
                 if let Ok(path) = path.build() {
                     window.paint_path(path, color);
@@ -1957,5 +2810,179 @@ mod tests {
         });
 
         assert_eq!(emitted.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn branch_popover_lists_switches_creates_and_handles_errors(cx: &mut TestAppContext) {
+        use crate::runtime::protocol::{BridgeEvent, GitOverviewView};
+
+        let ComposerTestFixture {
+            session,
+            composer,
+            events,
+            vcx,
+        } = setup_composer_fixture(Path::new("/tmp/project"), None, None, cx);
+
+        session.update(vcx, |vm, cx| {
+            vm.model.git_branch = Some("main".to_owned());
+            vm.model.git_overview = Some(GitOverviewView {
+                is_git_repo: true,
+                branches: vec!["main".to_owned(), "desktop".to_owned()],
+                branch: Some("main".to_owned()),
+                ..GitOverviewView::default()
+            });
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        let branch_btn = vcx.debug_bounds("composer-branch").unwrap();
+        vcx.simulate_click(branch_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+
+        assert!(composer.read_with(vcx, |v, _| v.is_branch_menu_open()));
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [ComposerEvent::SendCommand(UiCommand::RefreshGitOverview)]
+        ));
+        let popover = vcx.debug_bounds("branch-popover").unwrap();
+        assert!(
+            popover.top() < branch_btn.top()
+                && (popover.left() - branch_btn.left()).abs() <= px(1.),
+            "{popover:?} {branch_btn:?}"
+        );
+
+        // Clicking another branch dispatches SwitchGitBranch(create: false) and closes on success.
+        events.borrow_mut().clear();
+        let desktop_opt = vcx.debug_bounds("branch-opt-desktop").unwrap();
+        vcx.simulate_click(desktop_opt.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [ComposerEvent::SendCommand(UiCommand::SwitchGitBranch {
+                name,
+                create: false
+            })] if name == "desktop"
+        ));
+
+        session.update(vcx, |vm, cx| {
+            let mut ov = vm.model.git_overview.clone().unwrap();
+            ov.branch = Some("desktop".to_owned());
+            let _ = vm.apply_event(BridgeEvent::GitBranchFinished(Ok(ov)), cx);
+        });
+        vcx.run_until_parked();
+        assert!(!composer.read_with(vcx, |v, _| v.is_branch_menu_open()));
+
+        // Reopen, type a new branch name, and create via quick-create row.
+        vcx.simulate_click(branch_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        events.borrow_mut().clear();
+        composer.update(vcx, |view, cx| {
+            view.branch_editor()
+                .update(cx, |ed, cx| ed.set_text("feat/popover", cx));
+        });
+        vcx.run_until_parked();
+
+        let create_row = vcx.debug_bounds("composer-branch-create").unwrap();
+        vcx.simulate_click(create_row.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [ComposerEvent::SendCommand(UiCommand::SwitchGitBranch {
+                name,
+                create: true
+            })] if name == "feat/popover"
+        ));
+
+        // Failed branch switch keeps popover open to surface the error.
+        session.update(vcx, |vm, cx| {
+            let _ = vm.apply_event(
+                BridgeEvent::GitBranchFinished(Err("uncommitted changes".to_owned())),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert!(composer.read_with(vcx, |v, _| v.is_branch_menu_open()));
+
+        // Explicit create mode submits via Enter and Escape dismisses cleanly.
+        composer.update(vcx, |view, cx| {
+            view.branch_editor().update(cx, TextEditor::clear);
+        });
+        vcx.run_until_parked();
+        let create_mode_btn = vcx.debug_bounds("composer-branch-create-mode").unwrap();
+        vcx.simulate_click(create_mode_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        events.borrow_mut().clear();
+        composer.update(vcx, |view, cx| {
+            view.branch_editor()
+                .update(cx, |ed, cx| ed.set_text("fix/scrollbar", cx));
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [ComposerEvent::SendCommand(UiCommand::SwitchGitBranch {
+                name,
+                create: true
+            })] if name == "fix/scrollbar"
+        ));
+    }
+
+    #[gpui::test]
+    fn enter_does_not_submit_while_at_popup_is_indexing_and_attach_paths_runs_async(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempdir().expect("create tempdir");
+        let note = dir.path().join("notes.rs");
+        std::fs::write(&note, "fn main() {}\n").expect("write note");
+
+        let ComposerTestFixture {
+            session,
+            composer,
+            events,
+            vcx,
+        } = setup_composer_fixture(dir.path(), Some("inspect @not"), None, cx);
+
+        // Simulate `@` popup open in indexing state (no matches yet).
+        composer.update(vcx, |view, cx| {
+            let span =
+                detect_at_mention("inspect @not", "inspect @not".len()).expect("detect @ mention");
+            view.at_popup.update(cx, |popup, cx| {
+                popup.set_matches(Some(span), Vec::new(), true);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+
+        assert!(composer.read_with(vcx, |v, cx| {
+            v.at_popup.read(cx).is_open() && !v.at_popup.read(cx).has_selection()
+        }));
+
+        // Pressing Enter while indexing must NOT submit the incomplete `@not` draft.
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(events.borrow().is_empty());
+        assert_eq!(
+            composer.read_with(vcx, |v, cx| v.editor().read(cx).text().to_owned()),
+            "inspect @not"
+        );
+
+        // Attaching paths runs classification on the background executor and deduplicates.
+        composer.update(vcx, |view, cx| {
+            view.attach_paths(std::slice::from_ref(&note), cx);
+        });
+        vcx.run_until_parked();
+        session.read_with(vcx, |vm, _| {
+            assert_eq!(vm.attachments.len(), 1);
+            assert_eq!(vm.attachments[0].display_label(), "notes.rs");
+        });
+
+        // Re-attaching the same path does not duplicate the staged attachment.
+        composer.update(vcx, |view, cx| {
+            view.attach_paths(std::slice::from_ref(&note), cx);
+        });
+        vcx.run_until_parked();
+        session.read_with(vcx, |vm, _| {
+            assert_eq!(vm.attachments.len(), 1);
+        });
     }
 }

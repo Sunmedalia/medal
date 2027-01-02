@@ -17,7 +17,9 @@ use crate::state::reducer::{
     DesktopNotice, ReducerEffects, SessionModel, apply_bridge_event, apply_bridge_event_at,
     current_unix_ms,
 };
-use crate::state::types::{DesktopTranscriptItem, InspectorTab, TabId};
+use crate::state::types::{
+    DesktopTranscriptItem, InspectorTab, SessionRevisions, TabId, TabMetaSnapshot,
+};
 
 pub use crate::state::app_state::{AppState, TabEntry, WindowRegistry, WindowRegistryEntry};
 pub use crate::state::reducer::{
@@ -27,6 +29,7 @@ pub use crate::state::transcript::{
     count_unified_diff_stats, extract_unified_diff, format_thinking_label, format_tool_header,
     format_tool_target, hydrate_entries,
 };
+pub use crate::state::types::{SessionRevisions as ViewRevisions, TabMetaSnapshot as TabSnapshot};
 
 /// Per-tab GPUI entity wrapping [`SessionModel`] alongside UI-local view state.
 ///
@@ -78,12 +81,51 @@ impl SessionViewModel {
         cx.new(|_cx| Self::new(tab_id, workspace_root))
     }
 
+    /// Return current per-domain revision counters for selective GPUI observer gating.
+    pub const fn revisions(&self) -> SessionRevisions {
+        self.model.revisions
+    }
+
+    /// Build a lightweight [`TabMetaSnapshot`] without cloning transcript items or heavy caches.
+    pub fn tab_meta_snapshot(&self) -> TabMetaSnapshot {
+        self.model.tab_meta_snapshot()
+    }
+
     /// Apply an incoming [`BridgeEvent`], synchronize UI-local expansion/prefill state, and notify
     /// GPUI observers.
     pub fn apply_event(&mut self, event: BridgeEvent, cx: &mut Context<Self>) -> ReducerEffects {
         let effects = self.apply_event_pure(event);
         cx.notify();
         effects
+    }
+
+    /// Apply a drained burst of [`BridgeEvent`]s and emit a single `cx.notify()` (zero notify
+    /// when `events` is empty).
+    pub fn apply_events_batch(
+        &mut self,
+        events: impl IntoIterator<Item = BridgeEvent>,
+        cx: &mut Context<Self>,
+    ) -> ReducerEffects {
+        let (effects, applied_any) = self.apply_events_batch_pure(events);
+        if applied_any {
+            cx.notify();
+        }
+        effects
+    }
+
+    /// Pure version of [`Self::apply_events_batch`], returning `(merged_effects, applied_any)`.
+    pub fn apply_events_batch_pure(
+        &mut self,
+        events: impl IntoIterator<Item = BridgeEvent>,
+    ) -> (ReducerEffects, bool) {
+        let mut merged = ReducerEffects::default();
+        let mut applied_any = false;
+        for event in events {
+            let fx = self.apply_event_pure(event);
+            merged.merge(fx);
+            applied_any = true;
+        }
+        (merged, applied_any)
     }
 
     /// Pure version of [`Self::apply_event`] usable without a GPUI [`Context`].
@@ -164,6 +206,7 @@ impl SessionViewModel {
                 updated_idx = Some(idx);
             }
         }
+        self.model.revisions.bump_transcript();
         updated_idx
     }
 
@@ -204,6 +247,7 @@ impl SessionViewModel {
             self.expanded_thinking_ids.insert(item_id);
             *collapsed = false;
         }
+        self.model.revisions.bump_transcript();
         true
     }
 
@@ -278,6 +322,7 @@ impl SessionViewModel {
     /// Pure version of [`Self::push_attachment`].
     pub fn push_attachment_pure(&mut self, draft: AttachmentDraft) {
         self.attachments.push(draft);
+        self.model.revisions.bump_composer();
     }
 
     /// Remove a staged composer attachment by index and notify observers.
@@ -296,6 +341,7 @@ impl SessionViewModel {
     /// Pure version of [`Self::remove_attachment`].
     pub fn remove_attachment_pure(&mut self, index: usize) -> Option<AttachmentDraft> {
         if index < self.attachments.len() {
+            self.model.revisions.bump_composer();
             Some(self.attachments.remove(index))
         } else {
             None
@@ -313,13 +359,18 @@ impl SessionViewModel {
 
     /// Pure version of [`Self::take_attachments`].
     pub fn take_attachments_pure(&mut self) -> Vec<AttachmentDraft> {
-        std::mem::take(&mut self.attachments)
+        let taken = std::mem::take(&mut self.attachments);
+        if !taken.is_empty() {
+            self.model.revisions.bump_composer();
+        }
+        taken
     }
 
     /// Clear all staged composer attachments without returning them.
     pub fn clear_attachments(&mut self, cx: &mut Context<Self>) {
         if !self.attachments.is_empty() {
             self.attachments.clear();
+            self.model.revisions.bump_composer();
             cx.notify();
         }
     }
@@ -335,12 +386,17 @@ impl SessionViewModel {
 
     /// Pure version of [`Self::take_composer_prefill`].
     pub fn take_composer_prefill_pure(&mut self) -> Option<String> {
-        self.composer_prefill.take()
+        let prefill = self.composer_prefill.take();
+        if prefill.is_some() {
+            self.model.revisions.bump_composer();
+        }
+        prefill
     }
 
     /// Explicitly set or clear composer prefill text.
     pub fn set_composer_prefill(&mut self, text: Option<String>, cx: &mut Context<Self>) {
         self.composer_prefill = text;
+        self.model.revisions.bump_composer();
         cx.notify();
     }
 
@@ -348,6 +404,7 @@ impl SessionViewModel {
     pub fn set_selected_change(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         if self.selected_change_index != index {
             self.selected_change_index = index;
+            self.model.revisions.bump_changes();
             cx.notify();
         }
     }
@@ -356,6 +413,7 @@ impl SessionViewModel {
     pub fn set_inspector_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
         if self.inspector_tab != tab {
             self.inspector_tab = tab;
+            self.model.revisions.bump_header();
             cx.notify();
         }
     }
@@ -406,6 +464,19 @@ impl SessionViewModel {
             self.selected_change_index = None;
             self.pinned_to_bottom = true;
             self.unread_count = 0;
+        }
+
+        // Prevent Changes pane from stalling on "Loading diff…" when `ChangesUpdated` clears
+        // `loaded_change_diff` or removes the previously selected row.
+        if effects.changes_updated
+            && let Some(idx) = self.selected_change_index
+        {
+            let row_still_exists = self.model.changes.rows.iter().any(|r| r.index == idx);
+            if !row_still_exists
+                || (self.model.loaded_change_diff.is_none() && !self.model.change_diff_loading)
+            {
+                self.selected_change_index = None;
+            }
         }
 
         if let Some(prefill) = self.model.pending_composer_prefill.take() {
@@ -549,5 +620,15 @@ mod tests {
             Some("retry prompt")
         );
         assert!(vm.take_composer_prefill_pure().is_none());
+
+        // ChangesUpdated clears stale `selected_change_index` so Changes never stalls on Loading.
+        vm.selected_change_index = Some(1);
+        let (batch_fx, applied) = vm.apply_events_batch_pure(vec![BridgeEvent::ChangesUpdated {
+            from_turn: 1,
+            summary: crate::runtime::protocol::ChangesSummaryView::default(),
+        }]);
+        assert!(applied);
+        assert!(batch_fx.changes_updated);
+        assert_eq!(vm.selected_change_index, None);
     }
 }

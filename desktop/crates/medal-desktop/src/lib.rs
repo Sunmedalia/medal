@@ -4,6 +4,7 @@
 //! zero third-party GPUI component libraries, `#![forbid(unsafe_code)]`, and no `medal-tui`
 //! or `medal-cli` dependencies.
 
+pub mod assets;
 pub mod macos_notify;
 pub mod runtime;
 pub mod state;

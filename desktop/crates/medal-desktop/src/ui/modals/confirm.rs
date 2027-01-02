@@ -13,6 +13,7 @@ use medal_protocol::{PolicyMode, SessionId};
 use crate::runtime::protocol::UiCommand;
 use crate::state::types::ConfirmAction;
 use crate::theme::{MedalTheme, metrics};
+use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, chrome};
 
 /// Visual severity tone rendered by [`ConfirmModal`].
@@ -57,6 +58,8 @@ pub struct ConfirmCopy {
     pub confirm_label: String,
     /// Visual tone (`Warning` or `Danger`).
     pub tone: ConfirmTone,
+    /// Semantic Lucide icon paired with the dialog heading.
+    pub icon: IconName,
 }
 
 /// Events emitted by [`ConfirmModal`] toward [`super::ModalHostView`].
@@ -82,6 +85,7 @@ pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
             detail: Some("Policy mode -> Yolo".to_owned()),
             confirm_label: "Enable YOLO".to_owned(),
             tone: ConfirmTone::Danger,
+            icon: IconName::ShieldAlert,
         },
         ConfirmAction::DeleteSession { session_id, title } => {
             let short_id: String = session_id.to_string().chars().take(8).collect();
@@ -99,6 +103,7 @@ pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
                 detail: Some(detail),
                 confirm_label: "Delete Session".to_owned(),
                 tone: ConfirmTone::Danger,
+                icon: IconName::Trash2,
             }
         }
         ConfirmAction::RestoreSingleFile {
@@ -112,6 +117,7 @@ pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
             detail: Some(path.clone()),
             confirm_label: "Restore File".to_owned(),
             tone: ConfirmTone::Warning,
+            icon: IconName::RotateCcw,
         },
         ConfirmAction::RestoreAllFiles {
             from_turn,
@@ -129,6 +135,7 @@ pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
                 )),
                 confirm_label: "Restore All".to_owned(),
                 tone: ConfirmTone::Danger,
+                icon: IconName::AlertTriangle,
             }
         }
         ConfirmAction::RewindWithRestore { point } => {
@@ -147,6 +154,7 @@ pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
                 detail: Some(detail),
                 confirm_label: "Rewind & Restore".to_owned(),
                 tone: ConfirmTone::Warning,
+                icon: IconName::History,
             }
         }
         ConfirmAction::RemoveProviderAuth { provider_id } => ConfirmCopy {
@@ -157,6 +165,7 @@ pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
             detail: Some(provider_id.clone()),
             confirm_label: "Remove".to_owned(),
             tone: ConfirmTone::Danger,
+            icon: IconName::Key,
         },
     }
 }
@@ -301,6 +310,7 @@ impl ConfirmModal {
 }
 
 impl Render for ConfirmModal {
+    #[allow(clippy::too_many_lines)]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
         let copy = confirm_copy_for_action(&self.action);
@@ -347,6 +357,18 @@ impl Render for ConfirmModal {
             );
         }
 
+        let icon_badge = div()
+            .size(px(28.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(MedalTheme::radius_md())
+            .bg(detail_bg)
+            .border_1()
+            .border_color(accent_border)
+            .child(icons::icon_sm(copy.icon, detail_text));
+
         chrome::card_shell(&theme)
             .id("confirm-modal-sheet")
             .track_focus(&self.focus_handle)
@@ -373,23 +395,38 @@ impl Render for ConfirmModal {
                             .items_center()
                             .gap(MedalTheme::space_2())
                             .min_w_0()
-                            .child(chrome::badge(
-                                copy.badge_label,
-                                copy.tone.badge_tone(),
-                                &theme,
-                            ))
+                            .child(icon_badge)
                             .child(
-                                div()
-                                    .text_size(MedalTheme::text_lg())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .truncate()
-                                    .child(copy.title),
+                                div().flex().flex_col().gap(px(2.0)).min_w_0().child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(MedalTheme::space_2())
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_size(MedalTheme::text_lg())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.text_primary)
+                                                .truncate()
+                                                .child(copy.title),
+                                        )
+                                        .child(chrome::badge(
+                                            copy.badge_label,
+                                            copy.tone.badge_tone(),
+                                            &theme,
+                                        )),
+                                ),
                             ),
                     )
                     .child(
-                        chrome::icon_button("confirm-close-btn", "×", ButtonVariant::Ghost, &theme)
-                            .on_click(cx.listener(|_this, _ev, _window, cx| Self::cancel(cx))),
+                        chrome::svg_icon_button(
+                            "confirm-close-btn",
+                            IconName::X,
+                            ButtonVariant::Ghost,
+                            &theme,
+                        )
+                        .on_click(cx.listener(|_this, _ev, _window, cx| Self::cancel(cx))),
                     ),
             )
             .child(chrome::divider(&theme))

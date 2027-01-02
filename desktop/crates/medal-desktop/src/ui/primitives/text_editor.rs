@@ -51,10 +51,32 @@ enum FocusState {
 }
 
 /// Pointer drag selection state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DragState {
     Idle,
-    Selecting,
+    SelectingChars,
+    SelectingWords { anchor_range: Range<usize> },
+    SelectingLines { anchor_range: Range<usize> },
+}
+
+/// Tracks the previous interactive typing run so consecutive single-grapheme inserts coalesce
+/// into word-level undo snapshots rather than one snapshot per keystroke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastEditKind {
+    Other,
+    TypingWord { cursor_end: usize },
+    TypingWhitespace { cursor_end: usize },
+}
+
+/// Cache key identifying a shaped [`EditorLayout`] snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EditorLayoutKey {
+    edit_rev: u64,
+    wrap_width_bits: Option<u32>,
+    line_height_bits: u32,
+    font_size_bits: u32,
+    masked: bool,
+    is_dark: bool,
 }
 
 /// Visual presentation switches for [`TextEditor`].
@@ -83,17 +105,7 @@ struct EditorLayout {
     font_size: Pixels,
     total_height: Pixels,
     max_line_width: Pixels,
-    wrap_width: Option<Pixels>,
     is_placeholder: bool,
-    masked: bool,
-    content_hash: u64,
-}
-
-fn hash_editor_content(text: &str) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
 }
 
 impl EditorLayout {
@@ -262,12 +274,17 @@ pub struct TextEditor {
     scroll_x: Pixels,
     scroll_y: Pixels,
     scroll_to_cursor_pending: bool,
-    last_layout: Option<EditorLayout>,
+    edit_rev: u64,
+    layout_cache: Option<(EditorLayoutKey, Rc<EditorLayout>)>,
+    last_layout: Option<Rc<EditorLayout>>,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Pixels,
+    last_edit_kind: LastEditKind,
     undo_stack: VecDeque<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
     clipboard_image_seq: u64,
+    #[cfg(test)]
+    shape_calls: std::cell::Cell<usize>,
 }
 
 impl fmt::Debug for TextEditor {
@@ -323,12 +340,17 @@ impl TextEditor {
             scroll_x: px(0.0),
             scroll_y: px(0.0),
             scroll_to_cursor_pending: false,
+            edit_rev: 0,
+            layout_cache: None,
             last_layout: None,
             last_bounds: None,
             last_line_height: px(DEFAULT_LINE_HEIGHT),
+            last_edit_kind: LastEditKind::Other,
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             clipboard_image_seq: 0,
+            #[cfg(test)]
+            shape_calls: std::cell::Cell::new(0),
         }
     }
 
@@ -371,6 +393,8 @@ impl TextEditor {
     pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
         if self.options.masked != masked {
             self.options.masked = masked;
+            self.bump_edit_rev();
+            self.layout_cache = None;
             self.last_layout = None;
             cx.notify();
         }
@@ -381,13 +405,20 @@ impl TextEditor {
         self.options.masked
     }
 
-    /// Update the placeholder string dynamically.
+    /// Update the placeholder string dynamically (no-op when unchanged).
     pub fn set_placeholder(
         &mut self,
         placeholder: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        self.placeholder = placeholder.into();
+        let next = placeholder.into();
+        if self.placeholder == next {
+            return;
+        }
+        self.placeholder = next;
+        if self.content.is_empty() {
+            self.bump_edit_rev();
+        }
         cx.notify();
     }
 
@@ -409,6 +440,8 @@ impl TextEditor {
         self.scroll_x = px(0.0);
         self.scroll_y = px(0.0);
         self.scroll_to_cursor_pending = true;
+        self.last_edit_kind = LastEditKind::Other;
+        self.bump_edit_rev();
         self.undo_stack.clear();
         self.redo_stack.clear();
         cx.emit(TextEditorEvent::Change(self.content.clone()));
@@ -450,6 +483,8 @@ impl TextEditor {
         self.marked_range = None;
         self.preferred_x = None;
         self.scroll_to_cursor_pending = true;
+        self.last_edit_kind = LastEditKind::Other;
+        self.bump_edit_rev();
         cx.emit(TextEditorEvent::Change(self.content.clone()));
         cx.emit(TextEditorEvent::CursorMoved {
             byte_offset: new_cursor,
@@ -552,6 +587,44 @@ impl TextEditor {
         self.redo_stack.clear();
     }
 
+    const fn bump_edit_rev(&mut self) {
+        self.edit_rev = self.edit_rev.wrapping_add(1);
+    }
+
+    fn clear_marked_range_for_commit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.marked_range.take().is_some() {
+            self.last_edit_kind = LastEditKind::Other;
+            self.bump_edit_rev();
+            cx.emit(TextEditorEvent::Change(self.content.clone()));
+            return true;
+        }
+        false
+    }
+
+    fn layout_key(
+        &self,
+        wrap_width: Option<Pixels>,
+        line_height: Pixels,
+        font_size: Pixels,
+        is_dark: bool,
+    ) -> EditorLayoutKey {
+        let effective_wrap = normalize_wrap_width(self.mode, wrap_width);
+        EditorLayoutKey {
+            edit_rev: self.edit_rev,
+            wrap_width_bits: effective_wrap.map(pixels_to_bits),
+            line_height_bits: pixels_to_bits(line_height),
+            font_size_bits: pixels_to_bits(font_size),
+            masked: self.options.masked,
+            is_dark,
+        }
+    }
+
+    fn cached_layout(&self, key: EditorLayoutKey) -> Option<Rc<EditorLayout>> {
+        self.layout_cache
+            .as_ref()
+            .and_then(|(cached_key, layout)| (*cached_key == key).then(|| Rc::clone(layout)))
+    }
+
     fn restore_snapshot(&mut self, snapshot: EditSnapshot, cx: &mut Context<Self>) {
         self.content = snapshot.content;
         let start = utf16::clamp_char_boundary(&self.content, snapshot.selected_range.start);
@@ -561,6 +634,8 @@ impl TextEditor {
         self.marked_range = None;
         self.preferred_x = None;
         self.scroll_to_cursor_pending = true;
+        self.last_edit_kind = LastEditKind::Other;
+        self.bump_edit_rev();
         cx.emit(TextEditorEvent::Change(self.content.clone()));
         cx.emit(TextEditorEvent::CursorMoved {
             byte_offset: self.cursor_byte_offset(),
@@ -621,6 +696,7 @@ impl TextEditor {
         let clamped = utf16::clamp_grapheme_boundary(&self.content, offset);
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
+        self.last_edit_kind = LastEditKind::Other;
         self.scroll_to_cursor_pending = true;
         cx.emit(TextEditorEvent::CursorMoved {
             byte_offset: clamped,
@@ -639,6 +715,24 @@ impl TextEditor {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.last_edit_kind = LastEditKind::Other;
+        self.scroll_to_cursor_pending = true;
+        cx.emit(TextEditorEvent::CursorMoved {
+            byte_offset: self.cursor_byte_offset(),
+        });
+        cx.notify();
+    }
+
+    fn set_drag_selection(&mut self, range: Range<usize>, reversed: bool, cx: &mut Context<Self>) {
+        let start = utf16::clamp_grapheme_boundary(&self.content, range.start);
+        let end = utf16::clamp_grapheme_boundary(&self.content, range.end);
+        let ordered = if start <= end { start..end } else { end..start };
+        if self.selected_range == ordered && self.selection_reversed == reversed {
+            return;
+        }
+        self.selected_range = ordered;
+        self.selection_reversed = reversed;
+        self.last_edit_kind = LastEditKind::Other;
         self.scroll_to_cursor_pending = true;
         cx.emit(TextEditorEvent::CursorMoved {
             byte_offset: self.cursor_byte_offset(),
@@ -855,6 +949,7 @@ impl TextEditor {
             self.selected_range = 0..self.content.len();
             self.selection_reversed = false;
             self.preferred_x = None;
+            self.last_edit_kind = LastEditKind::Other;
             cx.emit(TextEditorEvent::CursorMoved {
                 byte_offset: self.content.len(),
             });
@@ -862,6 +957,14 @@ impl TextEditor {
             return true;
         }
         if key.eq_ignore_ascii_case("c") && !mods.shift {
+            if self.options.masked {
+                return true;
+            }
+            if self.selected_range.is_empty() {
+                // Allow Cmd+C to propagate to read-only selectable chat/code text when the
+                // editor itself has no active selection.
+                return false;
+            }
             self.handle_copy(cx);
             return true;
         }
@@ -932,7 +1035,40 @@ impl TextEditor {
             self.handle_forward_delete(gpui::Modifiers::none(), cx);
             return true;
         }
+        if key.eq_ignore_ascii_case("u") && !mods.shift {
+            if self.selected_range.is_empty() {
+                let start = utf16::line_start_offset(&self.content, cursor);
+                if cursor > start {
+                    self.delete_range(start..cursor, cx);
+                }
+            } else {
+                let range = self.selected_range.clone();
+                self.delete_range(range, cx);
+            }
+            return true;
+        }
+        if key.eq_ignore_ascii_case("w") && !mods.shift {
+            if self.selected_range.is_empty() {
+                if cursor > 0 {
+                    let start = utf16::prev_word_boundary(&self.content, cursor);
+                    self.delete_range(start..cursor, cx);
+                }
+            } else {
+                let range = self.selected_range.clone();
+                self.delete_range(range, cx);
+            }
+            return true;
+        }
         false
+    }
+
+    fn move_or_select(&mut self, target: usize, extend: bool, cx: &mut Context<Self>) {
+        self.preferred_x = None;
+        if extend {
+            self.select_to(target, cx);
+        } else {
+            self.move_to(target, cx);
+        }
     }
 
     fn handle_navigation_key(
@@ -953,12 +1089,7 @@ impl TextEditor {
                 } else {
                     utf16::prev_grapheme_boundary(&self.content, cursor)
                 };
-                self.preferred_x = None;
-                if mods.shift {
-                    self.select_to(target, cx);
-                } else {
-                    self.move_to(target, cx);
-                }
+                self.move_or_select(target, mods.shift, cx);
                 true
             }
             "right" => {
@@ -971,22 +1102,15 @@ impl TextEditor {
                 } else {
                     utf16::next_grapheme_boundary(&self.content, cursor)
                 };
-                self.preferred_x = None;
-                if mods.shift {
-                    self.select_to(target, cx);
-                } else {
-                    self.move_to(target, cx);
-                }
+                self.move_or_select(target, mods.shift, cx);
                 true
             }
             "up" => {
                 if mods.platform {
-                    self.preferred_x = None;
-                    if mods.shift {
-                        self.select_to(0, cx);
-                    } else {
-                        self.move_to(0, cx);
-                    }
+                    self.move_or_select(0, mods.shift, cx);
+                } else if mods.alt {
+                    let target = utf16::prev_paragraph_boundary(&self.content, cursor);
+                    self.move_or_select(target, mods.shift, cx);
                 } else {
                     self.move_vertical(-1, mods.shift, cx);
                 }
@@ -994,13 +1118,10 @@ impl TextEditor {
             }
             "down" => {
                 if mods.platform {
-                    self.preferred_x = None;
-                    let end = self.content.len();
-                    if mods.shift {
-                        self.select_to(end, cx);
-                    } else {
-                        self.move_to(end, cx);
-                    }
+                    self.move_or_select(self.content.len(), mods.shift, cx);
+                } else if mods.alt {
+                    let target = utf16::next_paragraph_boundary(&self.content, cursor);
+                    self.move_or_select(target, mods.shift, cx);
                 } else {
                     self.move_vertical(1, mods.shift, cx);
                 }
@@ -1012,12 +1133,7 @@ impl TextEditor {
                 } else {
                     utf16::line_start_offset(&self.content, cursor)
                 };
-                self.preferred_x = None;
-                if mods.shift {
-                    self.select_to(target, cx);
-                } else {
-                    self.move_to(target, cx);
-                }
+                self.move_or_select(target, mods.shift, cx);
                 true
             }
             "end" => {
@@ -1026,12 +1142,7 @@ impl TextEditor {
                 } else {
                     utf16::line_end_offset(&self.content, cursor)
                 };
-                self.preferred_x = None;
-                if mods.shift {
-                    self.select_to(target, cx);
-                } else {
-                    self.move_to(target, cx);
-                }
+                self.move_or_select(target, mods.shift, cx);
                 true
             }
             _ => false,
@@ -1043,23 +1154,41 @@ impl TextEditor {
         let mods = ks.modifiers;
         let key = ks.key.as_str();
 
-        // CRITICAL macOS IME GUARD: never intercept Enter, Escape, Backspace, Delete, or arrows
-        // while an IME preedit session (`marked_range`) is active.
+        // CRITICAL macOS IME GUARD: never intercept Enter, Escape, Backspace, Delete, arrows, or
+        // destructive Cmd/Ctrl editing shortcuts while an IME preedit session (`marked_range`) is
+        // active, and stop propagation so ancestor views do not trigger shortcuts mid-composition.
         if self.is_composing() {
-            if matches!(
-                key,
-                "enter"
-                    | "escape"
-                    | "backspace"
-                    | "delete"
-                    | "left"
-                    | "right"
-                    | "up"
-                    | "down"
-                    | "home"
-                    | "end"
-                    | "tab"
-            ) {
+            let block_cmd = mods.platform
+                && !mods.control
+                && !mods.alt
+                && matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "a" | "c" | "v" | "x" | "z"
+                );
+            let block_ctrl = mods.control
+                && !mods.platform
+                && !mods.alt
+                && matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "a" | "d" | "e" | "h" | "k" | "u" | "w"
+                );
+            if block_cmd
+                || block_ctrl
+                || matches!(
+                    key,
+                    "enter"
+                        | "escape"
+                        | "backspace"
+                        | "delete"
+                        | "left"
+                        | "right"
+                        | "up"
+                        | "down"
+                        | "home"
+                        | "end"
+                        | "tab"
+                )
+            {
                 cx.stop_propagation();
             }
             return;
@@ -1133,28 +1262,34 @@ impl TextEditor {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle);
-        self.marked_range = None;
+        let _ = self.clear_marked_range_for_commit(cx);
         self.preferred_x = None;
+        self.last_edit_kind = LastEditKind::Other;
 
         let offset = self.byte_offset_for_point(event.position);
         if event.click_count >= 3 {
-            self.drag_state = DragState::Idle;
             let start = utf16::line_start_offset(&self.content, offset);
             let end = utf16::line_end_offset(&self.content, offset);
-            self.selected_range = start..end;
+            let anchor = start..end;
+            self.drag_state = DragState::SelectingLines {
+                anchor_range: anchor.clone(),
+            };
+            self.selected_range = anchor;
             self.selection_reversed = false;
             cx.emit(TextEditorEvent::CursorMoved { byte_offset: end });
             cx.notify();
         } else if event.click_count == 2 {
-            self.drag_state = DragState::Idle;
-            let range = utf16::word_range_at(&self.content, offset);
-            let end = range.end;
-            self.selected_range = range;
+            let anchor = utf16::word_range_at(&self.content, offset);
+            let end = anchor.end;
+            self.drag_state = DragState::SelectingWords {
+                anchor_range: anchor.clone(),
+            };
+            self.selected_range = anchor;
             self.selection_reversed = false;
             cx.emit(TextEditorEvent::CursorMoved { byte_offset: end });
             cx.notify();
         } else {
-            self.drag_state = DragState::Selecting;
+            self.drag_state = DragState::SelectingChars;
             if event.modifiers.shift {
                 self.select_to(offset, cx);
             } else {
@@ -1170,13 +1305,38 @@ impl TextEditor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.drag_state == DragState::Selecting {
-            if event.pressed_button != Some(MouseButton::Left) {
-                self.drag_state = DragState::Idle;
-                return;
+        if matches!(self.drag_state, DragState::Idle) {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.drag_state = DragState::Idle;
+            return;
+        }
+        let offset = self.byte_offset_for_point(event.position);
+        match self.drag_state.clone() {
+            DragState::Idle => {}
+            DragState::SelectingChars => {
+                self.select_to(offset, cx);
             }
-            let offset = self.byte_offset_for_point(event.position);
-            self.select_to(offset, cx);
+            DragState::SelectingWords { anchor_range } => {
+                let current = utf16::word_range_at(&self.content, offset);
+                let (start, end, reversed) = if current.start < anchor_range.start {
+                    (current.start, anchor_range.end, true)
+                } else {
+                    (anchor_range.start, current.end.max(anchor_range.end), false)
+                };
+                self.set_drag_selection(start..end, reversed, cx);
+            }
+            DragState::SelectingLines { anchor_range } => {
+                let line_start = utf16::line_start_offset(&self.content, offset);
+                let line_end = utf16::line_end_offset(&self.content, offset);
+                let (start, end, reversed) = if line_start < anchor_range.start {
+                    (line_start, anchor_range.end, true)
+                } else {
+                    (anchor_range.start, line_end.max(anchor_range.end), false)
+                };
+                self.set_drag_selection(start..end, reversed, cx);
+            }
         }
     }
 
@@ -1251,7 +1411,8 @@ impl TextEditor {
                 if this.focus_state != FocusState::Blurred {
                     this.focus_state = FocusState::Blurred;
                     this.drag_state = DragState::Idle;
-                    this.marked_range = None;
+                    this.last_edit_kind = LastEditKind::Other;
+                    let _ = this.clear_marked_range_for_commit(cx);
                     cx.emit(TextEditorEvent::Blur);
                     cx.notify();
                 }
@@ -1338,15 +1499,16 @@ impl TextEditor {
         theme: &MedalTheme,
         window: &Window,
     ) -> EditorLayout {
+        #[cfg(test)]
+        self.shape_calls
+            .set(self.shape_calls.get().saturating_add(1));
+
         let font_size = text_style.font_size.to_pixels(window.rem_size());
         let display_text = self.display_text();
         let is_placeholder = self.content.is_empty();
         let runs = self.build_text_runs(&display_text, text_style, theme);
 
-        let effective_wrap = match self.mode {
-            TextEditorMode::SingleLine => None,
-            TextEditorMode::Multiline { .. } => wrap_width.filter(|w| *w > px(1.0)),
-        };
+        let effective_wrap = normalize_wrap_width(self.mode, wrap_width);
 
         let shaped_lines = window
             .text_system()
@@ -1380,10 +1542,7 @@ impl TextEditor {
             font_size,
             total_height,
             max_line_width,
-            wrap_width: effective_wrap,
             is_placeholder,
-            masked: self.options.masked,
-            content_hash: hash_editor_content(&self.content),
         }
     }
 
@@ -1477,6 +1636,8 @@ impl EntityInputHandler for TextEditor {
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.marked_range.take().is_some() {
+            self.last_edit_kind = LastEditKind::Other;
+            self.bump_edit_rev();
             cx.notify();
         }
     }
@@ -1500,20 +1661,53 @@ impl EntityInputHandler for TextEditor {
             return;
         }
 
-        // If a pre-composition snapshot was already captured when composition started, keep that
-        // single snapshot (even when AppKit passes an explicit `replacement_range`) so Cmd+Z
-        // reverts the entire committed CJK phrase rather than restoring raw preedit text.
-        if !was_composing {
-            self.push_undo_snapshot();
-        }
+        // Coalesce contiguous interactive single-grapheme typing into word-level undo chunks
+        // (merging trailing spaces with the preceding word and starting a new undo snapshot at
+        // the beginning of each word), while preserving pre-composition snapshots when committing
+        // an IME phrase.
+        let single_inline_grapheme = !was_composing
+            && range.is_empty()
+            && !sanitized.is_empty()
+            && !sanitized.contains('\n')
+            && sanitized.graphemes(true).count() == 1;
+
+        let new_cursor = range.start + sanitized.len();
+        let next_edit_kind = if single_inline_grapheme {
+            let is_ws = sanitized.chars().all(char::is_whitespace);
+            let should_coalesce = match self.last_edit_kind {
+                LastEditKind::TypingWord { cursor_end } => cursor_end == range.start,
+                LastEditKind::TypingWhitespace { cursor_end } => is_ws && cursor_end == range.start,
+                LastEditKind::Other => false,
+            };
+            if should_coalesce {
+                self.redo_stack.clear();
+            } else {
+                self.push_undo_snapshot();
+            }
+            if is_ws {
+                LastEditKind::TypingWhitespace {
+                    cursor_end: new_cursor,
+                }
+            } else {
+                LastEditKind::TypingWord {
+                    cursor_end: new_cursor,
+                }
+            }
+        } else {
+            if !was_composing {
+                self.push_undo_snapshot();
+            }
+            LastEditKind::Other
+        };
 
         self.content.replace_range(range.clone(), &sanitized);
-        let new_cursor = range.start + sanitized.len();
         self.selected_range = new_cursor..new_cursor;
         self.selection_reversed = false;
         self.marked_range = None;
         self.preferred_x = None;
         self.scroll_to_cursor_pending = true;
+        self.last_edit_kind = next_edit_kind;
+        self.bump_edit_rev();
 
         cx.emit(TextEditorEvent::Change(self.content.clone()));
         cx.emit(TextEditorEvent::CursorMoved {
@@ -1574,6 +1768,8 @@ impl EntityInputHandler for TextEditor {
         self.selection_reversed = false;
         self.preferred_x = None;
         self.scroll_to_cursor_pending = true;
+        self.last_edit_kind = LastEditKind::Other;
+        self.bump_edit_rev();
 
         cx.emit(TextEditorEvent::Change(self.content.clone()));
         cx.emit(TextEditorEvent::CursorMoved {
@@ -1590,42 +1786,34 @@ impl EntityInputHandler for TextEditor {
         cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = utf16::range_from_utf16(&self.content, &range_utf16);
-        let content_hash = hash_editor_content(&self.content);
-        let stale = self.last_layout.as_ref().is_none_or(|layout| {
-            layout.is_placeholder != self.content.is_empty()
-                || layout.masked != self.options.masked
-                || layout.content_hash != content_hash
-        });
-        if stale {
-            let theme = cx
-                .try_global::<MedalTheme>()
-                .copied()
-                .unwrap_or_else(MedalTheme::dark);
-            let mut text_style = window.text_style();
-            let font_size = self
-                .last_layout
-                .as_ref()
-                .map_or_else(MedalTheme::text_md, |layout| layout.font_size);
-            text_style.font_size = font_size.into();
-            let wrap = match self.mode {
-                TextEditorMode::SingleLine => None,
-                TextEditorMode::Multiline { .. } => {
-                    (element_bounds.size.width > px(1.0)).then_some(element_bounds.size.width)
-                }
-            };
-            self.last_layout = Some(self.shape_editor_layout(
+        let theme = cx
+            .try_global::<MedalTheme>()
+            .copied()
+            .unwrap_or_else(MedalTheme::dark);
+        let mut text_style = window.text_style();
+        text_style.font_family = MedalTheme::ui_font();
+        let resolved_font_size = self
+            .last_layout
+            .as_ref()
+            .map_or_else(MedalTheme::text_md, |layout| layout.font_size);
+        text_style.font_size = resolved_font_size.into();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let wrap = normalize_wrap_width(self.mode, Some(element_bounds.size.width));
+        let key = self.layout_key(wrap, self.last_line_height, font_size, theme.is_dark);
+
+        let layout = if let Some(cached) = self.cached_layout(key) {
+            cached
+        } else {
+            let shaped = Rc::new(self.shape_editor_layout(
                 wrap,
                 self.last_line_height,
                 &text_style,
                 &theme,
                 window,
             ));
-        }
-        let Some(layout) = self.last_layout.as_ref() else {
-            return Some(Bounds::new(
-                element_bounds.origin,
-                size(px(CARET_WIDTH), self.last_line_height),
-            ));
+            self.layout_cache = Some((key, Rc::clone(&shaped)));
+            self.last_layout = Some(Rc::clone(&shaped));
+            shaped
         };
 
         let start_display = self.content_to_display_offset(range.start);
@@ -1671,13 +1859,16 @@ struct TextEditorElement {
     theme: MedalTheme,
 }
 
+type CachedEditorLayout = (EditorLayoutKey, Rc<EditorLayout>);
+type MeasuredLayoutSlot = Rc<RefCell<Option<CachedEditorLayout>>>;
+
 struct RequestLayoutState {
-    measured_layout: Rc<RefCell<Option<EditorLayout>>>,
+    measured_layout: MeasuredLayoutSlot,
     line_height: Pixels,
 }
 
 struct PrepaintState {
-    layout: Option<EditorLayout>,
+    layout: Option<CachedEditorLayout>,
     selection_quads: Vec<PaintQuad>,
     caret_quad: Option<PaintQuad>,
     scroll_x: Pixels,
@@ -1713,7 +1904,7 @@ impl Element for TextEditorElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let line_height = window.line_height();
         let mode = self.editor.read(cx).mode;
-        let measured_layout: Rc<RefCell<Option<EditorLayout>>> = Rc::new(RefCell::new(None));
+        let measured_layout: MeasuredLayoutSlot = Rc::new(RefCell::new(None));
 
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
@@ -1730,6 +1921,7 @@ impl Element for TextEditorElement {
                 // Capture the active Div text style BEFORE Taffy invokes the measure closure
                 // (GPUI pops `text_style_stack` after `request_layout` returns).
                 let captured_text_style = window.text_style();
+                let font_size = captured_text_style.font_size.to_pixels(window.rem_size());
 
                 window.request_measured_layout(
                     style,
@@ -1738,18 +1930,33 @@ impl Element for TextEditorElement {
                             AvailableSpace::Definite(w) => Some(w),
                             AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
                         });
-                        let shaped = editor.read(cx).shape_editor_layout(
-                            width,
-                            line_height,
-                            &captured_text_style,
-                            &theme,
-                            window,
-                        );
+                        let ed = editor.read(cx);
+                        let key = ed.layout_key(width, line_height, font_size, theme.is_dark);
+
+                        let shaped = if let Some(cached) = ed.cached_layout(key) {
+                            cached
+                        } else if let Some(cached) = slot
+                            .borrow()
+                            .as_ref()
+                            .and_then(|(k, layout)| (*k == key).then(|| Rc::clone(layout)))
+                        {
+                            cached
+                        } else {
+                            let fresh = Rc::new(ed.shape_editor_layout(
+                                width,
+                                line_height,
+                                &captured_text_style,
+                                &theme,
+                                window,
+                            ));
+                            *slot.borrow_mut() = Some((key, Rc::clone(&fresh)));
+                            fresh
+                        };
+
                         let visible_rows = shaped.total_visual_rows().clamp(min_rows, max_rows);
                         let height = known_dimensions
                             .height
                             .unwrap_or_else(|| line_height * u32_to_f32(visible_rows));
-                        *slot.borrow_mut() = Some(shaped);
                         size(width.unwrap_or(px(0.0)), height)
                     },
                 )
@@ -1776,31 +1983,26 @@ impl Element for TextEditorElement {
     ) -> Self::PrepaintState {
         let editor = self.editor.read(cx);
         let line_height = request_layout.line_height;
-        let expected_wrap = match editor.mode {
-            TextEditorMode::SingleLine => None,
-            TextEditorMode::Multiline { .. } => {
-                (bounds.size.width > px(1.0)).then_some(bounds.size.width)
-            }
-        };
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let expected_wrap = normalize_wrap_width(editor.mode, Some(bounds.size.width));
+        let key = editor.layout_key(expected_wrap, line_height, font_size, self.theme.is_dark);
 
-        let cached = request_layout.measured_layout.borrow_mut().take();
-        let layout = match cached {
-            Some(existing)
-                if existing.wrap_width == expected_wrap
-                    && existing.masked == editor.options.masked =>
-            {
-                existing
-            }
-            _ => {
-                let text_style = window.text_style();
-                editor.shape_editor_layout(
-                    expected_wrap,
-                    line_height,
-                    &text_style,
-                    &self.theme,
-                    window,
-                )
-            }
+        let layout = if let Some(cached) = editor.cached_layout(key) {
+            cached
+        } else if let Some((slot_key, existing)) =
+            request_layout.measured_layout.borrow_mut().take()
+            && slot_key == key
+        {
+            existing
+        } else {
+            Rc::new(editor.shape_editor_layout(
+                expected_wrap,
+                line_height,
+                &text_style,
+                &self.theme,
+                window,
+            ))
         };
 
         let cursor_display = editor.content_to_display_offset(editor.cursor_byte_offset());
@@ -1837,7 +2039,7 @@ impl Element for TextEditorElement {
         };
 
         PrepaintState {
-            layout: Some(layout),
+            layout: Some((key, layout)),
             selection_quads,
             caret_quad,
             scroll_x,
@@ -1865,7 +2067,7 @@ impl Element for TextEditorElement {
         let scroll_x = prepaint.scroll_x;
         let scroll_y = prepaint.scroll_y;
         let is_focused = focus_handle.is_focused(window);
-        let Some(layout) = prepaint.layout.take() else {
+        let Some((layout_key, layout)) = prepaint.layout.take() else {
             return;
         };
 
@@ -1896,6 +2098,7 @@ impl Element for TextEditorElement {
 
         let line_height = request_layout.line_height;
         self.editor.update(cx, |editor, _cx| {
+            editor.layout_cache = Some((layout_key, Rc::clone(&layout)));
             editor.last_layout = Some(layout);
             editor.last_bounds = Some(bounds);
             editor.last_line_height = line_height;
@@ -1951,6 +2154,17 @@ impl Render for TextEditor {
             theme,
         })
     }
+}
+
+fn normalize_wrap_width(mode: TextEditorMode, wrap_width: Option<Pixels>) -> Option<Pixels> {
+    match mode {
+        TextEditorMode::SingleLine => None,
+        TextEditorMode::Multiline { .. } => wrap_width.filter(|w| *w > px(1.0)),
+    }
+}
+
+fn pixels_to_bits(value: Pixels) -> u32 {
+    f32::from(value).to_bits()
 }
 
 fn wrap_boundary_byte_index(wrapped: &WrappedLine, boundary: gpui::WrapBoundary) -> Option<usize> {
@@ -2419,5 +2633,286 @@ mod tests {
         assert!(!exposed.contains("secret"));
         assert_eq!(exposed.chars().count(), 15);
         assert!(exposed.chars().all(|c| c == '•'));
+    }
+
+    #[gpui::test]
+    fn set_placeholder_is_noop_when_unchanged_and_editor_layout_caches_across_frames(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, _events, vcx) = setup_editor(
+            TextEditorMode::Multiline {
+                min_rows: 2,
+                max_rows: 5,
+            },
+            cx,
+        );
+
+        let (initial_rev, initial_shapes) =
+            editor.read_with(vcx, |ed, _| (ed.edit_rev, ed.shape_calls.get()));
+        assert!(initial_shapes >= 1);
+
+        // Calling `set_placeholder` with the identical string must not bump `edit_rev` or re-shape.
+        editor.update(vcx, |ed, cx| {
+            ed.set_placeholder("Placeholder", cx);
+        });
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert_eq!(ed.edit_rev, initial_rev);
+            assert_eq!(ed.shape_calls.get(), initial_shapes);
+        });
+
+        // Forcing re-renders without mutating text must reuse the cached `EditorLayout`.
+        editor.update(vcx, |_ed, cx| cx.notify());
+        vcx.run_until_parked();
+        editor.update(vcx, |_ed, cx| cx.notify());
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert_eq!(ed.shape_calls.get(), initial_shapes);
+        });
+
+        // Changing placeholder while empty invalidates and re-shapes once.
+        editor.update(vcx, |ed, cx| {
+            ed.set_placeholder("Ask anything...", cx);
+        });
+        vcx.run_until_parked();
+        let after_placeholder_shapes = editor.read_with(vcx, |ed, _| {
+            assert_ne!(ed.edit_rev, initial_rev);
+            ed.shape_calls.get()
+        });
+        assert_eq!(after_placeholder_shapes, initial_shapes + 1);
+
+        // Editing text invalidates and re-shapes once; subsequent cursor moves hit the cache.
+        editor.update(vcx, |ed, cx| {
+            ed.set_text("hello cached layout", cx);
+        });
+        vcx.run_until_parked();
+        let after_text_shapes = editor.read_with(vcx, |ed, _| ed.shape_calls.get());
+        assert_eq!(after_text_shapes, after_placeholder_shapes + 1);
+
+        vcx.simulate_keystrokes("left left shift-right");
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert_eq!(ed.shape_calls.get(), after_text_shapes);
+        });
+    }
+
+    #[gpui::test]
+    fn interactive_typing_coalesces_undo_by_word(cx: &mut TestAppContext) {
+        let (editor, _events, vcx) = setup_editor(TextEditorMode::SingleLine, cx);
+
+        editor.update_in(vcx, |ed, window, cx| {
+            for ch in "hello world".chars() {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                ed.replace_text_in_range(None, s, window, cx);
+            }
+            assert_eq!(ed.text(), "hello world");
+            // Two word-level undo snapshots: `""` (before `"hello "`) and `"hello "` (before `"world"`).
+            assert_eq!(ed.undo_stack.len(), 2);
+
+            ed.undo(cx);
+            assert_eq!(ed.text(), "hello ");
+            ed.undo(cx);
+            assert_eq!(ed.text(), "");
+        });
+    }
+
+    #[gpui::test]
+    fn double_and_triple_click_drag_extends_by_word_and_line(cx: &mut TestAppContext) {
+        let (editor, _events, vcx) = setup_editor(
+            TextEditorMode::Multiline {
+                min_rows: 3,
+                max_rows: 6,
+            },
+            cx,
+        );
+
+        editor.update(vcx, |ed, cx| {
+            ed.set_text("alpha beta gamma\nsecond line here\nthird line", cx);
+        });
+        vcx.run_until_parked();
+
+        let (bounds, line_height) = editor.read_with(vcx, |ed, _| {
+            (ed.last_bounds.expect("painted bounds"), ed.last_line_height)
+        });
+
+        let point_at_byte = |ed: &TextEditor, offset: usize| {
+            let layout = ed.last_layout.as_ref().expect("painted layout");
+            let pos = layout.position_for_display_offset(ed.content_to_display_offset(offset));
+            point(
+                bounds.left() + pos.x + px(2.0),
+                bounds.top() + pos.y + line_height * 0.5,
+            )
+        };
+
+        // Double-click "beta" then drag right into "gamma" -> selects "beta gamma".
+        let (beta_pt, gamma_pt, alpha_pt, line1_pt, line2_pt) = editor.read_with(vcx, |ed, _| {
+            (
+                point_at_byte(ed, "alpha ".len() + 1),
+                point_at_byte(ed, "alpha beta ".len() + 2),
+                point_at_byte(ed, 1),
+                point_at_byte(ed, 3),
+                point_at_byte(ed, "alpha beta gamma\n".len() + 4),
+            )
+        });
+
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: beta_pt,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseMoveEvent {
+            position: gamma_pt,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::none(),
+        });
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert_eq!(&ed.text()[ed.selected_byte_range()], "beta gamma");
+        });
+
+        // Dragging backward past the anchor word extends to include "alpha" through "beta".
+        vcx.simulate_event(MouseMoveEvent {
+            position: alpha_pt,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::none(),
+        });
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert_eq!(&ed.text()[ed.selected_byte_range()], "alpha beta");
+            assert!(ed.selection_reversed);
+        });
+        vcx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: alpha_pt,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+        });
+
+        // Triple-click line 1 then drag onto line 2 -> selects both lines completely.
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: line1_pt,
+            modifiers: Modifiers::none(),
+            click_count: 3,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseMoveEvent {
+            position: line2_pt,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::none(),
+        });
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert_eq!(
+                &ed.text()[ed.selected_byte_range()],
+                "alpha beta gamma\nsecond line here"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn ime_guards_cmd_shortcuts_and_mouse_down_commits_marked_range(cx: &mut TestAppContext) {
+        let (editor, events, vcx) = setup_editor(TextEditorMode::SingleLine, cx);
+
+        editor.update(vcx, |ed, cx| ed.set_text("hello ", cx));
+        vcx.write_to_clipboard(ClipboardItem::new_string("PASTE".to_owned()));
+        vcx.run_until_parked();
+
+        editor.update_in(vcx, |ed, window, cx| {
+            ed.replace_and_mark_text_in_range(None, "nihao", Some(5..5), window, cx);
+            assert!(ed.is_composing());
+        });
+
+        // Cmd+Z, Cmd+V, Ctrl+W, Ctrl+U must NOT mutate the buffer while composing.
+        vcx.simulate_keystrokes("cmd-z cmd-v ctrl-w ctrl-u");
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert!(ed.is_composing());
+            assert_eq!(ed.text(), "hello nihao");
+        });
+
+        // Mouse down commits/clears marked range cleanly and emits Change.
+        let click_pos = editor.read_with(vcx, |ed, _| {
+            let bounds = ed.last_bounds.expect("painted bounds");
+            point(bounds.left() + px(4.0), bounds.top() + px(4.0))
+        });
+        events.borrow_mut().clear();
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: click_pos,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert!(!ed.is_composing());
+            assert_eq!(ed.text(), "hello nihao");
+        });
+        assert!(
+            events
+                .borrow()
+                .contains(&TextEditorEvent::Change("hello nihao".to_owned()))
+        );
+    }
+
+    #[gpui::test]
+    fn macos_option_up_down_and_ctrl_u_w_shortcuts(cx: &mut TestAppContext) {
+        let (editor, _events, vcx) = setup_editor(
+            TextEditorMode::Multiline {
+                min_rows: 3,
+                max_rows: 6,
+            },
+            cx,
+        );
+
+        editor.update(vcx, |ed, cx| {
+            ed.set_text("para one\n\npara two\npara three", cx);
+        });
+        vcx.run_until_parked();
+
+        // Option+Up from end of "para three" jumps to start of "para three".
+        vcx.simulate_keystrokes("alt-up");
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert_eq!(ed.cursor_byte_offset(), "para one\n\npara two\n".len());
+        });
+
+        // Option+Up again jumps to start of "para two".
+        vcx.simulate_keystrokes("alt-up");
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert_eq!(ed.cursor_byte_offset(), "para one\n\n".len());
+        });
+
+        // Option+Up again skips blank line to start of "para one" (0).
+        vcx.simulate_keystrokes("alt-up");
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert_eq!(ed.cursor_byte_offset(), 0);
+        });
+
+        // Shift+Option+Down selects "para one".
+        vcx.simulate_keystrokes("shift-alt-down");
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert_eq!(&ed.text()[ed.selected_byte_range()], "para one");
+        });
+
+        // Move to end of buffer, Ctrl+W deletes "three", Ctrl+U deletes "para ".
+        vcx.simulate_keystrokes("cmd-down ctrl-w");
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert_eq!(ed.text(), "para one\n\npara two\npara ");
+        });
+
+        vcx.simulate_keystrokes("ctrl-u");
+        vcx.run_until_parked();
+        editor.read_with(vcx, |ed, _| {
+            assert_eq!(ed.text(), "para one\n\npara two\n");
+        });
     }
 }

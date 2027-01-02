@@ -10,22 +10,22 @@
 pub mod message;
 pub mod tool_card;
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, BoxShadow, Context, ElementId, Entity, EventEmitter,
+    AnyElement, App, AppContext as _, BoxShadow, Context, ElementId, Entity, EventEmitter,
     FontWeight, Image, InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, hsla, list, point, pulsating_between, px,
+    ParentElement as _, Render, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, hsla, list, point, px,
 };
-use medal_protocol::{SessionId, ToolCallId, TurnId};
+use medal_protocol::{PolicyMode, SessionId, StopReason, ToolCallId, TurnId};
 
 use crate::state::SessionViewModel;
 use crate::state::reducer::SessionModel;
@@ -38,12 +38,175 @@ use crate::ui::chat::message::{
     try_build_thumbnail_image,
 };
 use crate::ui::chat::tool_card::{
-    SpillOutputState, ToolCardActions, ToolCardRenderContext, read_spill_preview, render_tool_card,
+    SpillOutputState, ToolCardActions, ToolCardRenderContext, format_tool_args_pretty,
+    read_spill_preview, render_tool_card,
 };
-use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, chrome};
+use crate::ui::primitives::diff_view::DiffExpandHandler;
+use crate::ui::primitives::icons::{self, IconName};
+use crate::ui::primitives::markdown::parse_streaming_markdown_cached;
+use crate::ui::primitives::pulse::{PulseCaret, PulseDot};
+use crate::ui::primitives::{ButtonSize, ButtonVariant, chrome};
 
 /// Default pixel overdraw passed to [`ListState::new`] for smooth high-refresh-rate scrolling.
 const LIST_OVERDRAW_PX: f32 = 320.0;
+
+/// Maximum decoded image thumbnails retained in [`ChatView`]'s LRU cache.
+const MAX_IMAGE_CACHE_ENTRIES: usize = 24;
+
+/// Maximum loaded spill-output previews retained in [`ChatView`]'s LRU cache.
+const MAX_SPILL_CACHE_ENTRIES: usize = 8;
+
+/// Maximum combined UTF-8 byte budget (`2 MiB`) for cached spill-output previews.
+const MAX_SPILL_CACHE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum historical thinking durations retained in [`ChatView`]'s LRU cache.
+const MAX_THINKING_DURATION_ENTRIES: usize = 256;
+
+/// Maximum cached pretty-printed expanded tool argument strings retained in [`ChatView`].
+const MAX_ARGS_CACHE_ENTRIES: usize = 64;
+
+/// Maximum combined UTF-8 byte budget (`512 KiB`) for cached pretty-printed tool arguments.
+const MAX_ARGS_CACHE_BYTES: usize = 512 * 1024;
+
+type ArgsCacheKey = (u64, bool, usize, bool);
+type ImageCache = BoundedLru<(u64, usize), Option<Arc<Image>>>;
+type ArgsCache = BoundedLru<ArgsCacheKey, Option<Arc<str>>>;
+
+/// Copyable snapshot of the `SessionViewModel` slices observed by [`ChatView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObservedSessionMeta {
+    session_id: Option<SessionId>,
+    hydration_generation: u64,
+    transcript_rev: u64,
+    streaming_rev: u64,
+    unread_count: usize,
+    vm_pinned: bool,
+    provider_ready: bool,
+    policy_mode: PolicyMode,
+    is_busy: bool,
+    rewind_points_len: usize,
+}
+
+impl ObservedSessionMeta {
+    fn capture(vm: &SessionViewModel) -> Self {
+        let revs = vm.revisions();
+        Self {
+            session_id: vm.model.session_id,
+            hydration_generation: vm.model.hydration_generation,
+            transcript_rev: revs.transcript,
+            streaming_rev: revs.streaming,
+            unread_count: vm.unread_count,
+            vm_pinned: vm.pinned_to_bottom,
+            provider_ready: vm.model.provider_ready,
+            policy_mode: vm.model.policy_mode,
+            is_busy: vm.model.is_busy,
+            rewind_points_len: vm.model.rewind_points.len(),
+        }
+    }
+}
+
+/// Compact bounded LRU cache supporting both entry-count and optional byte-budget eviction.
+struct BoundedLru<K, V> {
+    entries: HashMap<K, (V, usize, u64)>,
+    clock: u64,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: Option<usize>,
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedLru<K, V> {
+    fn new(max_entries: usize, max_bytes: Option<usize>) -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn peek(&self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|(v, _, _)| v)
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        if self.entries.contains_key(key) {
+            self.clock = self.clock.wrapping_add(1);
+            let tick = self.clock;
+            if let Some((v, _, last_used)) = self.entries.get_mut(key) {
+                *last_used = tick;
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: K, value: V, bytes: usize) {
+        if let Some((_, prev_bytes, _)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(key, (value, bytes, tick));
+        self.evict_if_needed();
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.clock = 0;
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.entries.len() > self.max_entries
+            || self
+                .max_bytes
+                .is_some_and(|cap| self.total_bytes > cap && self.entries.len() > 1)
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, tick))| *tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, removed_bytes, _)) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn spill_entry_bytes(state: &SpillOutputState) -> usize {
+    match state {
+        SpillOutputState::Loading => 0,
+        SpillOutputState::Loaded { content, .. } => content.len(),
+        SpillOutputState::Error(err) => err.len(),
+    }
+}
+
+fn collect_turn_indices(items: &[DesktopTranscriptItem]) -> Vec<usize> {
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, item)| {
+            matches!(item, DesktopTranscriptItem::UserMessage { .. }).then_some(ix)
+        })
+        .collect()
+}
 
 /// Events emitted by [`ChatView`] for [`crate::ui::shell::MainShell`] to coordinate actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,24 +227,29 @@ pub enum ChatViewEvent {
 
 #[derive(Debug, Clone, Copy)]
 struct StarterPromptSpec {
+    icon: IconName,
     label: &'static str,
     prompt: &'static str,
 }
 
 const STARTER_PROMPTS: [StarterPromptSpec; 4] = [
     StarterPromptSpec {
+        icon: IconName::Search,
         label: "Explore codebase",
         prompt: "Give me a concise overview of this workspace, its main modules, and entry points.",
     },
     StarterPromptSpec {
+        icon: IconName::FileDiff,
         label: "Review changes",
         prompt: "Inspect git status and uncommitted diffs, summarize the changes, and flag any bugs.",
     },
     StarterPromptSpec {
+        icon: IconName::Play,
         label: "Run tests",
         prompt: "Run the workspace test suite and summarize any warnings or failures.",
     },
     StarterPromptSpec {
+        icon: IconName::AlertTriangle,
         label: "Find bugs",
         prompt: "Audit this codebase for subtle bugs, fragile error paths, or missing regression tests.",
     },
@@ -186,13 +354,29 @@ pub fn build_row_fingerprints<S: BuildHasher>(
     spill_outputs: &HashMap<ToolCallId, SpillOutputState, S>,
     live_thinking_expanded: bool,
 ) -> Vec<RowFingerprint> {
+    build_row_fingerprints_with_lookup(
+        model,
+        |call_id| spill_outputs.get(call_id),
+        None,
+        live_thinking_expanded,
+    )
+}
+
+fn build_row_fingerprints_with_lookup<'a>(
+    model: &SessionModel,
+    spill_lookup: impl Fn(&ToolCallId) -> Option<&'a SpillOutputState>,
+    expanded_diffs: Option<&HashSet<u64>>,
+    live_thinking_expanded: bool,
+) -> Vec<RowFingerprint> {
     let has_tail = has_streaming_tail(model);
     let mut rows = Vec::with_capacity(model.items.len().saturating_add(usize::from(has_tail)));
 
     for item in &model.items {
         rows.push(RowFingerprint::Committed(fingerprint_committed_item(
             item,
-            spill_outputs,
+            model,
+            &spill_lookup,
+            expanded_diffs,
         )));
     }
 
@@ -257,9 +441,11 @@ pub fn compute_list_sync_action(
     }
 }
 
-fn fingerprint_committed_item<S: BuildHasher>(
+fn fingerprint_committed_item<'a>(
     item: &DesktopTranscriptItem,
-    spill_outputs: &HashMap<ToolCallId, SpillOutputState, S>,
+    model: &SessionModel,
+    spill_lookup: &impl Fn(&ToolCallId) -> Option<&'a SpillOutputState>,
+    expanded_diffs: Option<&HashSet<u64>>,
 ) -> CommittedRowFingerprint {
     match item {
         DesktopTranscriptItem::UserMessage {
@@ -294,21 +480,42 @@ fn fingerprint_committed_item<S: BuildHasher>(
             secondary_len: 0,
             state_bits: 0,
         },
-        DesktopTranscriptItem::ToolCall(card) => fingerprint_tool_card(card, spill_outputs),
+        DesktopTranscriptItem::ToolCall(card) => fingerprint_tool_card(
+            card,
+            model.tool_progress_lines(&card.call_id),
+            spill_lookup(&card.call_id),
+            expanded_diffs.is_some_and(|set| set.contains(&card.item_id)),
+        ),
         DesktopTranscriptItem::TurnFooter {
             id,
             usage,
+            stop_reason,
             duration_ms,
+            estimated_cost_usd,
             ..
-        } => CommittedRowFingerprint {
-            item_id: *id,
-            kind_tag: 5,
-            primary_len: usize::try_from(usage.total_tokens()).unwrap_or(usize::MAX),
-            secondary_len: duration_ms
-                .and_then(|d| usize::try_from(d).ok())
-                .unwrap_or(0),
-            state_bits: 0,
-        },
+        } => {
+            let stop_bits: u64 = match stop_reason {
+                StopReason::EndTurn => 1,
+                StopReason::ToolUse => 2,
+                StopReason::MaxTokens => 3,
+                StopReason::MaxSteps => 4,
+                StopReason::PauseTurn => 5,
+                StopReason::Refusal => 6,
+                StopReason::Failed => 7,
+                StopReason::Cancelled => 8,
+                _ => 9,
+            };
+            let cost_bits = estimated_cost_usd.map_or(0_u64, |c| (c.to_bits() & 0xFFFF_FFFF) << 8);
+            CommittedRowFingerprint {
+                item_id: *id,
+                kind_tag: 5,
+                primary_len: usize::try_from(usage.total_tokens()).unwrap_or(usize::MAX),
+                secondary_len: duration_ms
+                    .and_then(|d| usize::try_from(d).ok())
+                    .unwrap_or(0),
+                state_bits: stop_bits | cost_bits,
+            }
+        }
         DesktopTranscriptItem::SystemNotice { id, text, is_error } => CommittedRowFingerprint {
             item_id: *id,
             kind_tag: 6,
@@ -331,9 +538,11 @@ fn fingerprint_committed_item<S: BuildHasher>(
     }
 }
 
-fn fingerprint_tool_card<S: BuildHasher>(
+fn fingerprint_tool_card(
     card: &ToolCardState,
-    spill_outputs: &HashMap<ToolCallId, SpillOutputState, S>,
+    progress_lines: Option<&VecDeque<String>>,
+    spill_state: Option<&SpillOutputState>,
+    diff_expanded: bool,
 ) -> CommittedRowFingerprint {
     let status_bits: u64 = match card.status {
         ToolStatus::StreamingArgs => 0,
@@ -343,26 +552,31 @@ fn fingerprint_tool_card<S: BuildHasher>(
         ToolStatus::Failed => 4,
         ToolStatus::Dropped => 5,
     };
-    let (spill_tag, spill_len): (u64, usize) = match spill_outputs.get(&card.call_id) {
+    let (spill_tag, spill_len): (u64, usize) = match spill_state {
         None => (0, 0),
         Some(SpillOutputState::Loading) => (1, 0),
         Some(SpillOutputState::Loaded { content, .. }) => (2, content.len()),
         Some(SpillOutputState::Error(err)) => (3, err.len()),
     };
+    let progress_lines_len = progress_lines.map_or(0, VecDeque::len);
+    let progress_tail_hash = progress_lines
+        .and_then(VecDeque::back)
+        .map_or(0_u64, |s| quick_str_hash(s));
     let progress_hash = card
         .progress_message
         .as_deref()
-        .map_or(0_u64, quick_str_hash);
+        .map_or(0_u64, quick_str_hash)
+        ^ progress_tail_hash.rotate_left(13);
     let primary_len = card
-        .output
-        .as_ref()
-        .map_or(0, String::len)
+        .effective_output()
+        .map_or(0, str::len)
         .saturating_add(card.diff_text.as_ref().map_or(0, String::len))
         .saturating_add(card.raw_args.len());
     let secondary_len = card
         .progress_message
         .as_ref()
         .map_or(0, String::len)
+        .saturating_add(progress_lines_len)
         .saturating_add(spill_len)
         .saturating_add(card.added_lines)
         .saturating_add(card.removed_lines);
@@ -370,6 +584,7 @@ fn fingerprint_tool_card<S: BuildHasher>(
         | (u64::from(card.expanded) << 4)
         | (u64::from(card.is_error) << 5)
         | (spill_tag << 6)
+        | (u64::from(diff_expanded) << 9)
         | ((progress_hash & 0xFFFF_FFFF) << 10);
 
     CommittedRowFingerprint {
@@ -447,16 +662,22 @@ pub struct ChatView {
     session: Entity<SessionViewModel>,
     list_state: ListState,
     row_fingerprints: Vec<RowFingerprint>,
-    last_session_id: Option<SessionId>,
-    last_hydration_generation: u64,
+    turn_indices: Vec<usize>,
+    last_meta: ObservedSessionMeta,
     pinned_to_bottom: bool,
     scroll_pinned_mirror: Rc<Cell<bool>>,
     live_thinking_expanded: bool,
     active_thinking_start: Option<(TurnId, i64)>,
-    thinking_durations_ms: HashMap<u64, u64>,
+    thinking_durations_ms: BoundedLru<u64, u64>,
     last_theme_is_dark: bool,
-    image_cache: HashMap<(u64, usize), Option<Arc<Image>>>,
-    spill_outputs: HashMap<ToolCallId, SpillOutputState>,
+    image_cache: RefCell<ImageCache>,
+    spill_outputs: BoundedLru<ToolCallId, SpillOutputState>,
+    args_cache: RefCell<ArgsCache>,
+    expanded_diff_ids: HashSet<u64>,
+    streaming_caret: Entity<PulseCaret>,
+    streaming_dot: Entity<PulseDot>,
+    jump_latest_dot: Entity<PulseDot>,
+    tool_pulse_dots: HashMap<u64, Entity<PulseDot>>,
     session_generation: u64,
     pub(super) preview: Option<usize>,
     #[allow(dead_code)]
@@ -468,9 +689,12 @@ impl fmt::Debug for ChatView {
         f.debug_struct("ChatView")
             .field("rows", &self.row_fingerprints.len())
             .field("pinned_to_bottom", &self.pinned_to_bottom)
-            .field("last_session_id", &self.last_session_id)
-            .field("last_hydration_generation", &self.last_hydration_generation)
-            .field("cached_images", &self.image_cache.len())
+            .field("last_session_id", &self.last_meta.session_id)
+            .field(
+                "last_hydration_generation",
+                &self.last_meta.hydration_generation,
+            )
+            .field("cached_images", &self.image_cache.borrow().len())
             .field("loaded_spills", &self.spill_outputs.len())
             .finish_non_exhaustive()
     }
@@ -485,20 +709,24 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let is_dark = cx.try_global::<MedalTheme>().map_or_else(
-            || MedalTheme::for_appearance(window.appearance()).is_dark,
-            |t| t.is_dark,
-        );
+        let theme = cx
+            .try_global::<MedalTheme>()
+            .copied()
+            .unwrap_or_else(|| MedalTheme::for_appearance(window.appearance()));
 
-        let spill_outputs = HashMap::new();
-        let (initial_rows, last_session_id, last_hydration_generation, initial_pinned) = {
+        let spill_outputs = BoundedLru::new(MAX_SPILL_CACHE_ENTRIES, Some(MAX_SPILL_CACHE_BYTES));
+        let (initial_rows, turn_indices, last_meta) = {
             let vm = session.read(cx);
-            let rows = build_row_fingerprints(&vm.model, &spill_outputs, false);
+            let rows = build_row_fingerprints_with_lookup(
+                &vm.model,
+                |id| spill_outputs.peek(id),
+                None,
+                false,
+            );
             (
                 rows,
-                vm.model.session_id,
-                vm.model.hydration_generation,
-                vm.pinned_to_bottom,
+                collect_turn_indices(&vm.model.items),
+                ObservedSessionMeta::capture(vm),
             )
         };
 
@@ -524,26 +752,40 @@ impl ChatView {
             }
         });
 
+        let streaming_caret = cx.new(|_cx| PulseCaret::new(theme.accent, false));
+        let streaming_dot = cx.new(|_cx| PulseDot::new(theme.accent, px(7.0), false));
+        let jump_latest_dot = cx.new(|_cx| PulseDot::new(theme.accent, px(7.0), false));
         let session_subscription = cx.observe(&session, Self::on_session_changed);
 
-        Self {
+        let mut view = Self {
             session,
             list_state,
             row_fingerprints: initial_rows,
-            last_session_id,
-            last_hydration_generation,
-            pinned_to_bottom: initial_pinned,
+            turn_indices,
+            pinned_to_bottom: last_meta.vm_pinned,
+            last_meta,
             scroll_pinned_mirror,
             live_thinking_expanded: false,
             active_thinking_start: None,
-            thinking_durations_ms: HashMap::new(),
-            last_theme_is_dark: is_dark,
-            image_cache: HashMap::new(),
+            thinking_durations_ms: BoundedLru::new(MAX_THINKING_DURATION_ENTRIES, None),
+            last_theme_is_dark: theme.is_dark,
+            image_cache: RefCell::new(BoundedLru::new(MAX_IMAGE_CACHE_ENTRIES, None)),
             spill_outputs,
+            args_cache: RefCell::new(BoundedLru::new(
+                MAX_ARGS_CACHE_ENTRIES,
+                Some(MAX_ARGS_CACHE_BYTES),
+            )),
+            expanded_diff_ids: HashSet::new(),
+            streaming_caret,
+            streaming_dot,
+            jump_latest_dot,
+            tool_pulse_dots: HashMap::new(),
             session_generation: 1,
             preview: None,
             session_subscription,
-        }
+        };
+        view.sync_pulse_entities(&theme, cx);
+        view
     }
 
     /// Rebind this [`ChatView`] to a different workspace tab's [`SessionViewModel`] instantaneously.
@@ -554,21 +796,27 @@ impl ChatView {
         self.session = session;
         self.session_subscription = cx.observe(&self.session, Self::on_session_changed);
         self.session_generation = self.session_generation.wrapping_add(1);
-        self.clear_ephemeral_caches();
+        self.clear_ephemeral_caches(cx);
 
-        let (rows, session_id, hydration_gen) = {
+        let (rows, turn_indices, meta) = {
             let vm = self.session.read(cx);
             (
-                build_row_fingerprints(&vm.model, &self.spill_outputs, false),
-                vm.model.session_id,
-                vm.model.hydration_generation,
+                build_row_fingerprints_with_lookup(
+                    &vm.model,
+                    |id| self.spill_outputs.peek(id),
+                    Some(&self.expanded_diff_ids),
+                    false,
+                ),
+                collect_turn_indices(&vm.model.items),
+                ObservedSessionMeta::capture(vm),
             )
         };
-        self.last_session_id = session_id;
-        self.last_hydration_generation = hydration_gen;
+        self.last_meta = meta;
+        self.turn_indices = turn_indices;
         self.row_fingerprints = rows;
         self.list_state.reset(self.row_fingerprints.len());
         self.pinned_to_bottom = true;
+        self.last_meta.vm_pinned = true;
         self.scroll_pinned_mirror.set(true);
 
         let needs_vm_pin_sync = !self.session.read(cx).pinned_to_bottom;
@@ -577,6 +825,8 @@ impl ChatView {
                 vm.set_pinned_to_bottom(true, cx);
             });
         }
+        let theme = self.current_theme(cx);
+        self.sync_pulse_entities(&theme, cx);
         cx.notify();
     }
 
@@ -603,6 +853,8 @@ impl ChatView {
             offset_in_item: px(0.0),
         });
         self.pinned_to_bottom = true;
+        self.last_meta.vm_pinned = true;
+        self.last_meta.unread_count = 0;
         self.scroll_pinned_mirror.set(true);
 
         let should_sync_vm = {
@@ -614,16 +866,24 @@ impl ChatView {
                 vm.set_pinned_to_bottom(true, cx);
             });
         }
+        let theme = self.current_theme(cx);
+        self.sync_pulse_entities(&theme, cx);
         cx.notify();
     }
 
-    fn clear_ephemeral_caches(&mut self) {
+    fn clear_ephemeral_caches(&mut self, cx: &mut Context<Self>) {
         self.preview = None;
         self.live_thinking_expanded = false;
         self.active_thinking_start = None;
         self.thinking_durations_ms.clear();
-        self.image_cache.clear();
+        self.image_cache.borrow_mut().clear();
         self.spill_outputs.clear();
+        self.args_cache.borrow_mut().clear();
+        self.expanded_diff_ids.clear();
+        for dot in self.tool_pulse_dots.values() {
+            dot.update(cx, |d, cx| d.set_active(false, cx));
+        }
+        self.tool_pulse_dots.clear();
     }
 
     fn handle_scroll_pin_change(&mut self, next_pinned: bool, cx: &mut Context<Self>) {
@@ -631,79 +891,130 @@ impl ChatView {
             return;
         }
         self.pinned_to_bottom = next_pinned;
+        self.last_meta.vm_pinned = next_pinned;
         let vm_pinned = self.session.read(cx).pinned_to_bottom;
         if vm_pinned != next_pinned {
             self.session.update(cx, |vm, cx| {
                 vm.set_pinned_to_bottom(next_pinned, cx);
             });
         }
+        let theme = self.current_theme(cx);
+        self.sync_pulse_entities(&theme, cx);
         cx.notify();
     }
 
     fn on_session_changed(&mut self, _session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
-        self.sync_from_session(cx);
-        cx.notify();
+        if self.sync_from_session(cx) {
+            cx.notify();
+        }
     }
 
-    fn sync_from_session(&mut self, cx: &mut Context<Self>) {
-        let (
-            session_id,
-            hydration_gen,
-            vm_pinned,
-            streaming_thinking_turn,
-            has_streaming_thinking,
-            last_thinking_id,
-        ) = {
-            let vm = self.session.read(cx);
-            let last_thinking_id = vm.model.items.iter().rev().find_map(|item| match item {
-                DesktopTranscriptItem::AssistantThinking { id, .. } => Some(*id),
-                _ => None,
-            });
-            (
-                vm.model.session_id,
-                vm.model.hydration_generation,
-                vm.pinned_to_bottom,
-                vm.model.streaming.turn_id.or(vm.model.active_turn_id),
-                !vm.model.streaming.thinking.is_empty(),
-                last_thinking_id,
-            )
-        };
+    fn sync_from_session(&mut self, cx: &mut Context<Self>) -> bool {
+        let next = ObservedSessionMeta::capture(self.session.read(cx));
+        if next == self.last_meta {
+            return false;
+        }
 
-        let session_switched =
-            self.last_session_id != session_id || self.last_hydration_generation != hydration_gen;
+        let prev = self.last_meta;
+        self.last_meta = next;
+
+        let session_switched = prev.session_id != next.session_id
+            || prev.hydration_generation != next.hydration_generation;
+        let transcript_changed = prev.transcript_rev != next.transcript_rev;
+        let streaming_changed = prev.streaming_rev != next.streaming_rev;
+        let busy_changed = prev.is_busy != next.is_busy;
+
         if session_switched {
-            self.last_session_id = session_id;
-            self.last_hydration_generation = hydration_gen;
             self.session_generation = self.session_generation.wrapping_add(1);
-            self.clear_ephemeral_caches();
+            self.clear_ephemeral_caches(cx);
         }
 
-        // Capture live thinking block elapsed durations as streaming thinking starts and flushes.
-        if has_streaming_thinking {
-            if let Some(turn_id) = streaming_thinking_turn {
-                let needs_start = self
-                    .active_thinking_start
-                    .is_none_or(|(prev_turn, _)| prev_turn != turn_id);
-                if needs_start {
-                    self.active_thinking_start = Some((turn_id, now_unix_ms()));
+        let mut list_mutated = false;
+        if session_switched || transcript_changed || streaming_changed || busy_changed {
+            let (streaming_thinking_turn, has_streaming_thinking, last_thinking_id) = {
+                let vm = self.session.read(cx);
+                let last_thinking_id = vm.model.items.iter().rev().find_map(|item| match item {
+                    DesktopTranscriptItem::AssistantThinking { id, .. } => Some(*id),
+                    _ => None,
+                });
+                (
+                    vm.model.streaming.turn_id.or(vm.model.active_turn_id),
+                    !vm.model.streaming.thinking.is_empty(),
+                    last_thinking_id,
+                )
+            };
+
+            // Capture live thinking block elapsed durations as streaming thinking starts and flushes.
+            if has_streaming_thinking {
+                if let Some(turn_id) = streaming_thinking_turn {
+                    let needs_start = self
+                        .active_thinking_start
+                        .is_none_or(|(prev_turn, _)| prev_turn != turn_id);
+                    if needs_start {
+                        self.active_thinking_start = Some((turn_id, now_unix_ms()));
+                    }
                 }
+            } else if let Some((_, started_ms)) = self.active_thinking_start.take() {
+                if let Some(item_id) = last_thinking_id
+                    && let Ok(elapsed) = u64::try_from(now_unix_ms().saturating_sub(started_ms))
+                    && self.thinking_durations_ms.peek(&item_id).is_none()
+                {
+                    self.thinking_durations_ms
+                        .insert(item_id, elapsed, std::mem::size_of::<u64>());
+                }
+                self.preview = None;
+                self.live_thinking_expanded = false;
             }
-        } else if let Some((_, started_ms)) = self.active_thinking_start.take() {
-            if let Some(item_id) = last_thinking_id
-                && let Ok(elapsed) = u64::try_from(now_unix_ms().saturating_sub(started_ms))
-            {
-                self.thinking_durations_ms.entry(item_id).or_insert(elapsed);
+
+            if session_switched || transcript_changed {
+                let vm = self.session.read(cx);
+                self.turn_indices = collect_turn_indices(&vm.model.items);
             }
-            self.preview = None;
-            self.live_thinking_expanded = false;
+
+            let next_rows = {
+                let vm = self.session.read(cx);
+                build_row_fingerprints_with_lookup(
+                    &vm.model,
+                    |id| self.spill_outputs.peek(id),
+                    Some(&self.expanded_diff_ids),
+                    self.live_thinking_expanded,
+                )
+            };
+
+            let action =
+                compute_list_sync_action(&self.row_fingerprints, &next_rows, session_switched);
+            list_mutated = action != ListSyncAction::Noop;
+            self.apply_list_sync_action(action);
+            self.row_fingerprints = next_rows;
         }
 
-        let next_rows = {
-            let vm = self.session.read(cx);
-            build_row_fingerprints(&vm.model, &self.spill_outputs, self.live_thinking_expanded)
-        };
+        // If the view model forced bottom pinning (e.g. submitting a new prompt while scrolled up),
+        // snap the list cleanly back to bottom.
+        let mut forced_pin = false;
+        if next.vm_pinned && !self.pinned_to_bottom {
+            self.pinned_to_bottom = true;
+            self.scroll_pinned_mirror.set(true);
+            self.list_state.scroll_to(ListOffset {
+                item_ix: self.row_fingerprints.len(),
+                offset_in_item: px(0.0),
+            });
+            forced_pin = true;
+        }
 
-        let action = compute_list_sync_action(&self.row_fingerprints, &next_rows, session_switched);
+        let theme = self.current_theme(cx);
+        self.sync_pulse_entities(&theme, cx);
+
+        session_switched
+            || list_mutated
+            || forced_pin
+            || prev.unread_count != next.unread_count
+            || prev.provider_ready != next.provider_ready
+            || prev.policy_mode != next.policy_mode
+            || busy_changed
+            || prev.rewind_points_len != next.rewind_points_len
+    }
+
+    fn apply_list_sync_action(&mut self, action: ListSyncAction) {
         match action {
             ListSyncAction::Noop => {}
             ListSyncAction::Reset(count) => {
@@ -717,8 +1028,8 @@ impl ChatView {
             } => {
                 // GPUI's `ListState::splice` zeroes `offset_in_item` whenever `old_range`
                 // contains `logical_scroll_top.item_ix`, which would violently snap a scrolled-up
-                // reader back to the top of a tall streaming message every 16ms. Preserve the
-                // reader's anchor whenever the spliced item is updated in place (`len == new_count`).
+                // reader back to the top of a tall streaming message or expanded tool card.
+                // Preserve the reader's anchor whenever the spliced item is updated in place.
                 let preserved_scroll = if !self.pinned_to_bottom && old_range.len() == new_count {
                     let top = self.list_state.logical_scroll_top();
                     (old_range.contains(&top.item_ix) && top.offset_in_item > px(0.0))
@@ -732,36 +1043,110 @@ impl ChatView {
                 }
             }
         }
-
-        self.row_fingerprints = next_rows;
-
-        // If the view model forced bottom pinning (e.g. submitting a new prompt while scrolled up),
-        // snap the list cleanly back to bottom.
-        if vm_pinned && !self.pinned_to_bottom {
-            self.pinned_to_bottom = true;
-            self.scroll_pinned_mirror.set(true);
-            self.list_state.scroll_to(ListOffset {
-                item_ix: self.row_fingerprints.len(),
-                offset_in_item: px(0.0),
-            });
-        }
     }
 
     fn resync_list_only(&mut self, cx: &mut Context<Self>) {
         let next_rows = {
             let vm = self.session.read(cx);
-            build_row_fingerprints(&vm.model, &self.spill_outputs, self.live_thinking_expanded)
+            build_row_fingerprints_with_lookup(
+                &vm.model,
+                |id| self.spill_outputs.peek(id),
+                Some(&self.expanded_diff_ids),
+                self.live_thinking_expanded,
+            )
         };
         let action = compute_list_sync_action(&self.row_fingerprints, &next_rows, false);
-        match action {
-            ListSyncAction::Noop => {}
-            ListSyncAction::Reset(count) => self.list_state.reset(count),
-            ListSyncAction::Splice {
-                old_range,
-                new_count,
-            } => self.list_state.splice(old_range, new_count),
-        }
+        self.apply_list_sync_action(action);
         self.row_fingerprints = next_rows;
+    }
+
+    fn current_theme(&self, cx: &App) -> MedalTheme {
+        cx.try_global::<MedalTheme>().copied().unwrap_or_else(|| {
+            if self.last_theme_is_dark {
+                MedalTheme::dark()
+            } else {
+                MedalTheme::light()
+            }
+        })
+    }
+
+    fn sync_pulse_entities(&mut self, theme: &MedalTheme, cx: &mut Context<Self>) {
+        let (has_streaming_text, streaming_dot_active, jump_dot_active, active_tools) = {
+            let model = &self.session.read(cx).model;
+            let has_text = !model.streaming.text.is_empty();
+            let has_thinking = !model.streaming.thinking.is_empty();
+            let has_idle_pulse = model.is_busy
+                && !has_text
+                && !has_thinking
+                && model.streaming.active_tools.is_empty()
+                && model.retry_banner.is_none()
+                && has_streaming_tail(model);
+            let jump_active = !self.pinned_to_bottom && model.is_busy;
+
+            let mut active_tools: Vec<(u64, gpui::Hsla)> = Vec::new();
+            let status_pulse_color = |status: ToolStatus| -> Option<gpui::Hsla> {
+                match status {
+                    ToolStatus::PendingApproval => Some(theme.warning),
+                    ToolStatus::Running | ToolStatus::StreamingArgs => Some(theme.accent),
+                    ToolStatus::Succeeded | ToolStatus::Failed | ToolStatus::Dropped => None,
+                }
+            };
+            for item in &model.items {
+                if let DesktopTranscriptItem::ToolCall(card) = item
+                    && let Some(color) = status_pulse_color(card.status)
+                {
+                    active_tools.push((card.item_id, color));
+                }
+            }
+            for card in &model.streaming.active_tools {
+                if let Some(color) = status_pulse_color(card.status) {
+                    active_tools.push((card.item_id, color));
+                }
+            }
+
+            (
+                has_text,
+                has_thinking || has_idle_pulse,
+                jump_active,
+                active_tools,
+            )
+        };
+
+        self.streaming_caret.update(cx, |caret, cx| {
+            caret.sync(theme.accent, has_streaming_text, cx);
+        });
+        self.streaming_dot.update(cx, |dot, cx| {
+            dot.sync(theme.accent, streaming_dot_active, cx);
+        });
+        self.jump_latest_dot
+            .update(cx, |dot, cx| dot.sync(theme.accent, jump_dot_active, cx));
+
+        let mut stale_ids: Vec<u64> = self
+            .tool_pulse_dots
+            .keys()
+            .copied()
+            .filter(|id| !active_tools.iter().any(|(active_id, _)| active_id == id))
+            .collect();
+        for stale_id in stale_ids.drain(..) {
+            if let Some(dot) = self.tool_pulse_dots.remove(&stale_id) {
+                dot.update(cx, |d, cx| d.set_active(false, cx));
+            }
+        }
+        for (item_id, color) in active_tools {
+            if let Some(dot) = self.tool_pulse_dots.get(&item_id) {
+                dot.update(cx, |d, cx| d.sync(color, true, cx));
+            } else {
+                let dot = cx.new(|_cx| PulseDot::new(color, px(7.0), true));
+                self.tool_pulse_dots.insert(item_id, dot);
+            }
+        }
+    }
+
+    fn expand_tool_diff(&mut self, item_id: u64, cx: &mut Context<Self>) {
+        if self.expanded_diff_ids.insert(item_id) {
+            self.resync_list_only(cx);
+            cx.notify();
+        }
     }
 
     fn toggle_live_thinking(&mut self, cx: &mut Context<Self>) {
@@ -777,14 +1162,14 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         if matches!(
-            self.spill_outputs.get(&call_id),
+            self.spill_outputs.peek(&call_id),
             Some(SpillOutputState::Loading)
         ) {
             return;
         }
         let session_gen = self.session_generation;
         self.spill_outputs
-            .insert(call_id.clone(), SpillOutputState::Loading);
+            .insert(call_id.clone(), SpillOutputState::Loading, 0);
         self.resync_list_only(cx);
         cx.notify();
 
@@ -798,7 +1183,8 @@ impl ChatView {
                 if this.session_generation != session_gen {
                     return;
                 }
-                this.spill_outputs.insert(call_id, result);
+                let bytes = spill_entry_bytes(&result);
+                this.spill_outputs.insert(call_id, result, bytes);
                 this.resync_list_only(cx);
                 cx.notify();
             });
@@ -823,7 +1209,7 @@ impl ChatView {
     }
 
     fn render_user_message_row(
-        &mut self,
+        &self,
         id: u64,
         text: &str,
         actions: AnyElement,
@@ -832,45 +1218,45 @@ impl ChatView {
         theme: &MedalTheme,
     ) -> AnyElement {
         let mut thumbs = Vec::with_capacity(attachments.len());
-        for (attach_idx, chip) in attachments.iter().enumerate() {
-            let cached = if chip.is_image && chip.preview_bytes.is_some() {
-                self.image_cache
-                    .entry((id, attach_idx))
-                    .or_insert_with(|| try_build_thumbnail_image(chip))
-                    .clone()
-            } else {
-                None
-            };
-            thumbs.push(cached);
+        if !attachments.is_empty() {
+            let mut cache = self.image_cache.borrow_mut();
+            for (attach_idx, chip) in attachments.iter().enumerate() {
+                let cached = if chip.is_image && chip.preview_bytes.is_some() {
+                    let key = (id, attach_idx);
+                    if let Some(existing) = cache.get(&key) {
+                        existing.clone()
+                    } else {
+                        let built = try_build_thumbnail_image(chip);
+                        cache.insert(key, built.clone(), chip.byte_len);
+                        built
+                    }
+                } else {
+                    None
+                };
+                thumbs.push(cached);
+            }
         }
         render_user_message(id, text, attachments, &thumbs, actions, timestamp_ms, theme)
     }
 
     fn user_actions(
-        &self,
+        model: &SessionModel,
         id: u64,
         ix: usize,
         text: &str,
         theme: &MedalTheme,
         cx: &Context<Self>,
     ) -> gpui::Div {
-        let model = &self.session.read(cx).model;
         let checkpoint = checkpoint_for_row(model, ix);
         let mut actions = div().flex().items_center().gap(px(4.));
         let edit = checkpoint.map_or(text, |p| p.raw_input.as_str()).to_owned();
         if !edit.trim().is_empty() {
             actions = actions.child(
-                chrome::button(
-                    ("edit-prompt", id),
-                    "Edit",
-                    ButtonVariant::Ghost,
-                    ButtonSize::Sm,
-                    theme,
-                )
-                .debug_selector(|| format!("chat-edit-{ix}"))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(ChatViewEvent::Edit(edit.clone()));
-                })),
+                compact_action_button(("edit-prompt", id), IconName::Pencil, "Edit", theme)
+                    .debug_selector(|| format!("chat-edit-{ix}"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ChatViewEvent::Edit(edit.clone()));
+                    })),
             );
         }
         if let Some(p) = checkpoint.filter(|p| p.parent_entry_id.is_some() && !model.is_busy) {
@@ -879,20 +1265,15 @@ impl ChatView {
                 ("rewind", "Rewind", false),
                 ("restore", "Rewind + files…", true),
             ] {
-                if restore && model.policy_mode == medal_protocol::PolicyMode::Plan {
+                if restore && model.policy_mode == PolicyMode::Plan {
                     continue;
                 }
                 actions = actions.child(
-                    chrome::button(
-                        (key, id),
-                        label,
-                        ButtonVariant::Ghost,
-                        ButtonSize::Sm,
-                        theme,
-                    )
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(ChatViewEvent::Rewind(entry, restore));
-                    })),
+                    compact_action_button((key, id), IconName::RotateCcw, label, theme).on_click(
+                        cx.listener(move |_, _, _, cx| {
+                            cx.emit(ChatViewEvent::Rewind(entry, restore));
+                        }),
+                    ),
                 );
             }
         }
@@ -900,16 +1281,13 @@ impl ChatView {
     }
 
     fn render_committed_row(
-        &mut self,
+        &self,
         ix: usize,
         theme: &MedalTheme,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
-        let item = {
-            let vm = self.session.read(cx);
-            vm.model.items.get(ix).cloned()
-        };
-        let Some(item) = item else {
+        let vm = self.session.read(cx);
+        let Some(item) = vm.model.items.get(ix) else {
             return div().into_any_element();
         };
 
@@ -921,13 +1299,13 @@ impl ChatView {
                 timestamp_ms,
                 ..
             } => {
-                let actions = self.user_actions(id, ix, &text, theme, cx);
+                let actions = Self::user_actions(&vm.model, *id, ix, text, theme, cx);
                 self.render_user_message_row(
-                    id,
-                    &text,
+                    *id,
+                    text,
                     actions.into_any_element(),
-                    &attachments,
-                    timestamp_ms,
+                    attachments,
+                    *timestamp_ms,
                     theme,
                 )
             }
@@ -938,27 +1316,31 @@ impl ChatView {
                 collapsed,
                 ..
             } => {
-                let duration_ms = self.thinking_durations_ms.get(&id).copied();
+                let item_id = *id;
+                let duration_ms = self.thinking_durations_ms.peek(&item_id).copied();
                 let session = self.session.clone();
                 let on_toggle = Box::new(move |_window: &mut Window, cx: &mut gpui::App| {
                     session.update(cx, |vm, cx| {
-                        let _ = vm.toggle_thinking_by_id(id, cx);
+                        let _ = vm.toggle_thinking_by_id(item_id, cx);
                     });
                 });
                 render_thinking_card(
-                    id,
-                    &text,
-                    redacted,
-                    collapsed,
+                    item_id,
+                    text,
+                    *redacted,
+                    *collapsed,
                     duration_ms,
                     theme,
                     Some(on_toggle),
+                    cx,
                 )
             }
             DesktopTranscriptItem::AssistantText { id, markdown, .. } => {
-                render_assistant_text(id, &markdown, theme)
+                render_assistant_text(*id, markdown, theme, cx)
             }
-            DesktopTranscriptItem::ToolCall(card) => self.render_tool_card_row(&card, theme, cx),
+            DesktopTranscriptItem::ToolCall(card) => {
+                self.render_tool_card_row(card, &vm.model, theme, cx)
+            }
             DesktopTranscriptItem::TurnFooter {
                 id,
                 usage,
@@ -974,11 +1356,11 @@ impl ChatView {
                     });
                 });
                 render_turn_footer(
-                    id,
-                    usage,
-                    stop_reason,
-                    duration_ms,
-                    estimated_cost_usd,
+                    *id,
+                    *usage,
+                    *stop_reason,
+                    *duration_ms,
+                    *estimated_cost_usd,
                     theme,
                     Some(on_retry),
                 )
@@ -992,30 +1374,48 @@ impl ChatView {
                         });
                     }) as message::MessageCallback
                 });
-                render_system_notice(id, &text, is_error, theme, on_retry)
+                render_system_notice(*id, text, *is_error, theme, on_retry)
             }
             DesktopTranscriptItem::CompactionDivider {
                 estimated_tokens,
                 summary_preview,
                 ..
-            } => render_compaction_divider(estimated_tokens, summary_preview.as_deref(), theme),
+            } => render_compaction_divider(*estimated_tokens, summary_preview.as_deref(), theme),
         }
     }
 
     fn render_tool_card_row(
         &self,
         card: &ToolCardState,
+        model: &SessionModel,
         theme: &MedalTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let (duration_ms, progress_lines) = {
-            let vm = self.session.read(cx);
-            (
-                vm.model.tool_duration_ms(&card.call_id),
-                vm.model.tool_progress_lines(&card.call_id).cloned(),
-            )
+        let duration_ms = model.tool_duration_ms(&card.call_id);
+        let progress_lines = model.tool_progress_lines(&card.call_id);
+        let spill_state = self.spill_outputs.peek(&card.call_id);
+        let diff_expanded = self.expanded_diff_ids.contains(&card.item_id);
+        let pulse_dot = self.tool_pulse_dots.get(&card.item_id).cloned();
+
+        let cached_args: Option<Arc<str>> = if card.expanded {
+            let key: ArgsCacheKey = (
+                card.item_id,
+                card.input.is_some(),
+                card.raw_args.len(),
+                card.has_diff(),
+            );
+            let mut cache = self.args_cache.borrow_mut();
+            if let Some(hit) = cache.get(&key) {
+                hit.clone()
+            } else {
+                let formatted = format_tool_args_pretty(card).map(Arc::<str>::from);
+                let byte_len = formatted.as_ref().map_or(0, |s| s.len());
+                cache.insert(key, formatted.clone(), byte_len);
+                formatted
+            }
+        } else {
+            None
         };
-        let spill_state = self.spill_outputs.get(&card.call_id);
 
         let session = self.session.clone();
         let toggle_call_id = card.call_id.clone();
@@ -1045,11 +1445,24 @@ impl ChatView {
                 }) as tool_card::ToolCardCallback
             });
 
+        let on_expand_diff: Option<DiffExpandHandler> = (!diff_expanded).then(|| {
+            let weak = cx.entity().downgrade();
+            let item_id = card.item_id;
+            Arc::new(move |_window: &mut Window, cx: &mut gpui::App| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.expand_tool_diff(item_id, cx);
+                });
+            }) as DiffExpandHandler
+        });
+
         let ctx = ToolCardRenderContext {
             card,
             duration_ms,
-            progress_lines: progress_lines.as_ref(),
+            progress_lines,
             spill_state,
+            cached_args_json: cached_args.as_deref(),
+            pulse_dot,
+            diff_expanded,
             theme,
         };
         let el = render_tool_card(
@@ -1058,25 +1471,22 @@ impl ChatView {
                 on_toggle: Some(on_toggle),
                 on_load_spill,
                 on_open_changes,
+                on_expand_diff,
             },
+            cx,
         );
         reading_column(div().w_full().py(px(4.0)).child(el).into_any_element())
     }
 
     fn render_streaming_tail_row(&self, theme: &MedalTheme, cx: &Context<Self>) -> AnyElement {
-        let (retry_banner, streaming, is_busy) = {
-            let vm = self.session.read(cx);
-            (
-                vm.model.retry_banner.clone(),
-                vm.model.streaming.clone(),
-                vm.model.is_busy,
-            )
-        };
+        let vm = self.session.read(cx);
+        let model = &vm.model;
+        let streaming = &model.streaming;
 
         let mut col = div().w_full().flex().flex_col();
         let mut rendered_anything = false;
 
-        if let Some(banner) = retry_banner.as_deref() {
+        if let Some(banner) = model.retry_banner.as_deref() {
             col = col.child(render_retry_banner(banner, theme));
             rendered_anything = true;
         }
@@ -1097,27 +1507,40 @@ impl ChatView {
                 &streaming.thinking,
                 self.live_thinking_expanded,
                 elapsed_ms,
+                Some(self.streaming_dot.clone()),
                 theme,
                 Some(on_toggle),
+                cx,
             ));
             rendered_anything = true;
         }
 
         if !streaming.text.is_empty() {
-            col = col.child(render_streaming_assistant_text(&streaming.text, theme));
+            let parsed = parse_streaming_markdown_cached(&streaming.text, theme);
+            col = col.child(render_streaming_assistant_text(
+                &parsed,
+                &streaming.text,
+                Some(self.streaming_caret.clone()),
+                theme,
+                cx,
+            ));
             rendered_anything = true;
         }
 
         for card in &streaming.active_tools {
-            col = col.child(self.render_tool_card_row(card, theme, cx));
+            col = col.child(self.render_tool_card_row(card, model, theme, cx));
             rendered_anything = true;
         }
 
-        if !rendered_anything && is_busy {
+        if !rendered_anything && model.is_busy {
             let elapsed_ms = streaming
                 .started_at_ms
                 .and_then(|start| u64::try_from(now_unix_ms().saturating_sub(start)).ok());
-            col = col.child(render_streaming_idle_pulse(elapsed_ms, theme));
+            col = col.child(render_streaming_idle_pulse(
+                elapsed_ms,
+                Some(self.streaming_dot.clone()),
+                theme,
+            ));
         }
 
         col.into_any_element()
@@ -1126,18 +1549,27 @@ impl ChatView {
     fn render_welcome_screen(&self, theme: &MedalTheme, cx: &Context<Self>) -> AnyElement {
         let provider_ready = self.session.read(cx).model.provider_ready;
 
+        let shadow_color = if theme.is_dark {
+            hsla(0.0, 0.0, 0.0, 0.35)
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.08)
+        };
         let mark = div()
-            .size(px(36.0))
+            .size(px(40.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(10.0))
+            .rounded(px(12.0))
             .bg(theme.accent_subtle)
             .border_1()
             .border_color(theme.accent_border)
-            .text_size(px(16.0))
-            .text_color(theme.accent)
-            .child("◆");
+            .shadow(vec![BoxShadow {
+                color: shadow_color,
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(0.0),
+            }])
+            .child(icons::icon(IconName::Sparkles, px(20.0), theme.accent));
 
         let heading = div()
             .text_size(px(20.0))
@@ -1210,8 +1642,8 @@ impl ChatView {
             .rounded_full()
             .bg(theme.bg_elevated)
             .border_1()
-            .border_color(theme.accent_border)
-            .child(chrome::status_dot(BadgeTone::Warning, theme))
+            .border_color(theme.warning.opacity(0.45))
+            .child(icons::icon_xs(IconName::AlertTriangle, theme.warning))
             .child(
                 div()
                     .text_size(MedalTheme::text_xs())
@@ -1258,6 +1690,7 @@ impl ChatView {
             .flex()
             .flex_shrink_0()
             .items_center()
+            .gap(px(6.0))
             .px(px(13.0))
             .py(px(7.0))
             .rounded_full()
@@ -1278,11 +1711,13 @@ impl ChatView {
             .on_click(cx.listener(move |_this, _event, _window, cx| {
                 cx.emit(ChatViewEvent::StarterPrompt(prompt.clone()));
             }))
+            .child(icons::icon(spec.icon, px(13.0), theme.text_muted))
             .child(spec.label)
             .into_any_element()
     }
 
     fn render_jump_to_latest_pill(
+        &self,
         unread_count: usize,
         is_busy: bool,
         theme: &MedalTheme,
@@ -1306,8 +1741,8 @@ impl ChatView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(7.0))
-            .px(px(14.0))
+            .gap(px(6.0))
+            .px(px(13.0))
             .py(px(7.0))
             .rounded_full()
             .bg(theme.bg_elevated)
@@ -1327,31 +1762,19 @@ impl ChatView {
             }));
 
         if is_busy {
-            let dot_color = theme.accent;
-            pill = pill.child(
-                div()
-                    .size(px(7.0))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(dot_color)
-                    .with_animation(
-                        "jump-latest-live-dot",
-                        Animation::new(Duration::from_millis(1100))
-                            .repeat()
-                            .with_easing(pulsating_between(0.30, 1.0)),
-                        move |el, delta| el.bg(dot_color.opacity(delta)),
-                    ),
-            );
+            pill = pill.child(self.jump_latest_dot.clone());
         }
 
-        pill = pill.child(
-            div()
-                .text_size(MedalTheme::text_xs())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_primary)
-                .whitespace_nowrap()
-                .child("↓ Jump to latest"),
-        );
+        pill = pill
+            .child(icons::icon_xs(IconName::ArrowDown, theme.text_primary))
+            .child(
+                div()
+                    .text_size(MedalTheme::text_xs())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .whitespace_nowrap()
+                    .child("Jump to latest"),
+            );
 
         if unread_count > 0 {
             let badge_text = if unread_count > 99 {
@@ -1375,7 +1798,7 @@ impl ChatView {
         div()
             .absolute()
             .bottom(px(16.0))
-            .right(px(24.0))
+            .right(px(28.0))
             .child(pill)
             .into_any_element()
     }
@@ -1409,42 +1832,39 @@ impl ChatView {
     }
 
     fn turn_rail(&self, theme: &MedalTheme, window: &Window, cx: &Context<Self>) -> AnyElement {
-        let items = &self.session.read(cx).model.items;
-        let turns = items
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, item)| match item {
-                DesktopTranscriptItem::UserMessage { text, .. } => Some((ix, text)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if turns.is_empty() {
+        if self.turn_indices.is_empty() {
             return div().into_any_element();
         }
         let top = self.list_state.logical_scroll_top().item_ix;
-        let active = turns
-            .partition_point(|(ix, _)| *ix <= top)
+        let active = self
+            .turn_indices
+            .partition_point(|ix| *ix <= top)
             .saturating_sub(1);
-        let active_ix = turns[active].0;
+        let active_ix = self.turn_indices[active];
         let mut rail = div()
             .id("turn-rail")
             .absolute()
-            .left_0()
+            .right_0()
             .top_0()
             .bottom_0()
-            .w(px(26.))
+            .w(px(22.))
+            .py(px(8.))
             .flex()
             .flex_col()
             .justify_center()
-            .items_center()
+            .items_end()
             .debug_selector(|| "turn-rail".into())
             .on_hover(cx.listener(move |this, open: &bool, _, cx| {
                 this.preview = open.then_some(active_ix);
                 cx.notify();
             }));
         if self.preview.is_none() {
-            return rail.child(self.scroll_thumb(theme)).into_any_element();
+            return rail
+                .pr(px(5.))
+                .child(self.scroll_thumb(theme))
+                .into_any_element();
         }
+        let last_turn_ix = self.turn_indices.last().copied();
         let mut ticks = div()
             .id("turn-ticks")
             .w_full()
@@ -1452,17 +1872,19 @@ impl ChatView {
             .overflow_y_scroll()
             .flex()
             .flex_col();
-        for (ix, _) in turns.iter().copied() {
+        for &ix in &self.turn_indices {
             let selected = self.preview == Some(ix);
+            let is_bottom_turn = last_turn_ix == Some(ix);
             ticks = ticks.child(
                 div()
                     .id(("turn", ix))
                     .h(px(14.))
                     .flex_shrink_0()
                     .w_full()
-                    .pl(px(5.))
+                    .pr(px(5.))
                     .flex()
                     .items_center()
+                    .justify_end()
                     .cursor_pointer()
                     .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                         if *over {
@@ -1471,19 +1893,25 @@ impl ChatView {
                         }
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_bottom_turn {
+                            this.jump_to_latest(cx);
+                            return;
+                        }
                         this.list_state.scroll_to(ListOffset {
                             item_ix: ix,
                             offset_in_item: px(0.),
                         });
-                        this.scroll_pinned_mirror.set(false);
-                        this.handle_scroll_pin_change(false, cx);
+                        if this.list_state.max_offset_for_scrollbar().height > px(0.) {
+                            this.scroll_pinned_mirror.set(false);
+                            this.handle_scroll_pin_change(false, cx);
+                        }
                         cx.notify();
                     }))
                     .child(
                         div()
                             .rounded_full()
                             .h(px(2.))
-                            .w(px(if selected { 20. } else { 11. }))
+                            .w(px(if selected { 16. } else { 10. }))
                             .bg(if selected {
                                 theme.text_primary
                             } else {
@@ -1493,10 +1921,11 @@ impl ChatView {
             );
         }
         rail = rail.child(ticks);
-        if let Some(ix) = self.preview
-            && let Some(DesktopTranscriptItem::UserMessage { text, .. }) = items.get(ix)
-        {
-            rail = rail.child(Self::turn_preview(items, ix, text, theme, window));
+        if let Some(ix) = self.preview {
+            let items = &self.session.read(cx).model.items;
+            if let Some(DesktopTranscriptItem::UserMessage { text, .. }) = items.get(ix) {
+                rail = rail.child(Self::turn_preview(items, ix, text, theme, window));
+            }
         }
         rail.into_any_element()
     }
@@ -1524,7 +1953,8 @@ impl ChatView {
                 .join(" ")
         };
         gpui::anchored()
-            .position(window.mouse_position() + point(px(26.), px(-40.)))
+            .anchor(gpui::Corner::TopRight)
+            .position(window.mouse_position() + point(px(-24.), px(-40.)))
             .snap_to_window_with_margin(px(8.))
             .child(
                 chrome::card_shell(theme)
@@ -1556,6 +1986,7 @@ impl ChatView {
             .unwrap_or_else(|| MedalTheme::for_appearance(window.appearance()));
         if theme.is_dark != self.last_theme_is_dark {
             self.last_theme_is_dark = theme.is_dark;
+            self.sync_pulse_entities(&theme, cx);
         }
         theme
     }
@@ -1595,16 +2026,47 @@ impl Render for ChatView {
             .child(self.turn_rail(&theme, window, cx));
 
         if !self.pinned_to_bottom {
-            stage = stage.child(Self::render_jump_to_latest_pill(
-                unread_count,
-                is_busy,
-                &theme,
-                cx,
-            ));
+            stage = stage.child(self.render_jump_to_latest_pill(unread_count, is_busy, &theme, cx));
         }
 
         stage
     }
+}
+
+fn compact_action_button(
+    id: impl Into<ElementId>,
+    icon_name: IconName,
+    label: impl Into<SharedString>,
+    theme: &MedalTheme,
+) -> Stateful<gpui::Div> {
+    let hover_bg = theme.bg_surface_hover;
+    let active_bg = theme.bg_surface_active;
+    let hover_text = theme.text_primary;
+    let focus_border = theme.border_focus;
+
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(MedalTheme::radius_sm())
+        .bg(theme.bg_canvas.opacity(0.0))
+        .border_1()
+        .border_color(theme.bg_canvas.opacity(0.0))
+        .text_color(theme.text_secondary)
+        .text_size(MedalTheme::text_xs())
+        .font_weight(FontWeight::NORMAL)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_text))
+        .active(move |s| s.bg(active_bg))
+        .focus(move |s| s.border_color(focus_border))
+        .child(icons::icon_xs(icon_name, theme.text_muted))
+        .child(label.into())
 }
 
 fn now_unix_ms() -> i64 {
@@ -1945,5 +2407,128 @@ mod tests {
         let light = MarkdownCacheKey::new("```rust\nfn main() {}\n```", false);
         assert_eq!(dark_a, dark_b);
         assert_ne!(dark_a, light);
+    }
+
+    #[test]
+    fn bounded_lru_enforces_entry_and_byte_caps() {
+        let mut entry_capped = BoundedLru::<usize, usize>::new(3, None);
+        entry_capped.insert(1, 10, 0);
+        entry_capped.insert(2, 20, 0);
+        entry_capped.insert(3, 30, 0);
+        // Touch key 1 so key 2 becomes least-recently-used.
+        assert_eq!(entry_capped.get(&1), Some(&10));
+        entry_capped.insert(4, 40, 0);
+        assert_eq!(entry_capped.len(), 3);
+        assert!(entry_capped.peek(&2).is_none());
+        assert_eq!(entry_capped.peek(&1), Some(&10));
+        assert_eq!(entry_capped.peek(&3), Some(&30));
+        assert_eq!(entry_capped.peek(&4), Some(&40));
+
+        // Byte-budget LRU (like spill_outputs 2 MiB budget).
+        let mut byte_capped = BoundedLru::<usize, String>::new(8, Some(100));
+        byte_capped.insert(1, "a".repeat(45), 45);
+        byte_capped.insert(2, "b".repeat(45), 45);
+        assert_eq!(byte_capped.total_bytes(), 90);
+        // Inserting 40 more bytes exceeds 100 -> evicts oldest entry (1).
+        byte_capped.insert(3, "c".repeat(40), 40);
+        assert!(byte_capped.peek(&1).is_none());
+        assert_eq!(byte_capped.len(), 2);
+        assert_eq!(byte_capped.total_bytes(), 85);
+    }
+
+    #[test]
+    fn committed_row_fingerprint_tracks_stop_reason_and_tool_progress_lines() {
+        let mut vm = SessionViewModel::new(TabId::new(), PathBuf::from("/tmp/medal-ws"));
+        let spills = HashMap::new();
+        let turn_id = TurnId::new();
+        let call_id = ToolCallId::new("c_prog").expect("call id");
+
+        let _ = vm.submit_user_prompt_pure("Build".to_owned(), &[], 1_000);
+        let _ = vm.apply_event_at_pure(
+            BridgeEvent::Agent(AgentEvent::TurnStarted { turn_id }),
+            1_010,
+        );
+        let _ = vm.apply_event_at_pure(
+            BridgeEvent::Agent(AgentEvent::ToolStarted {
+                turn_id,
+                call_id: call_id.clone(),
+                tool_name: "shell_exec".to_owned(),
+                input: Some(json!({"command": "cargo check"})),
+            }),
+            1_020,
+        );
+        let before_prog = build_row_fingerprints(&vm.model, &spills, false);
+
+        // Appending a ToolProgress line must change the ToolCall row fingerprint.
+        let _ = vm.apply_event_at_pure(
+            BridgeEvent::Agent(AgentEvent::ToolProgress {
+                turn_id,
+                call_id: call_id.clone(),
+                message: "Compiling medal-desktop".to_owned(),
+            }),
+            1_030,
+        );
+        let after_prog = build_row_fingerprints(&vm.model, &spills, false);
+        assert_ne!(before_prog, after_prog);
+
+        // Distinct TurnFooter stop_reasons produce distinct fingerprints.
+        let footer_ok = DesktopTranscriptItem::TurnFooter {
+            id: 99,
+            turn_id,
+            usage: TokenUsage::default(),
+            stop_reason: StopReason::EndTurn,
+            duration_ms: Some(120),
+            estimated_cost_usd: None,
+        };
+        let footer_failed = DesktopTranscriptItem::TurnFooter {
+            id: 99,
+            turn_id,
+            usage: TokenUsage::default(),
+            stop_reason: StopReason::Failed,
+            duration_ms: Some(120),
+            estimated_cost_usd: None,
+        };
+        let fp_ok = fingerprint_committed_item(&footer_ok, &vm.model, &|_| None, None);
+        let fp_failed = fingerprint_committed_item(&footer_failed, &vm.model, &|_| None, None);
+        assert_ne!(fp_ok, fp_failed);
+    }
+
+    #[gpui::test]
+    fn chat_view_skips_notifications_for_unrelated_session_updates(cx: &mut gpui::TestAppContext) {
+        let notify_count = Rc::new(Cell::new(0usize));
+        let notify_count_clone = notify_count.clone();
+        let session_slot: Rc<RefCell<Option<Entity<SessionViewModel>>>> =
+            Rc::new(RefCell::new(None));
+        let session_slot_clone = session_slot.clone();
+
+        let (chat, vcx) = cx.add_window_view(|window, cx| {
+            let session = cx.new(|_cx| SessionViewModel::new(TabId::new(), PathBuf::from("/tmp")));
+            *session_slot_clone.borrow_mut() = Some(session.clone());
+            let view = ChatView::new(session, window, cx);
+            let entity = cx.entity();
+            cx.observe(&entity, move |_this, _chat, _cx| {
+                notify_count_clone.set(notify_count_clone.get() + 1);
+            })
+            .detach();
+            view
+        });
+        vcx.run_until_parked();
+        notify_count.set(0);
+
+        let session = session_slot.borrow().clone().expect("session");
+        // Mutating an unrelated domain (selected change / inspector tab / composer prefill) must
+        // NOT notify ChatView or rebuild list rows.
+        session.update(vcx, |vm, cx| {
+            vm.set_selected_change(Some(0), cx);
+            vm.set_composer_prefill(Some("draft".to_owned()), cx);
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(
+            notify_count.get(),
+            0,
+            "ChatView must ignore unrelated changes/composer notifications"
+        );
+        chat.read_with(vcx, |view, _cx| assert_eq!(view.row_count(), 0));
     }
 }
