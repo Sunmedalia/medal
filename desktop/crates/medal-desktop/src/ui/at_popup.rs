@@ -405,7 +405,7 @@ impl AtPopupView {
             theme.bg_surface_hover
         };
 
-        let mut row = div()
+        div()
             .id(("at-popup-row", index))
             .w_full()
             .flex()
@@ -466,13 +466,7 @@ impl AtPopupView {
                                 .child(SharedString::from(dir_label)),
                         )
                     }),
-            );
-
-        if is_selected {
-            row = row.child(chrome::kbd_hint("Tab", theme));
-        }
-
-        row
+            )
     }
 }
 
@@ -547,15 +541,6 @@ impl Render for AtPopupView {
                                     .child("Mention file"),
                             )
                             .child(chrome::pill(query_label, BadgeTone::Accent, &theme)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(chrome::kbd_hint("↑↓", &theme))
-                            .child(chrome::kbd_hint("Tab / ↩", &theme))
-                            .child(chrome::kbd_hint("Esc", &theme)),
                     ),
             )
             .child(list)

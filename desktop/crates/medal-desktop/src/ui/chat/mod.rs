@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Range;
-use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,7 +28,6 @@ use medal_protocol::{SessionId, ToolCallId, TurnId};
 
 use crate::state::SessionViewModel;
 use crate::state::reducer::SessionModel;
-use crate::state::transcript::format_thinking_label;
 use crate::state::types::{DesktopTranscriptItem, ToolCardState, ToolStatus};
 use crate::theme::MedalTheme;
 use crate::ui::chat::message::{
@@ -49,10 +47,10 @@ const LIST_OVERDRAW_PX: f32 = 320.0;
 /// Events emitted by [`ChatView`] for [`crate::ui::shell::MainShell`] to coordinate actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatViewEvent {
-    /// User clicked a starter prompt chip on the empty-state welcome screen.
+    /// User clicked a starter prompt pill on the empty-state welcome canvas.
     StarterPrompt(String),
-    /// User requested opening provider authentication onboarding.
-    OpenAuthModal,
+    /// User clicked the inline setup CTA to open Settings -> Models & Providers.
+    OpenModelsSettings,
     /// User clicked a diff/changes affordance to open the Changes inspector drawer.
     OpenChangesInspector,
     /// User clicked `Retry` on a failed, cancelled, or error turn.
@@ -61,31 +59,26 @@ pub enum ChatViewEvent {
 
 #[derive(Debug, Clone, Copy)]
 struct StarterPromptSpec {
-    title: &'static str,
-    subtitle: &'static str,
+    label: &'static str,
     prompt: &'static str,
 }
 
 const STARTER_PROMPTS: [StarterPromptSpec; 4] = [
     StarterPromptSpec {
-        title: "Explore architecture",
-        subtitle: "Map crates, entry points, and core data flows in this workspace",
-        prompt: "Give me a concise architectural overview of this workspace, its main modules, and how data flows between them.",
+        label: "Explore codebase",
+        prompt: "Give me a concise overview of this workspace, its main modules, and entry points.",
     },
     StarterPromptSpec {
-        title: "Review recent changes",
-        subtitle: "Inspect git status, uncommitted diffs, and potential regressions",
-        prompt: "Inspect the current git status and uncommitted diff, summarize the changes, and flag any bugs or edge cases.",
+        label: "Review changes",
+        prompt: "Inspect git status and uncommitted diffs, summarize the changes, and flag any bugs.",
     },
     StarterPromptSpec {
-        title: "Run tests & diagnose",
-        subtitle: "Execute the test suite and pinpoint warnings or failing checks",
-        prompt: "Run the workspace test suite and summarize the results, diagnosing any warnings or failures.",
+        label: "Run tests",
+        prompt: "Run the workspace test suite and summarize any warnings or failures.",
     },
     StarterPromptSpec {
-        title: "Audit reliability",
-        subtitle: "Find fragile error paths, edge cases, or missing regression tests",
-        prompt: "Audit the codebase for the highest-impact reliability improvements, missing tests, or subtle edge cases.",
+        label: "Find bugs",
+        prompt: "Audit this codebase for subtle bugs, fragile error paths, or missing regression tests.",
     },
 ];
 
@@ -1027,190 +1020,122 @@ impl ChatView {
     }
 
     fn render_welcome_screen(&self, theme: &MedalTheme, cx: &Context<Self>) -> AnyElement {
-        let brand_header = render_welcome_brand_header(theme);
-        let summary_card = self.render_welcome_summary_card(theme, cx);
-        let starter_grid = Self::render_starter_prompt_grid(theme, cx);
+        let provider_ready = self.session.read(cx).model.provider_ready;
 
-        let hints_footer = div()
+        let mark = div()
+            .size(px(36.0))
             .flex()
-            .flex_row()
-            .flex_wrap()
             .items_center()
             .justify_center()
-            .gap(px(14.0))
-            .pt(px(4.0))
-            .child(hint_pair("⌘P", "Switch model", theme))
-            .child(hint_pair("⇧↩", "New line", theme))
-            .child(hint_pair("Esc", "Cancel turn", theme));
+            .rounded(px(10.0))
+            .bg(theme.accent_subtle)
+            .border_1()
+            .border_color(theme.accent_border)
+            .text_size(px(16.0))
+            .text_color(theme.accent)
+            .child("◆");
 
+        let heading = div()
+            .text_size(px(20.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_primary)
+            .child("What can I help you build?");
+
+        let mut content = div()
+            .w_full()
+            .max_w(px(580.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(16.0))
+            .child(mark)
+            .child(heading);
+
+        if !provider_ready {
+            content = content.child(Self::render_welcome_setup_strip(theme, cx));
+        }
+
+        content = content.child(Self::render_starter_pills(theme, cx));
+
+        // Never place `.justify_center()` directly on an `overflow_y_scroll()` container; use a
+        // `min_h_full()` inner flex column with `flex_1()` top/bottom spacers so short viewports
+        // scroll cleanly from y=0 without clipping the top heading.
         div()
             .id("chat-welcome-scroll")
             .size_full()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .px(px(24.0))
-            .py(px(32.0))
             .child(
                 div()
                     .w_full()
-                    .max_w(px(640.0))
+                    .min_h_full()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(20.0))
-                    .child(brand_header)
-                    .child(summary_card)
-                    .child(starter_grid)
-                    .child(hints_footer),
+                    .px(px(24.0))
+                    .py(px(24.0))
+                    .child(div().flex_1().min_h(px(16.0)))
+                    .child(content)
+                    .child(div().flex_1().min_h(px(16.0))),
             )
             .into_any_element()
     }
 
-    fn render_welcome_summary_card(&self, theme: &MedalTheme, cx: &Context<Self>) -> AnyElement {
-        let snapshot = extract_welcome_snapshot(&self.session.read(cx).model);
-
-        let mut badges_row = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .child(chrome::pill(
-                snapshot.model_summary,
-                BadgeTone::Accent,
-                theme,
-            ))
-            .child(chrome::pill(
-                snapshot.policy_label,
-                BadgeTone::Neutral,
-                theme,
-            ));
-
-        if snapshot.thinking_label != "disabled" {
-            badges_row = badges_row.child(chrome::pill(
-                format!("thinking: {}", snapshot.thinking_label),
-                BadgeTone::Info,
-                theme,
-            ));
-        }
-        if let Some(branch) = snapshot.git_branch {
-            badges_row = badges_row.child(chrome::pill(
-                format!("⎇ {branch}"),
-                BadgeTone::Neutral,
-                theme,
-            ));
-        }
-
-        let mut summary_card = chrome::card_shell(theme)
-            .w_full()
-            .p(MedalTheme::space_4())
-            .gap(MedalTheme::space_2())
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(MedalTheme::text_sm())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(SharedString::from(snapshot.workspace_name)),
-                    )
-                    .child(
-                        div()
-                            .font_family(MedalTheme::mono_font())
-                            .text_size(MedalTheme::text_xs())
-                            .text_color(theme.text_muted)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(SharedString::from(snapshot.workspace_display)),
-                    ),
-            )
-            .child(badges_row);
-
-        if !snapshot.provider_ready {
-            summary_card = summary_card.child(Self::render_welcome_auth_callout(theme, cx));
-        }
-
-        if snapshot.changes_count > 0 {
-            let noun = if snapshot.changes_count == 1 {
-                "file"
-            } else {
-                "files"
-            };
-            let changes_btn = chrome::button(
-                "welcome-open-changes",
-                format!("Inspect {} tracked {noun}", snapshot.changes_count),
-                ButtonVariant::Ghost,
-                ButtonSize::Sm,
-                theme,
-            )
-            .on_click(cx.listener(|_this, _event, _window, cx| {
-                cx.emit(ChatViewEvent::OpenChangesInspector);
-            }));
-            summary_card =
-                summary_card.child(div().w_full().flex().justify_end().child(changes_btn));
-        }
-
-        summary_card.into_any_element()
-    }
-
-    fn render_welcome_auth_callout(theme: &MedalTheme, cx: &Context<Self>) -> AnyElement {
-        let auth_btn = chrome::button(
-            "welcome-open-auth",
-            "Configure Provider",
+    fn render_welcome_setup_strip(theme: &MedalTheme, cx: &Context<Self>) -> AnyElement {
+        let configure_btn = chrome::button(
+            "welcome-configure-provider",
+            "Configure",
             ButtonVariant::Primary,
             ButtonSize::Sm,
             theme,
         )
         .on_click(cx.listener(|_this, _event, _window, cx| {
-            cx.emit(ChatViewEvent::OpenAuthModal);
+            cx.emit(ChatViewEvent::OpenModelsSettings);
         }));
 
         div()
-            .w_full()
-            .mt(px(4.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(MedalTheme::radius_md())
-            .bg(theme.warning_subtle)
-            .border_1()
-            .border_color(theme.warning.opacity(0.4))
+            .id("welcome-provider-setup-strip")
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
             .gap(px(10.0))
+            .pl(px(12.0))
+            .pr(px(6.0))
+            .py(px(5.0))
+            .rounded_full()
+            .bg(theme.bg_elevated)
+            .border_1()
+            .border_color(theme.accent_border)
+            .child(chrome::status_dot(BadgeTone::Warning, theme))
             .child(
                 div()
                     .text_size(MedalTheme::text_xs())
-                    .text_color(theme.warning)
-                    .child("Provider credentials required before sending a prompt."),
+                    .text_color(theme.text_secondary)
+                    .child("Connect a model provider to start"),
             )
-            .child(auth_btn)
+            .child(configure_btn)
             .into_any_element()
     }
 
-    fn render_starter_prompt_grid(theme: &MedalTheme, cx: &Context<Self>) -> AnyElement {
-        let mut rows = div().w_full().flex().flex_col().gap(px(10.0));
-        for pair in STARTER_PROMPTS.chunks(2) {
-            let mut row = div().w_full().flex().flex_row().gap(px(10.0));
-            for spec in pair {
-                row = row.child(Self::render_starter_chip(*spec, theme, cx));
-            }
-            rows = rows.child(row);
+    fn render_starter_pills(theme: &MedalTheme, cx: &Context<Self>) -> AnyElement {
+        let mut row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0));
+
+        for spec in STARTER_PROMPTS {
+            row = row.child(Self::render_starter_pill(spec, theme, cx));
         }
-        rows.into_any_element()
+
+        row.into_any_element()
     }
 
-    fn render_starter_chip(
+    fn render_starter_pill(
         spec: StarterPromptSpec,
         theme: &MedalTheme,
         cx: &Context<Self>,
@@ -1218,55 +1143,38 @@ impl ChatView {
         let hover_bg = theme.bg_surface_hover;
         let hover_border = theme.accent_border;
         let active_bg = theme.bg_surface_active;
+        let text_primary = theme.text_primary;
         let prompt = spec.prompt.to_owned();
 
         div()
             .id(ElementId::Name(SharedString::from(format!(
                 "starter-{}",
-                spec.title
+                spec.label
             ))))
-            .flex_1()
-            .min_w_0()
             .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .p(px(13.0))
-            .rounded(MedalTheme::radius_lg())
+            .flex_shrink_0()
+            .items_center()
+            .px(px(13.0))
+            .py(px(7.0))
+            .rounded_full()
             .bg(theme.bg_elevated)
             .border_1()
             .border_color(theme.border)
+            .text_size(MedalTheme::text_xs())
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.text_secondary)
+            .whitespace_nowrap()
             .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+            .hover(move |s| {
+                s.bg(hover_bg)
+                    .border_color(hover_border)
+                    .text_color(text_primary)
+            })
             .active(move |s| s.bg(active_bg))
             .on_click(cx.listener(move |_this, _event, _window, cx| {
                 cx.emit(ChatViewEvent::StarterPrompt(prompt.clone()));
             }))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(MedalTheme::text_sm())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child(spec.title),
-                    )
-                    .child(
-                        div()
-                            .text_size(MedalTheme::text_xs())
-                            .text_color(theme.accent)
-                            .child("↗"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(MedalTheme::text_xs())
-                    .text_color(theme.text_secondary)
-                    .child(spec.subtitle),
-            )
+            .child(spec.label)
             .into_any_element()
     }
 
@@ -1424,112 +1332,6 @@ impl Render for ChatView {
 
         stage
     }
-}
-
-struct WelcomeSnapshot {
-    workspace_display: String,
-    workspace_name: String,
-    git_branch: Option<String>,
-    model_summary: String,
-    policy_label: String,
-    thinking_label: String,
-    provider_ready: bool,
-    changes_count: usize,
-}
-
-fn extract_welcome_snapshot(m: &SessionModel) -> WelcomeSnapshot {
-    let workspace_name = m
-        .workspace_root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Workspace")
-        .to_owned();
-    let workspace_display = concise_workspace_path(&m.workspace_root);
-    let model_summary = match (m.provider_id.trim(), m.model_id.trim()) {
-        ("", "") => "No model configured".to_owned(),
-        ("", model) => model.to_owned(),
-        (provider, "") => provider.to_owned(),
-        (provider, model) => format!("{provider} / {model}"),
-    };
-    WelcomeSnapshot {
-        workspace_display,
-        workspace_name,
-        git_branch: m.git_branch.clone(),
-        model_summary,
-        policy_label: format!("{:?}", m.policy_mode),
-        thinking_label: format_thinking_label(&m.thinking),
-        provider_ready: m.provider_ready,
-        changes_count: m.changes.rows.len(),
-    }
-}
-
-fn render_welcome_brand_header(theme: &MedalTheme) -> AnyElement {
-    let emblem = div()
-        .size(px(46.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(12.0))
-        .bg(theme.accent_subtle)
-        .border_1()
-        .border_color(theme.accent_border)
-        .text_size(px(20.0))
-        .text_color(theme.accent)
-        .child("◆");
-
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(8.0))
-        .child(emblem)
-        .child(
-            div()
-                .text_size(px(22.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme.text_primary)
-                .child("Medal"),
-        )
-        .child(
-            div()
-                .text_size(MedalTheme::text_sm())
-                .text_color(theme.text_secondary)
-                .child("Local-first agentic coding workbench"),
-        )
-        .into_any_element()
-}
-
-fn hint_pair(keys: &'static str, label: &'static str, theme: &MedalTheme) -> AnyElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .child(chrome::kbd_hint(keys, theme))
-        .child(
-            div()
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.text_muted)
-                .child(label),
-        )
-        .into_any_element()
-}
-
-fn concise_workspace_path(path: &Path) -> String {
-    let raw = path.display().to_string();
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-        && let Some(rest) = raw.strip_prefix(&home)
-    {
-        if rest.is_empty() {
-            return "~".to_owned();
-        }
-        if rest.starts_with('/') {
-            return format!("~{rest}");
-        }
-    }
-    raw
 }
 
 fn now_unix_ms() -> i64 {

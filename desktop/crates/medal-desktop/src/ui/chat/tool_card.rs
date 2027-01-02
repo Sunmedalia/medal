@@ -245,11 +245,21 @@ pub fn render_tool_card(
     let theme = ctx.theme;
     let header_id = ElementId::from(("tool-card-hdr", card.item_id));
 
+    let is_quiet_collapsed =
+        !card.expanded && matches!(card.status, ToolStatus::Succeeded | ToolStatus::Dropped);
+
+    let bg_color = if is_quiet_collapsed {
+        theme.bg_sidebar.opacity(0.65)
+    } else {
+        theme.bg_elevated
+    };
+
     let border_color = match card.status {
         ToolStatus::Failed => theme.danger.opacity(0.45),
         ToolStatus::PendingApproval => theme.warning.opacity(0.55),
         ToolStatus::Running | ToolStatus::StreamingArgs => theme.accent_border,
-        ToolStatus::Succeeded | ToolStatus::Dropped => theme.border,
+        ToolStatus::Succeeded | ToolStatus::Dropped if card.expanded => theme.border,
+        ToolStatus::Succeeded | ToolStatus::Dropped => theme.border_subtle,
     };
 
     let mut container = div()
@@ -258,7 +268,7 @@ pub fn render_tool_card(
         .flex()
         .flex_col()
         .rounded(MedalTheme::radius_md())
-        .bg(theme.bg_elevated)
+        .bg(bg_color)
         .border_1()
         .border_color(border_color)
         .overflow_hidden()
@@ -783,7 +793,7 @@ fn render_args_section(card: &ToolCardState, theme: &MedalTheme) -> Option<AnyEl
                     )
                     .child(copy_text_button(
                         ("tool-copy-args", card.item_id),
-                        "Copy Args",
+                        "Copy",
                         raw,
                         theme,
                     )),
@@ -842,7 +852,7 @@ fn render_diff_section(card: &ToolCardState, diff_src: &str, theme: &MedalTheme)
                 )
                 .child(copy_text_button(
                     ("tool-copy-diff", card.item_id),
-                    "Copy Diff",
+                    "Copy",
                     diff_src.to_owned(),
                     theme,
                 )),
@@ -908,7 +918,7 @@ fn render_output_section(card: &ToolCardState, output: &str, theme: &MedalTheme)
                 )
                 .child(copy_text_button(
                     ("tool-copy-out", card.item_id),
-                    "Copy Output",
+                    "Copy",
                     output.to_owned(),
                     theme,
                 )),
@@ -927,7 +937,7 @@ fn render_output_section(card: &ToolCardState, output: &str, theme: &MedalTheme)
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_muted)
                 .child(SharedString::from(format!(
-                    "Showing bounded inline preview ({omitted} more {noun} omitted — use Copy Output for full text)"
+                    "+{omitted} more {noun} (use Copy for full output)"
                 ))),
         );
     }
@@ -1020,13 +1030,13 @@ fn spill_banner_parts(
                 });
             }
             (
-                format!("Output truncated ({size_hint} saved to {file_label})"),
+                format!("Truncated ({size_hint})"),
                 theme.text_secondary,
                 Some(btn.into_any_element()),
             )
         }
         Some(SpillOutputState::Loading) => (
-            format!("Loading preview from {file_label}…"),
+            format!("Loading {file_label}…"),
             theme.accent,
             Some(chrome::badge("Loading", BadgeTone::Accent, theme).into_any_element()),
         ),
@@ -1039,9 +1049,9 @@ fn spill_banner_parts(
             let cap_label =
                 format_bytes_u64(u64::try_from(MAX_SPILL_PREVIEW_BYTES).unwrap_or(256 * 1024));
             let desc = if *capped {
-                format!("Loaded bounded preview ({cap_label} of {total_label}) from {file_label}")
+                format!("Preview {cap_label} / {total_label}")
             } else {
-                format!("Loaded full spilled output ({total_label}) from {file_label}")
+                format!("Loaded {total_label}")
             };
             (
                 desc,

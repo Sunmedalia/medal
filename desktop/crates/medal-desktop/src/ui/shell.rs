@@ -1,7 +1,7 @@
-//! Root bare-GPUI [`MainShell`] workbench view, macOS menu/shortcut actions, per-tab
-//! [`SessionBridgeHandle`] event pumps, and full Wave 1–3 coordination.
+//! Root bare-GPUI [`MainShell`] single-session-per-window macOS workbench, multi-window
+//! [`WindowRegistry`] coordination, macOS menus/keybindings, drag-resize handles, and
+//! [`SessionBridgeHandle`] event pumping.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -9,43 +9,46 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, OsAction, ParentElement as _,
-    PathPromptOptions, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    SystemMenuType, Task, Window, WindowBounds, div, px,
+    App, AppContext as _, BorrowAppContext as _, Bounds, Context, CursorStyle, Entity, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, OsAction, ParentElement as _,
+    PathPromptOptions, Render, Styled as _, Subscription, SystemMenuType, Task, TitlebarOptions,
+    Window, WindowBounds, WindowHandle, WindowId, WindowOptions, div, point, px, size,
 };
 use medal_protocol::{AgentEvent, ApprovalDecision, PolicyMode, SessionId};
 
 use crate::macos_notify;
 use crate::runtime::TokioRuntime;
 use crate::runtime::bridge::{SessionBridgeHandle, spawn_session_bridge};
-use crate::runtime::persistence::{default_preferences_path, save_preferences};
+use crate::runtime::persistence::{
+    default_preferences_path, load_desktop_preferences, save_preferences,
+};
 use crate::runtime::protocol::{AttachmentDraft, BridgeEvent, UiCommand};
 use crate::runtime::session_store::{DesktopSessionStore, ExportFormat, SessionStoreError};
 use crate::runtime::workspace_index::WorkspaceIndexHandle;
 use crate::state::types::{
-    ActiveModal, ConfirmAction, DesktopPreferences, DesktopTranscriptItem, InspectorTab, TabId,
-    ThemePreference, WindowGeometry,
+    ActiveModal, ConfirmAction, DesktopPreferences, DesktopTranscriptItem, InspectorTab,
+    SettingsSection, TabId, ThemePreference, WindowGeometry,
 };
-use crate::state::{AppState, SessionViewModel};
-use crate::theme::MedalTheme;
+use crate::state::{AppState, SessionViewModel, WindowRegistry};
+use crate::theme::{MedalTheme, metrics};
 use crate::ui::approval_card::{ApprovalCardEvent, ApprovalCardView};
 use crate::ui::chat::{ChatView, ChatViewEvent};
 use crate::ui::composer::{ComposerEvent, ComposerView};
 use crate::ui::inspector::{InspectorEvent, InspectorView};
 use crate::ui::modals::{ModalEvent, ModalHostView};
-use crate::ui::primitives::{ButtonSize, ButtonVariant, chrome};
 use crate::ui::question_card::{QuestionCardEvent, QuestionCardView};
-use crate::ui::sidebar::{SidebarEvent, SidebarView};
-use crate::ui::tabbar::{TabbarEvent, TabbarView};
-use crate::ui::titlebar::{TitlebarEvent, TitlebarView, next_policy_mode, next_theme_preference};
+use crate::ui::sidebar::{SIDEBAR_RESIZE_MAX_WIDTH, SidebarEvent, SidebarView};
+use crate::ui::titlebar::{TitlebarEvent, TitlebarView, next_policy_mode};
 
 /// Maximum number of persisted sidebar sessions fetched per workspace refresh.
 const SIDEBAR_SESSION_LIMIT: usize = 200;
-/// Timeout applied when draining all active session bridges during application quit.
+/// Timeout applied when draining active session bridges during application quit.
 const QUIT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum number of in-flight closing session bridges retained for graceful app quit.
 const MAX_TRACKED_CLOSING_BRIDGES: usize = 64;
+/// Cascade step in logical pixels for newly opened Medal windows.
+const WINDOW_CASCADE_STEP: f32 = 28.0;
 
 /// Zero-`unsafe` GPUI action types backing macOS menu bar items and workbench keybindings.
 pub mod actions {
@@ -95,17 +98,22 @@ pub mod actions {
         "medal::Quit"
     );
     define_unit_action!(
-        /// Open a new tab in the active workspace (`Cmd+N`).
-        pub struct NewTab,
-        "medal::NewTab"
+        /// Start a fresh chat session in the current window (`Cmd+N`).
+        pub struct NewChat,
+        "medal::NewChat"
     );
     define_unit_action!(
-        /// Close the active workspace tab (`Cmd+W`).
-        pub struct CloseTab,
-        "medal::CloseTab"
+        /// Open a new Medal Desktop window (`Cmd+Shift+N`).
+        pub struct NewWindow,
+        "medal::NewWindow"
     );
     define_unit_action!(
-        /// Open the native folder picker to open a workspace directory (`Cmd+O`).
+        /// Close the active Medal Desktop window (`Cmd+W`).
+        pub struct CloseWindow,
+        "medal::CloseWindow"
+    );
+    define_unit_action!(
+        /// Open the native folder picker to switch workspace directory (`Cmd+O`).
         pub struct OpenWorkspace,
         "medal::OpenWorkspace"
     );
@@ -125,12 +133,12 @@ pub mod actions {
         "medal::ToggleInspector"
     );
     define_unit_action!(
-        /// Open the desktop settings modal (`Cmd+,`).
+        /// Open the desktop settings sheet (`Cmd+,`).
         pub struct OpenSettings,
         "medal::OpenSettings"
     );
     define_unit_action!(
-        /// Reveal and focus the sidebar session search field (`Cmd+Shift+F`).
+        /// Reveal and focus the sidebar thread search field (`Cmd+Shift+F`).
         pub struct FocusSidebarSearch,
         "medal::FocusSidebarSearch"
     );
@@ -179,8 +187,9 @@ pub mod actions {
 pub fn register_app_menus_and_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", actions::Quit, None),
-        KeyBinding::new("cmd-n", actions::NewTab, None),
-        KeyBinding::new("cmd-w", actions::CloseTab, None),
+        KeyBinding::new("cmd-n", actions::NewChat, None),
+        KeyBinding::new("cmd-shift-n", actions::NewWindow, None),
+        KeyBinding::new("cmd-w", actions::CloseWindow, None),
         KeyBinding::new("cmd-o", actions::OpenWorkspace, None),
         KeyBinding::new("cmd-p", actions::OpenModelPicker, None),
         KeyBinding::new("cmd-b", actions::ToggleSidebar, None),
@@ -209,10 +218,11 @@ pub fn register_app_menus_and_keybindings(cx: &mut App) {
         Menu {
             name: "File".into(),
             items: vec![
-                MenuItem::action("New Tab", actions::NewTab),
+                MenuItem::action("New Chat", actions::NewChat),
+                MenuItem::action("New Window", actions::NewWindow),
                 MenuItem::action("Open Workspace...", actions::OpenWorkspace),
                 MenuItem::separator(),
-                MenuItem::action("Close Tab", actions::CloseTab),
+                MenuItem::action("Close Window", actions::CloseWindow),
             ],
         },
         Menu {
@@ -226,7 +236,7 @@ pub fn register_app_menus_and_keybindings(cx: &mut App) {
                 MenuItem::os_action("Paste", actions::EditPaste, OsAction::Paste),
                 MenuItem::os_action("Select All", actions::EditSelectAll, OsAction::SelectAll),
                 MenuItem::separator(),
-                MenuItem::action("Find Sessions", actions::FocusSidebarSearch),
+                MenuItem::action("Find Threads", actions::FocusSidebarSearch),
             ],
         },
         Menu {
@@ -242,10 +252,87 @@ pub fn register_app_menus_and_keybindings(cx: &mut App) {
     ]);
 }
 
+/// Open a new Medal Desktop native macOS window bound to `workspace` and optional `resume` session.
+///
+/// Applies `cascade_offset` (in logical pixels) to both origin coordinates when opening additional
+/// windows, and enforces unified minimum dimensions (`900x600`).
+pub fn open_medal_window(
+    workspace: PathBuf,
+    resume: Option<SessionId>,
+    cascade_offset: f32,
+    cx: &mut App,
+) -> gpui::Result<WindowHandle<MainShell>> {
+    WindowRegistry::init_global(cx);
+    let preferences = load_desktop_preferences();
+    let bounds = resolve_window_bounds(&preferences, cascade_offset, cx);
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Medal".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(MedalTheme::traffic_light_position()),
+        }),
+        window_min_size: Some(size(
+            px(metrics::WINDOW_MIN_WIDTH),
+            px(metrics::WINDOW_MIN_HEIGHT),
+        )),
+        app_id: Some("dev.sunmedalia.medal.desktop".to_owned()),
+        ..Default::default()
+    };
+
+    cx.open_window(options, |window, cx| {
+        cx.new(|cx| MainShell::new_with_resume(preferences, workspace, resume, window, cx))
+    })
+}
+
+fn resolve_window_bounds(
+    preferences: &DesktopPreferences,
+    cascade_offset: f32,
+    cx: &App,
+) -> Bounds<gpui::Pixels> {
+    let mut bounds = if let Some(geom) = preferences.window_geometry
+        && geom.x.is_finite()
+        && geom.y.is_finite()
+        && geom.width.is_finite()
+        && geom.height.is_finite()
+        && geom.width >= metrics::WINDOW_MIN_WIDTH
+        && geom.height >= metrics::WINDOW_MIN_HEIGHT
+    {
+        Bounds::new(
+            point(px(geom.x), px(geom.y)),
+            size(px(geom.width), px(geom.height)),
+        )
+    } else {
+        Bounds::centered(
+            None,
+            size(
+                px(metrics::WINDOW_DEFAULT_WIDTH),
+                px(metrics::WINDOW_DEFAULT_HEIGHT),
+            ),
+            cx,
+        )
+    };
+
+    if cascade_offset.is_finite() && cascade_offset.abs() > f32::EPSILON {
+        bounds.origin.x += px(cascade_offset);
+        bounds.origin.y += px(cascade_offset);
+    }
+    bounds
+}
+
 type BridgeFactoryFn = Rc<dyn Fn(&TokioRuntime, PathBuf, Option<SessionId>) -> SessionBridgeHandle>;
 
-/// Per-tab runtime handles owned by [`MainShell`].
-struct TabRuntime {
+/// Active horizontal panel resize drag state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ResizeDrag {
+    Sidebar { start_x: f32, start_width: f32 },
+    Inspector { start_x: f32, start_width: f32 },
+}
+
+/// Runtime handles bound to the single active workspace session in this window.
+struct WindowRuntime {
+    session_tab_id: TabId,
     bridge: SessionBridgeHandle,
     workspace_index: Option<WorkspaceIndexHandle>,
     busy_banner: Option<(SessionId, String)>,
@@ -253,21 +340,22 @@ struct TabRuntime {
     _index_ready_task: Option<Task<()>>,
 }
 
-/// Root GPUI entity assembling the complete Medal Desktop macOS workbench.
+/// Root GPUI entity assembling the single-session-per-window Medal Desktop macOS workbench.
 pub struct MainShell {
+    window_id: WindowId,
     tokio_runtime: Option<TokioRuntime>,
     bridge_factory: BridgeFactoryFn,
     session_store: Option<DesktopSessionStore>,
     preferences_path: Option<PathBuf>,
-    fallback_workspace: PathBuf,
+    workspace_root: PathBuf,
     app_state: Entity<AppState>,
-    runtimes: HashMap<TabId, TabRuntime>,
+    runtime: Option<WindowRuntime>,
     closing_bridges: Vec<SessionBridgeHandle>,
+    active_resize: Option<ResizeDrag>,
     theme: MedalTheme,
     focus_handle: FocusHandle,
 
     titlebar: Entity<TitlebarView>,
-    tabbar: Entity<TabbarView>,
     sidebar: Entity<SidebarView>,
     chat: Entity<ChatView>,
     approval_card: Entity<ApprovalCardView>,
@@ -283,9 +371,10 @@ pub struct MainShell {
 impl fmt::Debug for MainShell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MainShell")
-            .field("open_runtimes", &self.runtimes.len())
+            .field("window_id", &self.window_id)
+            .field("has_runtime", &self.runtime.is_some())
             .field("closing_bridges", &self.closing_bridges.len())
-            .field("fallback_workspace", &self.fallback_workspace)
+            .field("workspace_root", &self.workspace_root)
             .field("has_session_store", &self.session_store.is_some())
             .field("has_preferences_path", &self.preferences_path.is_some())
             .field("refreshing_sessions", &self.session_refresh_task.is_some())
@@ -296,7 +385,7 @@ impl fmt::Debug for MainShell {
 
 impl Drop for MainShell {
     fn drop(&mut self) {
-        self.shutdown_all_tabs();
+        self.shutdown_session();
     }
 }
 
@@ -315,11 +404,23 @@ impl MainShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_resume(preferences, initial_workspace, None, window, cx)
+    }
+
+    /// Construct the production [`MainShell`] optionally resuming a specific [`SessionId`].
+    pub fn new_with_resume(
+        preferences: DesktopPreferences,
+        initial_workspace: PathBuf,
+        resume: Option<SessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let pref_path = default_preferences_path();
         let preferences_path = pref_path.is_absolute().then_some(pref_path);
         Self::new_internal(
             preferences,
             initial_workspace,
+            resume,
             Rc::new(spawn_session_bridge),
             Some(DesktopSessionStore::default_store()),
             preferences_path,
@@ -328,13 +429,7 @@ impl MainShell {
         )
     }
 
-    /// Construct an offline-testable [`MainShell`] using an injected session bridge factory
-    /// (such as [`crate::runtime::bridge::spawn_session_bridge_with_launch`] backed by a mock
-    /// `ModelProvider`).
-    ///
-    /// By default, disk preference saving and default `~/.medal/sessions` scanning are disabled
-    /// so tests never touch user home state unless explicitly opted in via
-    /// [`Self::with_session_store`] or [`Self::with_preferences_path`].
+    /// Construct an offline-testable [`MainShell`] using an injected session bridge factory.
     pub fn new_with_bridge_factory<F>(
         preferences: DesktopPreferences,
         initial_workspace: PathBuf,
@@ -345,9 +440,33 @@ impl MainShell {
     where
         F: Fn(&TokioRuntime, PathBuf, Option<SessionId>) -> SessionBridgeHandle + 'static,
     {
+        Self::new_with_bridge_factory_and_resume(
+            preferences,
+            initial_workspace,
+            None,
+            bridge_factory,
+            window,
+            cx,
+        )
+    }
+
+    /// Construct an offline-testable [`MainShell`] with an injected bridge factory and optional
+    /// initial [`SessionId`] to resume.
+    pub fn new_with_bridge_factory_and_resume<F>(
+        preferences: DesktopPreferences,
+        initial_workspace: PathBuf,
+        resume: Option<SessionId>,
+        bridge_factory: F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self
+    where
+        F: Fn(&TokioRuntime, PathBuf, Option<SessionId>) -> SessionBridgeHandle + 'static,
+    {
         Self::new_internal(
             preferences,
             initial_workspace,
+            resume,
             Rc::new(bridge_factory),
             None,
             None,
@@ -370,10 +489,11 @@ impl MainShell {
         self
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn new_internal(
         preferences: DesktopPreferences,
         initial_workspace: PathBuf,
+        resume: Option<SessionId>,
         bridge_factory: BridgeFactoryFn,
         session_store: Option<DesktopSessionStore>,
         preferences_path: Option<PathBuf>,
@@ -381,6 +501,8 @@ impl MainShell {
         cx: &mut Context<Self>,
     ) -> Self {
         let tokio_runtime = resolve_tokio_runtime(cx);
+        WindowRegistry::init_global(cx);
+        let window_id = window.window_handle().window_id();
 
         let initial_theme = MedalTheme::resolve(preferences.theme, window.appearance());
         cx.set_global(initial_theme);
@@ -395,24 +517,26 @@ impl MainShell {
             state
         });
 
-        let initial_tab_id = TabId::new();
+        let session_tab_id = TabId::new();
         let initial_session =
-            cx.new(|_cx| SessionViewModel::new(initial_tab_id, canonical_ws.clone()));
-        app_state.update(cx, |state, cx| {
-            state.open_tab_with_id(
-                initial_tab_id,
-                canonical_ws.clone(),
-                initial_session.clone(),
-                cx,
-            );
+            cx.new(|_cx| SessionViewModel::new(session_tab_id, canonical_ws.clone()));
+        let bound_tab_id = app_state.update(cx, |state, cx| {
+            state.set_active_session(canonical_ws.clone(), initial_session.clone(), cx)
+        });
+        initial_session.update(cx, |vm, _cx| {
+            vm.tab_id = bound_tab_id;
+        });
+
+        cx.update_global::<WindowRegistry, _>(|reg, _cx| {
+            reg.register(window_id, resume, canonical_ws.clone());
         });
 
         let (initial_runtime, initial_index_handle) = match &tokio_runtime {
             Some(rt) => {
-                let (runtime, index) = Self::spawn_tab_runtime(
-                    initial_tab_id,
+                let (runtime, index) = Self::spawn_window_runtime(
+                    bound_tab_id,
                     &canonical_ws,
-                    None,
+                    resume,
                     rt,
                     &bridge_factory,
                     cx,
@@ -423,7 +547,6 @@ impl MainShell {
         };
 
         let titlebar = cx.new(|cx| TitlebarView::new(app_state.clone(), cx));
-        let tabbar = cx.new(|cx| TabbarView::new(app_state.clone(), cx));
         let sidebar = cx.new(|cx| SidebarView::new(app_state.clone(), cx));
         let chat = cx.new(|cx| ChatView::new(initial_session.clone(), window, cx));
         let approval_card = cx.new(|cx| ApprovalCardView::new(initial_session.clone(), cx));
@@ -445,13 +568,6 @@ impl MainShell {
             window,
             |this, _view, event: &TitlebarEvent, window, cx| {
                 this.handle_titlebar_event(*event, window, cx);
-            },
-        ));
-        subscriptions.push(cx.subscribe_in(
-            &tabbar,
-            window,
-            |this, _view, event: &TabbarEvent, window, cx| {
-                this.handle_tabbar_event(*event, window, cx);
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -527,7 +643,8 @@ impl MainShell {
             let _ = weak_for_should_close.update(cx, |this, cx| {
                 this.capture_window_geometry(window, cx);
                 this.persist_preferences_sync(cx);
-                this.shutdown_all_tabs();
+                this.unregister_window(cx);
+                this.shutdown_session();
             });
             true
         });
@@ -536,12 +653,14 @@ impl MainShell {
         subscriptions.push(cx.on_window_closed(move |cx| {
             let _ = weak_for_closed.update(cx, |this, cx| {
                 this.persist_preferences_sync(cx);
-                this.shutdown_all_tabs();
+                this.unregister_window(cx);
+                this.shutdown_session();
             });
         }));
 
         subscriptions.push(cx.on_app_quit(|this, cx| {
             this.persist_preferences_sync(cx);
+            this.unregister_window(cx);
             let bridges = this.take_all_bridges_for_shutdown();
             let done_rx = this.tokio_runtime.as_ref().map(|rt| {
                 spawn_tokio_oneshot(rt, async move {
@@ -567,24 +686,20 @@ impl MainShell {
             }
         }));
 
-        let mut runtimes = HashMap::new();
-        if let Some(runtime) = initial_runtime {
-            runtimes.insert(initial_tab_id, runtime);
-        }
-
         let mut shell = Self {
+            window_id,
             tokio_runtime,
             bridge_factory,
             session_store,
             preferences_path,
-            fallback_workspace: canonical_ws,
+            workspace_root: canonical_ws,
             app_state,
-            runtimes,
+            runtime: initial_runtime,
             closing_bridges: Vec::new(),
+            active_resize: None,
             theme: initial_theme,
             focus_handle: cx.focus_handle(),
             titlebar,
-            tabbar,
             sidebar,
             chat,
             approval_card,
@@ -603,6 +718,11 @@ impl MainShell {
         shell
     }
 
+    /// Return this window's GPUI [`WindowId`].
+    pub const fn window_id(&self) -> WindowId {
+        self.window_id
+    }
+
     /// Borrow the root [`AppState`] entity.
     pub const fn app_state(&self) -> &Entity<AppState> {
         &self.app_state
@@ -611,11 +731,6 @@ impl MainShell {
     /// Borrow the [`TitlebarView`] child entity.
     pub const fn titlebar(&self) -> &Entity<TitlebarView> {
         &self.titlebar
-    }
-
-    /// Borrow the [`TabbarView`] child entity.
-    pub const fn tabbar(&self) -> &Entity<TabbarView> {
-        &self.tabbar
     }
 
     /// Borrow the [`SidebarView`] child entity.
@@ -653,105 +768,101 @@ impl MainShell {
         &self.modal_host
     }
 
-    /// Return the currently active tab's [`SessionViewModel`], if any tab is open.
+    /// Return this window's active [`SessionViewModel`].
     pub fn active_session(&self, cx: &App) -> Option<Entity<SessionViewModel>> {
         self.app_state.read(cx).active_session()
     }
 
-    /// Return whether `tab_id`'s bridge is closed, or `None` if `tab_id` has been removed.
-    pub fn tab_bridge_is_closed(&self, tab_id: TabId) -> Option<bool> {
-        self.runtimes.get(&tab_id).map(|rt| rt.bridge.is_closed())
+    /// Return whether this window's active session bridge has closed, or `None` if shut down.
+    pub fn bridge_is_closed(&self) -> Option<bool> {
+        self.runtime.as_ref().map(|rt| rt.bridge.is_closed())
     }
 
-    /// Open a new workspace tab, spawn its bridge and file index, bind child views to it, and
-    /// return its [`TabId`].
-    pub fn open_workspace_tab(
+    /// Switch this window to a different workspace directory (gracefully shutting down the prior
+    /// session bridge and rebinding all child views to a fresh session).
+    pub fn switch_workspace(
         &mut self,
         workspace_root: PathBuf,
         resume: Option<SessionId>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> TabId {
+    ) {
         self.prune_closing_bridges();
         let canonical_ws = canonicalize_or_keep(workspace_root);
-        self.fallback_workspace.clone_from(&canonical_ws);
+        self.workspace_root.clone_from(&canonical_ws);
 
-        let tab_id = TabId::new();
-        let session = cx.new(|_cx| SessionViewModel::new(tab_id, canonical_ws.clone()));
+        if let Some(old_runtime) = self.runtime.take() {
+            old_runtime.bridge.request_shutdown();
+            self.track_closing_bridge(old_runtime.bridge);
+        }
+
+        let next_tab_id = TabId::new();
+        let next_session = cx.new(|_cx| SessionViewModel::new(next_tab_id, canonical_ws.clone()));
+        let bound_tab_id = self.app_state.update(cx, |state, cx| {
+            state.set_active_session(canonical_ws.clone(), next_session.clone(), cx)
+        });
+        next_session.update(cx, |vm, _cx| {
+            vm.tab_id = bound_tab_id;
+        });
+
+        cx.update_global::<WindowRegistry, _>(|reg, _cx| {
+            reg.update_session(self.window_id, resume, Some(canonical_ws.clone()));
+        });
+
         if let Some(rt) = &self.tokio_runtime {
-            let (runtime, _index_handle) = Self::spawn_tab_runtime(
-                tab_id,
+            let (runtime, _index_handle) = Self::spawn_window_runtime(
+                bound_tab_id,
                 &canonical_ws,
                 resume,
                 rt,
                 &self.bridge_factory,
                 cx,
             );
-            self.runtimes.insert(tab_id, runtime);
+            self.runtime = Some(runtime);
         }
 
-        self.app_state.update(cx, |state, cx| {
-            state.open_tab_with_id(tab_id, canonical_ws, session, cx);
-        });
-
-        self.sync_child_views_to_active_tab(window, cx);
+        self.sync_child_views_to_active_session(window, cx);
         self.refresh_sidebar_sessions(cx);
         self.persist_preferences(cx);
         cx.notify();
-        tab_id
     }
 
-    /// Switch focus to an existing open tab `tab_id`, rebinding all session-scoped child views.
-    pub fn select_tab(
-        &mut self,
-        tab_id: TabId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let switched = self
-            .app_state
-            .update(cx, |state, cx| state.switch_tab(tab_id, cx));
-        if !switched {
-            return false;
-        }
-        self.sync_child_views_to_active_tab(window, cx);
-        self.refresh_sidebar_sessions(cx);
-        cx.notify();
-        true
+    /// Start a fresh chat session in the current window (`Cmd+N`).
+    pub fn start_new_chat(&mut self, cx: &mut Context<Self>) {
+        self.clear_busy_banner(cx);
+        self.send_to_active_bridge(UiCommand::SwitchSession { target: None }, cx);
     }
 
-    /// Close tab `tab_id`, sending [`UiCommand::Shutdown`] to release its session write lock
-    /// immediately, and rebind child views to the fallback active tab if one remains.
-    pub fn close_tab(
-        &mut self,
-        tab_id: TabId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if let Some(runtime) = self.runtimes.remove(&tab_id) {
-            runtime.bridge.request_shutdown();
-            self.track_closing_bridge(runtime.bridge);
+    /// Open a new Medal Desktop window for the active workspace (`Cmd+Shift+N`).
+    pub fn open_new_window(&self, cx: &mut Context<Self>) {
+        let workspace = self.workspace_root.clone();
+        let step_count = u16::try_from(cx.windows().len().min(8)).unwrap_or(1);
+        let cascade = f32::from(step_count) * WINDOW_CASCADE_STEP;
+        if let Err(err) = open_medal_window(workspace, None, cascade, cx) {
+            tracing::error!(error = %err, "failed to open new Medal Desktop window");
         }
-        let removed = self
-            .app_state
-            .update(cx, |state, cx| state.close_tab(tab_id, cx));
-        if removed.is_none() {
-            return false;
-        }
-
-        if self.app_state.read(cx).active_tab.is_some() {
-            self.sync_child_views_to_active_tab(window, cx);
-            self.refresh_sidebar_sessions(cx);
-        } else {
-            self.sidebar
-                .update(cx, |sidebar, cx| sidebar.set_session_busy_banner(None, cx));
-        }
-        cx.notify();
-        true
     }
 
-    /// Submit a prompt (or mid-turn steer when busy) to the active tab, optimistically appending
-    /// the user message bubble to the transcript before dispatching over the bridge.
+    /// Close this window gracefully, releasing its active session write lock immediately (`Cmd+W`).
+    pub fn close_current_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_window_geometry(window, cx);
+        self.persist_preferences_sync(cx);
+        self.unregister_window(cx);
+        self.shutdown_session();
+        window.remove_window();
+    }
+
+    /// Open Settings directly on `section`, refreshing catalog and live config snapshots.
+    pub fn open_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.send_to_active_bridge(UiCommand::RefreshCatalog, cx);
+        self.send_to_active_bridge(UiCommand::RefreshConfig, cx);
+        self.app_state.update(cx, |state, cx| {
+            state.open_settings(section, cx);
+        });
+    }
+
+    /// Submit a prompt (or mid-turn steer when busy) to the active session, optimistically
+    /// appending the user message bubble before dispatching over the bridge.
     pub fn send_prompt(
         &mut self,
         text: String,
@@ -773,7 +884,7 @@ impl MainShell {
         self.send_to_active_bridge(cmd, cx);
     }
 
-    /// Request a [`PolicyMode`] transition for the active tab, guarding [`PolicyMode::Yolo`]
+    /// Request a [`PolicyMode`] transition for the active session, guarding [`PolicyMode::Yolo`]
     /// behind [`ActiveModal::Confirm`] with [`ConfirmAction::EnableYoloMode`].
     pub fn request_policy_mode(&mut self, mode: PolicyMode, cx: &mut Context<Self>) {
         let Some(session) = self.active_session(cx) else {
@@ -792,20 +903,22 @@ impl MainShell {
         self.send_to_active_bridge(UiCommand::SetPolicyMode { mode }, cx);
     }
 
-    /// Request graceful [`UiCommand::Shutdown`] on every currently open tab's bridge actor,
-    /// retaining still-closing handles until they terminate so app quit can await them.
-    pub fn shutdown_all_tabs(&mut self) {
+    /// Request graceful [`UiCommand::Shutdown`] on this window's active bridge actor, retaining
+    /// still-closing handles so app quit can await lock release cleanly.
+    pub fn shutdown_session(&mut self) {
         self.prune_closing_bridges();
-        let closing: Vec<SessionBridgeHandle> = self
-            .runtimes
-            .drain()
-            .map(|(_, runtime)| {
-                runtime.bridge.request_shutdown();
-                runtime.bridge
-            })
-            .collect();
-        for bridge in closing {
-            self.track_closing_bridge(bridge);
+        if let Some(runtime) = self.runtime.take() {
+            runtime.bridge.request_shutdown();
+            self.track_closing_bridge(runtime.bridge);
+        }
+    }
+
+    fn unregister_window(&self, cx: &mut Context<Self>) {
+        if cx.try_global::<WindowRegistry>().is_some() {
+            let wid = self.window_id;
+            cx.update_global::<WindowRegistry, _>(|reg, _cx| {
+                let _ = reg.unregister(wid);
+            });
         }
     }
 
@@ -828,21 +941,21 @@ impl MainShell {
     fn take_all_bridges_for_shutdown(&mut self) -> Vec<SessionBridgeHandle> {
         self.prune_closing_bridges();
         let mut bridges = std::mem::take(&mut self.closing_bridges);
-        bridges.extend(self.runtimes.drain().map(|(_, runtime)| {
+        if let Some(runtime) = self.runtime.take() {
             runtime.bridge.request_shutdown();
-            runtime.bridge
-        }));
+            bridges.push(runtime.bridge);
+        }
         bridges
     }
 
-    fn spawn_tab_runtime(
-        tab_id: TabId,
+    fn spawn_window_runtime(
+        session_tab_id: TabId,
         workspace_root: &Path,
         resume: Option<SessionId>,
         tokio_runtime: &TokioRuntime,
         bridge_factory: &BridgeFactoryFn,
         cx: &mut Context<Self>,
-    ) -> (TabRuntime, Option<WorkspaceIndexHandle>) {
+    ) -> (WindowRuntime, Option<WorkspaceIndexHandle>) {
         let bridge = bridge_factory(tokio_runtime, workspace_root.to_path_buf(), resume);
 
         let (workspace_index, index_ready_task) = if workspace_root.is_dir() {
@@ -862,7 +975,9 @@ impl MainShell {
         let pump_task = cx.spawn(async move |weak_shell, cx| {
             while let Ok(event) = event_rx.recv().await {
                 let keep_running = weak_shell
-                    .update(cx, |shell, cx| shell.handle_bridge_event(tab_id, event, cx))
+                    .update(cx, |shell, cx| {
+                        shell.handle_bridge_event(session_tab_id, event, cx)
+                    })
                     .unwrap_or(false);
                 if !keep_running {
                     break;
@@ -870,7 +985,8 @@ impl MainShell {
             }
         });
 
-        let runtime = TabRuntime {
+        let runtime = WindowRuntime {
+            session_tab_id,
             bridge,
             workspace_index: workspace_index.clone(),
             busy_banner: None,
@@ -883,16 +999,18 @@ impl MainShell {
     #[allow(clippy::too_many_lines)]
     fn handle_bridge_event(
         &mut self,
-        tab_id: TabId,
+        session_tab_id: TabId,
         event: BridgeEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(session) = self
-            .app_state
-            .read(cx)
-            .tab(tab_id)
-            .and_then(|tab| tab.session.clone())
-        else {
+        if self
+            .runtime
+            .as_ref()
+            .is_none_or(|rt| rt.session_tab_id != session_tab_id)
+        {
+            return false;
+        }
+        let Some(session) = self.active_session(cx) else {
             return false;
         };
 
@@ -911,15 +1029,21 @@ impl MainShell {
         };
 
         let effects = session.update(cx, |vm, cx| vm.apply_event(event, cx));
-
-        let is_active_tab = self.app_state.read(cx).active_tab == Some(tab_id);
         let bump_unread = effects.notify_user.is_some();
 
         if effects.tab_meta_changed || bump_unread || is_session_opened || is_turn_completed {
             let model_snapshot = session.read(cx).model.clone();
+            let active_sid = model_snapshot.session_id;
+            let active_ws = model_snapshot.workspace_root.clone();
             self.app_state.update(cx, |state, cx| {
-                state.sync_tab_from_model(tab_id, &model_snapshot, bump_unread, cx);
+                state.sync_tab_from_model(session_tab_id, &model_snapshot, bump_unread, cx);
             });
+            if cx.try_global::<WindowRegistry>().is_some() {
+                let wid = self.window_id;
+                cx.update_global::<WindowRegistry, _>(|reg, _cx| {
+                    reg.update_session(wid, active_sid, Some(active_ws));
+                });
+            }
         }
 
         if effects.catalog_updated {
@@ -936,52 +1060,46 @@ impl MainShell {
             });
         }
 
-        if effects.refresh_changes {
-            let from_turn = session.read(cx).model.changes_from_turn.max(1);
-            self.send_to_tab_bridge(tab_id, UiCommand::RefreshChanges { from_turn });
-        }
-        if effects.refresh_status {
-            self.send_to_tab_bridge(tab_id, UiCommand::RefreshStatus);
-        }
-        if effects.refresh_rewind_points {
-            self.send_to_tab_bridge(tab_id, UiCommand::RefreshRewindPoints);
-        }
-
-        if effects.open_auth_modal && is_active_tab {
+        if effects.config_updated
+            && let Some(snapshot) = session.read(cx).model.config_snapshot.clone()
+        {
             self.app_state.update(cx, |state, cx| {
-                state.open_modal(
-                    ActiveModal::Auth {
-                        initial_provider: None,
-                        required: true,
-                    },
-                    cx,
-                );
+                state.set_config_snapshot(snapshot, cx);
             });
         }
 
+        if effects.refresh_changes {
+            let from_turn = session.read(cx).model.changes_from_turn.max(1);
+            self.send_to_active_bridge(UiCommand::RefreshChanges { from_turn }, cx);
+        }
+        if effects.refresh_status {
+            self.send_to_active_bridge(UiCommand::RefreshStatus, cx);
+        }
+        if effects.refresh_rewind_points {
+            self.send_to_active_bridge(UiCommand::RefreshRewindPoints, cx);
+        }
+
+        // Note: When `!provider_ready` (`effects.open_auth_modal`), intentionally DO NOT pop up a
+        // blocking modal on cold start. The minimal welcome canvas, titlebar, sidebar, and
+        // composer surface non-intrusive setup links directly to Settings -> Models.
+
         if let Some((busy_sid, busy_msg)) = busy_banner {
-            if let Some(runtime) = self.runtimes.get_mut(&tab_id) {
+            if let Some(runtime) = &mut self.runtime {
                 runtime.busy_banner = Some((busy_sid, busy_msg.clone()));
             }
-            if is_active_tab {
-                self.sidebar.update(cx, |sidebar, cx| {
-                    sidebar.set_session_busy_banner(Some((busy_sid, busy_msg)), cx);
-                });
-            }
+            self.sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_session_busy_banner(Some((busy_sid, busy_msg)), cx);
+            });
         } else if is_session_opened {
-            if let Some(runtime) = self.runtimes.get_mut(&tab_id) {
+            if let Some(runtime) = &mut self.runtime {
                 runtime.busy_banner = None;
             }
-            if is_active_tab {
-                self.sidebar
-                    .update(cx, |sidebar, cx| sidebar.set_session_busy_banner(None, cx));
-            }
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.set_session_busy_banner(None, cx));
         }
 
         if is_session_opened || is_auth_saved || is_session_renamed || is_turn_completed {
-            if is_active_tab {
-                self.refresh_sidebar_sessions(cx);
-            }
+            self.refresh_sidebar_sessions(cx);
             if is_session_opened {
                 self.persist_preferences(cx);
             }
@@ -996,18 +1114,13 @@ impl MainShell {
         !effects.bridge_closed
     }
 
-    fn sync_child_views_to_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((tab_id, session)) = self
-            .app_state
-            .read(cx)
-            .active_tab_entry()
-            .and_then(|tab| tab.session.clone().map(|session| (tab.id, session)))
-        else {
+    fn sync_child_views_to_active_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.active_session(cx) else {
             return;
         };
 
         let (workspace_index, runtime_busy_banner) =
-            self.runtimes.get(&tab_id).map_or((None, None), |rt| {
+            self.runtime.as_ref().map_or((None, None), |rt| {
                 (rt.workspace_index.clone(), rt.busy_banner.clone())
             });
 
@@ -1030,7 +1143,7 @@ impl MainShell {
             modals.set_session(session.clone(), cx);
         });
 
-        let (catalog_models, configured_providers, permission_rules, busy_banner) = {
+        let (catalog_models, configured_providers, permission_rules, config_snapshot, busy_banner) = {
             let model = &session.read(cx).model;
             let banner = runtime_busy_banner.or_else(|| {
                 model
@@ -1043,6 +1156,7 @@ impl MainShell {
                 model.catalog_models.clone(),
                 model.configured_providers.clone(),
                 model.permission_rules.clone(),
+                model.config_snapshot.clone(),
                 banner,
             )
         };
@@ -1050,6 +1164,11 @@ impl MainShell {
         if !catalog_models.is_empty() || !configured_providers.is_empty() {
             self.app_state.update(cx, |state, cx| {
                 state.set_catalog(catalog_models, configured_providers, permission_rules, cx);
+            });
+        }
+        if let Some(snapshot) = config_snapshot {
+            self.app_state.update(cx, |state, cx| {
+                state.set_config_snapshot(snapshot, cx);
             });
         }
 
@@ -1062,28 +1181,25 @@ impl MainShell {
         }
     }
 
-    fn send_to_tab_bridge(&self, tab_id: TabId, cmd: UiCommand) -> bool {
-        let Some(runtime) = self.runtimes.get(&tab_id) else {
-            return false;
-        };
-        if let Err(err) = runtime.bridge.try_send(cmd) {
-            tracing::warn!(%tab_id, error = %err, "failed to dispatch UiCommand to tab bridge");
-            return false;
-        }
-        true
-    }
-
     fn send_to_active_bridge(&self, cmd: UiCommand, cx: &mut Context<Self>) {
-        let Some(active_tab) = self.app_state.read(cx).active_tab else {
-            return;
+        let dispatched = if let Some(runtime) = &self.runtime {
+            match runtime.bridge.try_send(cmd) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to dispatch UiCommand to session bridge");
+                    false
+                }
+            }
+        } else {
+            false
         };
-        if !self.send_to_tab_bridge(active_tab, cmd)
-            && let Some(session) = self.active_session(cx)
-        {
+
+        if !dispatched && let Some(session) = self.active_session(cx) {
             session.update(cx, |vm, cx| {
                 let _ = vm.apply_event(
                     BridgeEvent::Notice {
-                        text: "Session runtime is unavailable; try opening a new tab.".to_owned(),
+                        text: "Session runtime is unavailable; try opening a new window."
+                            .to_owned(),
                         is_error: true,
                     },
                     cx,
@@ -1128,16 +1244,11 @@ impl MainShell {
         else {
             return;
         };
-        let workspace = self
-            .app_state
-            .read(cx)
-            .active_tab_entry()
-            .map(|tab| tab.workspace_root.clone())
-            .or_else(|| Some(self.fallback_workspace.clone()));
+        let workspace = self.workspace_root.clone();
 
         let rx = spawn_tokio_oneshot(rt, async move {
             store
-                .list_recent(workspace.as_deref(), false, SIDEBAR_SESSION_LIMIT)
+                .list_recent(Some(workspace.as_path()), false, SIDEBAR_SESSION_LIMIT)
                 .await
         });
 
@@ -1157,18 +1268,6 @@ impl MainShell {
         }));
     }
 
-    fn active_workspace_or_fallback(&self, cx: &App) -> PathBuf {
-        self.app_state.read(cx).active_tab_entry().map_or_else(
-            || self.fallback_workspace.clone(),
-            |t| t.workspace_root.clone(),
-        )
-    }
-
-    fn open_new_tab_in_active_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.active_workspace_or_fallback(cx);
-        self.open_workspace_tab(workspace, None, window, cx);
-    }
-
     fn open_workspace_folder_picker(window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -1182,25 +1281,24 @@ impl MainShell {
                 && let Some(dir) = paths.into_iter().next()
             {
                 let _ = weak_shell.update_in(cx, |shell, window, cx| {
-                    shell.open_or_focus_workspace(dir, window, cx);
+                    shell.open_or_switch_workspace(dir, window, cx);
                 });
             }
         })
         .detach();
     }
 
-    fn open_or_focus_workspace(
+    fn open_or_switch_workspace(
         &mut self,
         workspace: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let canonical = canonicalize_or_keep(workspace);
-        if let Some(existing_tab) = self.app_state.read(cx).find_tab_by_workspace(&canonical) {
-            self.select_tab(existing_tab, window, cx);
+        if canonical == self.workspace_root {
             return;
         }
-        self.open_workspace_tab(canonical, None, window, cx);
+        self.switch_workspace(canonical, None, window, cx);
     }
 
     fn apply_theme_preference(
@@ -1212,7 +1310,10 @@ impl MainShell {
         self.app_state.update(cx, |state, cx| {
             state.set_theme_preference(preference, cx);
         });
-        self.sync_theme_for_window(window, cx);
+        let next = MedalTheme::resolve(preference, window.appearance());
+        self.theme = next;
+        cx.set_global(next);
+        cx.refresh_windows();
         self.persist_preferences(cx);
     }
 
@@ -1222,6 +1323,7 @@ impl MainShell {
         if self.theme != next {
             self.theme = next;
             cx.set_global(next);
+            cx.refresh_windows();
             cx.notify();
         }
     }
@@ -1291,10 +1393,8 @@ impl MainShell {
         !self.is_any_editor_composing(cx) && self.app_state.read(cx).active_modal.is_none()
     }
 
-    fn clear_active_tab_busy_banner(&mut self, cx: &mut Context<Self>) {
-        if let Some(active_tab) = self.app_state.read(cx).active_tab
-            && let Some(runtime) = self.runtimes.get_mut(&active_tab)
-        {
+    fn clear_busy_banner(&mut self, cx: &mut Context<Self>) {
+        if let Some(runtime) = &mut self.runtime {
             runtime.busy_banner = None;
         }
         self.sidebar
@@ -1334,25 +1434,6 @@ impl MainShell {
         });
     }
 
-    fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
-        self.send_to_active_bridge(UiCommand::RefreshCatalog, cx);
-        self.app_state.update(cx, |state, cx| {
-            state.open_modal(ActiveModal::Settings, cx);
-        });
-    }
-
-    fn open_auth_modal(&mut self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |state, cx| {
-            state.open_modal(
-                ActiveModal::Auth {
-                    initial_provider: None,
-                    required: false,
-                },
-                cx,
-            );
-        });
-    }
-
     fn focus_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_closed = !self.app_state.read(cx).sidebar_open;
         if was_closed {
@@ -1383,36 +1464,13 @@ impl MainShell {
     ) {
         match event {
             TitlebarEvent::ToggleSidebar => self.toggle_sidebar(cx),
+            TitlebarEvent::NewSession => self.start_new_chat(cx),
             TitlebarEvent::ToggleInspector => self.toggle_inspector(cx),
             TitlebarEvent::OpenInspectorTab(tab) => self.open_inspector_tab(tab, cx),
-            TitlebarEvent::OpenModelPicker => self.open_model_picker(cx),
-            TitlebarEvent::OpenAuthModal => self.open_auth_modal(cx),
-            TitlebarEvent::OpenSettings => self.open_settings_modal(cx),
-            TitlebarEvent::CyclePolicyMode => self.cycle_policy_mode(cx),
-            TitlebarEvent::SelectPolicyMode(mode) => self.request_policy_mode(mode, cx),
-            TitlebarEvent::CycleTheme => {
-                let current = self.app_state.read(cx).preferences.theme;
-                let next = next_theme_preference(current);
-                self.apply_theme_preference(next, window, cx);
+            TitlebarEvent::OpenModelsSettings => {
+                self.open_settings_section(SettingsSection::Models, cx);
             }
             TitlebarEvent::OpenWorkspacePicker => Self::open_workspace_folder_picker(window, cx),
-        }
-    }
-
-    fn handle_tabbar_event(
-        &mut self,
-        event: TabbarEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            TabbarEvent::SelectTab(tab_id) => {
-                let _ = self.select_tab(tab_id, window, cx);
-            }
-            TabbarEvent::CloseTab(tab_id) => {
-                let _ = self.close_tab(tab_id, window, cx);
-            }
-            TabbarEvent::NewTab => self.open_new_tab_in_active_workspace(window, cx),
         }
     }
 
@@ -1424,36 +1482,45 @@ impl MainShell {
         cx: &mut Context<Self>,
     ) {
         match event {
-            SidebarEvent::NewSession => {
-                if self.app_state.read(cx).active_tab.is_some() {
-                    self.clear_active_tab_busy_banner(cx);
-                    self.send_to_active_bridge(UiCommand::SwitchSession { target: None }, cx);
-                } else {
-                    self.open_new_tab_in_active_workspace(window, cx);
-                }
-            }
+            SidebarEvent::NewSession => self.start_new_chat(cx),
+            SidebarEvent::NewWindow => self.open_new_window(cx),
             SidebarEvent::OpenSession(session_id) => {
-                if let Some(existing_tab) = self.app_state.read(cx).find_tab_by_session(session_id)
+                if self
+                    .active_session(cx)
+                    .is_some_and(|s| s.read(cx).model.session_id == Some(session_id))
                 {
-                    let _ = self.select_tab(existing_tab, window, cx);
                     return;
                 }
-                if self.app_state.read(cx).active_tab.is_some() {
-                    self.clear_active_tab_busy_banner(cx);
-                    self.send_to_active_bridge(
-                        UiCommand::SwitchSession {
-                            target: Some(session_id),
-                        },
-                        cx,
-                    );
-                } else {
-                    let ws = self.active_workspace_or_fallback(cx);
-                    self.open_workspace_tab(ws, Some(session_id), window, cx);
+
+                // If another open window already owns this session, activate/focus that window
+                // cleanly rather than colliding with its JSONL write lock (`SessionBusy`).
+                let other_window = cx
+                    .try_global::<WindowRegistry>()
+                    .and_then(|reg| reg.find_window_by_session(session_id))
+                    .filter(|&wid| wid != self.window_id);
+                if let Some(target_wid) = other_window {
+                    if WindowRegistry::activate_window(target_wid, cx) {
+                        return;
+                    }
+                    cx.update_global::<WindowRegistry, _>(|reg, _cx| {
+                        let _ = reg.unregister(target_wid);
+                    });
                 }
+
+                self.clear_busy_banner(cx);
+                self.send_to_active_bridge(
+                    UiCommand::SwitchSession {
+                        target: Some(session_id),
+                    },
+                    cx,
+                );
             }
             SidebarEvent::RenameSession { id, title } => {
-                if let Some(open_tab) = self.app_state.read(cx).find_tab_by_session(id) {
-                    let _ = self.send_to_tab_bridge(open_tab, UiCommand::RenameSession { title });
+                if self
+                    .active_session(cx)
+                    .is_some_and(|s| s.read(cx).model.session_id == Some(id))
+                {
+                    self.send_to_active_bridge(UiCommand::RenameSession { title }, cx);
                     return;
                 }
                 let (Some(store), Some(rt)) =
@@ -1498,7 +1565,7 @@ impl MainShell {
                 else {
                     return;
                 };
-                let workspace = self.active_workspace_or_fallback(cx);
+                let workspace = self.workspace_root.clone();
                 let id_str = id.to_string();
                 let short = &id_str[..id_str.len().min(8)];
                 let ext = if json { "json" } else { "md" };
@@ -1563,14 +1630,13 @@ impl MainShell {
             }
             SidebarEvent::OpenWorkspaceFolder => Self::open_workspace_folder_picker(window, cx),
             SidebarEvent::SelectRecentWorkspace(path) => {
-                self.open_or_focus_workspace(path, window, cx);
+                self.open_or_switch_workspace(path, window, cx);
             }
             SidebarEvent::RefreshSessions => {
-                self.clear_active_tab_busy_banner(cx);
+                self.clear_busy_banner(cx);
                 self.refresh_sidebar_sessions(cx);
             }
-            SidebarEvent::OpenSettings => self.open_settings_modal(cx),
-            SidebarEvent::OpenAuthModal => self.open_auth_modal(cx),
+            SidebarEvent::OpenSettings(section) => self.open_settings_section(section, cx),
         }
     }
 
@@ -1579,7 +1645,9 @@ impl MainShell {
             ChatViewEvent::StarterPrompt(text) => {
                 self.send_prompt(text, Vec::new(), cx);
             }
-            ChatViewEvent::OpenAuthModal => self.open_auth_modal(cx),
+            ChatViewEvent::OpenModelsSettings => {
+                self.open_settings_section(SettingsSection::Models, cx);
+            }
             ChatViewEvent::OpenChangesInspector => {
                 self.open_inspector_tab(InspectorTab::Changes, cx);
             }
@@ -1643,6 +1711,12 @@ impl MainShell {
                 })
                 .detach();
             }
+            ComposerEvent::OpenModelPicker => self.open_model_picker(cx),
+            ComposerEvent::OpenModelsSettings => {
+                self.open_settings_section(SettingsSection::Models, cx);
+            }
+            ComposerEvent::SelectPolicyMode(mode) => self.request_policy_mode(mode, cx),
+            ComposerEvent::CyclePolicyMode => self.cycle_policy_mode(cx),
             ComposerEvent::Notice { text, is_error } => {
                 self.push_active_notice(text, is_error, cx);
             }
@@ -1749,12 +1823,14 @@ impl MainShell {
                 self.apply_theme_preference(pref, window, cx);
             }
             ModalEvent::DeleteSession(session_id) => {
-                if self
-                    .app_state
-                    .read(cx)
-                    .find_tab_by_session(session_id)
-                    .is_some()
-                {
+                let open_in_any_window = self
+                    .active_session(cx)
+                    .is_some_and(|s| s.read(cx).model.session_id == Some(session_id))
+                    || cx
+                        .try_global::<WindowRegistry>()
+                        .and_then(|reg| reg.find_window_by_session(session_id))
+                        .is_some();
+                if open_in_any_window {
                     let s = session_id.to_string();
                     let short = &s[..s.len().min(8)];
                     self.sidebar.update(cx, |sidebar, cx| {
@@ -1762,7 +1838,7 @@ impl MainShell {
                             Some((
                                 session_id,
                                 format!(
-                                    "Session {short} is currently open in a tab; switch away or close the tab before deleting."
+                                    "Session {short} is currently open in a window; switch away or close it before deleting."
                                 ),
                             )),
                             cx,
@@ -1807,13 +1883,126 @@ impl MainShell {
                 .detach();
             }
             ModalEvent::Close => {
-                if self.app_state.read(cx).active_modal.is_none()
-                    && self.app_state.read(cx).active_tab.is_some()
-                {
+                if self.app_state.read(cx).active_modal.is_none() {
                     self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
                 }
             }
         }
+    }
+
+    // --- Interactive Drag-Resize Handlers ---
+
+    fn on_shell_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.active_resize else {
+            return;
+        };
+        let current_x = f32::from(event.position.x);
+        match drag {
+            ResizeDrag::Sidebar {
+                start_x,
+                start_width,
+            } => {
+                let next_width = (start_width + (current_x - start_x))
+                    .clamp(metrics::SIDEBAR_MIN_WIDTH, SIDEBAR_RESIZE_MAX_WIDTH);
+                self.app_state
+                    .update(cx, |state, cx| state.set_sidebar_width(next_width, cx));
+            }
+            ResizeDrag::Inspector {
+                start_x,
+                start_width,
+            } => {
+                let next_width = (start_width + (start_x - current_x))
+                    .clamp(metrics::INSPECTOR_MIN_WIDTH, metrics::INSPECTOR_MAX_WIDTH);
+                self.app_state
+                    .update(cx, |state, cx| state.set_inspector_width(next_width, cx));
+                self.inspector
+                    .update(cx, |insp, cx| insp.set_width(next_width, cx));
+            }
+        }
+    }
+
+    fn on_shell_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_resize.take().is_some() {
+            self.persist_preferences(cx);
+            cx.notify();
+        }
+    }
+
+    fn render_resize_handle(
+        &self,
+        id: &'static str,
+        is_sidebar: bool,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let is_dragging = matches!(
+            (is_sidebar, self.active_resize),
+            (true, Some(ResizeDrag::Sidebar { .. })) | (false, Some(ResizeDrag::Inspector { .. }))
+        );
+        let idle_bg = if is_dragging {
+            theme.accent.opacity(0.6)
+        } else {
+            theme.bg_canvas.opacity(0.0)
+        };
+        let hover_bg = theme.accent.opacity(0.45);
+
+        div()
+            .id(id)
+            .w(px(4.0))
+            .h_full()
+            .flex_shrink_0()
+            .bg(idle_bg)
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count == 2 {
+                        this.active_resize = None;
+                        if is_sidebar {
+                            this.app_state.update(cx, |state, cx| {
+                                state.set_sidebar_width(metrics::SIDEBAR_DEFAULT_WIDTH, cx);
+                            });
+                        } else {
+                            this.app_state.update(cx, |state, cx| {
+                                state.set_inspector_width(metrics::INSPECTOR_DEFAULT_WIDTH, cx);
+                            });
+                            this.inspector.update(cx, |insp, cx| {
+                                insp.set_width(metrics::INSPECTOR_DEFAULT_WIDTH, cx);
+                            });
+                        }
+                        this.persist_preferences(cx);
+                        cx.notify();
+                        return;
+                    }
+                    let start_x = f32::from(ev.position.x);
+                    this.active_resize = Some(if is_sidebar {
+                        let start_width = this.app_state.read(cx).preferences.sidebar_width;
+                        ResizeDrag::Sidebar {
+                            start_x,
+                            start_width,
+                        }
+                    } else {
+                        let start_width = this.app_state.read(cx).preferences.inspector_width;
+                        ResizeDrag::Inspector {
+                            start_x,
+                            start_width,
+                        }
+                    });
+                    cx.notify();
+                }),
+            )
     }
 
     // --- Keyboard Shortcut & Action Handlers ---
@@ -1831,17 +2020,9 @@ impl MainShell {
                     cx.stop_propagation();
                     self.focus_sidebar_search(window, cx);
                 }
-                "[" | "{" => {
-                    if let Some(tab_id) = self.app_state.update(cx, AppState::switch_prev_tab) {
-                        cx.stop_propagation();
-                        let _ = self.select_tab(tab_id, window, cx);
-                    }
-                }
-                "]" | "}" => {
-                    if let Some(tab_id) = self.app_state.update(cx, AppState::switch_next_tab) {
-                        cx.stop_propagation();
-                        let _ = self.select_tab(tab_id, window, cx);
-                    }
+                "n" | "N" => {
+                    cx.stop_propagation();
+                    self.open_new_window(cx);
                 }
                 _ => {}
             }
@@ -1851,13 +2032,11 @@ impl MainShell {
         match key {
             "n" => {
                 cx.stop_propagation();
-                self.open_new_tab_in_active_workspace(window, cx);
+                self.start_new_chat(cx);
             }
             "w" => {
-                if let Some(active) = self.app_state.read(cx).active_tab {
-                    cx.stop_propagation();
-                    let _ = self.close_tab(active, window, cx);
-                }
+                cx.stop_propagation();
+                self.close_current_window(window, cx);
             }
             "o" => {
                 cx.stop_propagation();
@@ -1877,17 +2056,7 @@ impl MainShell {
             }
             "," => {
                 cx.stop_propagation();
-                self.open_settings_modal(cx);
-            }
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
-                if let Ok(digit) = key.parse::<usize>()
-                    && let Some(tab_id) = self
-                        .app_state
-                        .update(cx, |state, cx| state.switch_tab_by_index(digit - 1, cx))
-                {
-                    cx.stop_propagation();
-                    let _ = self.select_tab(tab_id, window, cx);
-                }
+                self.open_settings_section(SettingsSection::Appearance, cx);
             }
             _ => {}
         }
@@ -1926,15 +2095,13 @@ impl MainShell {
             if self.modal_host.read(cx).can_dismiss(cx) {
                 cx.stop_propagation();
                 self.app_state.update(cx, AppState::close_modal);
-                if self.app_state.read(cx).active_tab.is_some() {
-                    self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
-                }
+                self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
             }
             return;
         }
-        if self.titlebar.read(cx).is_policy_menu_open() {
+        if self.composer.read(cx).is_policy_menu_open() {
             cx.stop_propagation();
-            self.titlebar.update(cx, TitlebarView::close_policy_menu);
+            self.composer.update(cx, ComposerView::close_policy_menu);
             return;
         }
         if self
@@ -1946,75 +2113,9 @@ impl MainShell {
         }
     }
 
-    fn render_no_tabs_placeholder(theme: &MedalTheme, cx: &Context<Self>) -> impl IntoElement {
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(MedalTheme::space_4())
-            .child(
-                chrome::card_shell(theme)
-                    .p(px(24.0))
-                    .gap(MedalTheme::space_3())
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(MedalTheme::text_lg())
-                            .text_color(theme.text_primary)
-                            .child("No Open Tabs"),
-                    )
-                    .child(
-                        div()
-                            .text_size(MedalTheme::text_sm())
-                            .text_color(theme.text_secondary)
-                            .child("Open a new workspace tab or choose a folder to start."),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(MedalTheme::space_2())
-                            .child(
-                                chrome::button(
-                                    "empty-shell-new-tab",
-                                    "New Tab (⌘N)",
-                                    ButtonVariant::Primary,
-                                    ButtonSize::Md,
-                                    theme,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _ev, window, cx| {
-                                        this.open_new_tab_in_active_workspace(window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                chrome::button(
-                                    "empty-shell-open-folder",
-                                    "Open Folder...",
-                                    ButtonVariant::Secondary,
-                                    ButtonSize::Md,
-                                    theme,
-                                )
-                                .on_click(cx.listener(
-                                    |_this, _ev, window, cx| {
-                                        Self::open_workspace_folder_picker(window, cx);
-                                    },
-                                )),
-                            ),
-                    ),
-            )
-    }
-    fn render_center_stage(
-        &self,
-        has_active_tab: bool,
-        theme: &MedalTheme,
-        cx: &Context<Self>,
-    ) -> gpui::Div {
-        let has_approval = has_active_tab && self.approval_card.read(cx).has_pending(cx);
-        let has_question = has_active_tab && self.question_card.read(cx).has_pending(cx);
+    fn render_center_stage(&self, theme: &MedalTheme, cx: &Context<Self>) -> gpui::Div {
+        let has_approval = self.approval_card.read(cx).has_pending(cx);
+        let has_question = self.question_card.read(cx).has_pending(cx);
 
         let mut center_stage = div()
             .flex_1()
@@ -2024,10 +2125,8 @@ impl MainShell {
             .flex()
             .flex_col()
             .bg(theme.bg_canvas)
-            .overflow_hidden();
-
-        if has_active_tab {
-            center_stage = center_stage.child(
+            .overflow_hidden()
+            .child(
                 div()
                     .flex_1()
                     .min_h_0()
@@ -2035,54 +2134,21 @@ impl MainShell {
                     .overflow_hidden()
                     .child(self.chat.clone()),
             );
-            if has_approval {
-                center_stage = center_stage.child(self.approval_card.clone());
-            }
-            if has_question {
-                center_stage = center_stage.child(self.question_card.clone());
-            }
-            center_stage = center_stage.child(self.composer.clone());
-        } else {
-            center_stage = center_stage.child(Self::render_no_tabs_placeholder(theme, cx));
-        }
 
-        center_stage
+        if has_approval {
+            center_stage = center_stage.child(self.approval_card.clone());
+        }
+        if has_question {
+            center_stage = center_stage.child(self.question_card.clone());
+        }
+        center_stage.child(self.composer.clone())
     }
 
     fn render_body_row(&self, theme: &MedalTheme, cx: &Context<Self>) -> gpui::Div {
-        let (sidebar_open, inspector_open, has_active_tab) = {
+        let (sidebar_open, inspector_open) = {
             let state = self.app_state.read(cx);
-            (
-                state.sidebar_open,
-                state.inspector_open,
-                state.active_tab.is_some(),
-            )
+            (state.sidebar_open, state.inspector_open)
         };
-
-        let mut workspace_row = div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .w_full()
-            .flex()
-            .flex_row()
-            .overflow_hidden()
-            .child(self.render_center_stage(has_active_tab, theme, cx));
-
-        if inspector_open && has_active_tab {
-            workspace_row = workspace_row.child(self.inspector.clone());
-        }
-
-        let main_column = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(self.tabbar.clone())
-            .child(workspace_row);
 
         let mut body_row = div()
             .flex_1()
@@ -2093,15 +2159,27 @@ impl MainShell {
             .overflow_hidden();
 
         if sidebar_open {
-            body_row = body_row.child(self.sidebar.clone());
+            body_row = body_row
+                .child(self.sidebar.clone())
+                .child(self.render_resize_handle("shell-resize-sidebar", true, theme, cx));
         }
-        body_row.child(main_column)
+
+        body_row = body_row.child(self.render_center_stage(theme, cx));
+
+        if inspector_open {
+            body_row = body_row
+                .child(self.render_resize_handle("shell-resize-inspector", false, theme, cx))
+                .child(self.inspector.clone());
+        }
+
+        body_row
     }
 }
 
 impl Render for MainShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
+        let theme = cx.try_global::<MedalTheme>().copied().unwrap_or(self.theme);
+        self.theme = theme;
         let body_row = self.render_body_row(&theme, cx);
 
         div()
@@ -2114,16 +2192,22 @@ impl Render for MainShell {
             .text_color(theme.text_primary)
             .font_family(MedalTheme::ui_font())
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &actions::NewTab, window, cx| {
+            .on_mouse_move(cx.listener(Self::on_shell_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_shell_mouse_up))
+            .on_action(cx.listener(|this, _: &actions::NewChat, _window, cx| {
                 if this.can_run_global_shortcut(cx) {
-                    this.open_new_tab_in_active_workspace(window, cx);
+                    this.start_new_chat(cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &actions::CloseTab, window, cx| {
-                if this.can_run_global_shortcut(cx)
-                    && let Some(active) = this.app_state.read(cx).active_tab
-                {
-                    let _ = this.close_tab(active, window, cx);
+            .on_action(cx.listener(|this, _: &actions::NewWindow, _window, cx| {
+                if this.can_run_global_shortcut(cx) {
+                    this.open_new_window(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::CloseWindow, window, cx| {
+                if this.can_run_global_shortcut(cx) {
+                    this.close_current_window(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::OpenWorkspace, window, cx| {
@@ -2154,7 +2238,7 @@ impl Render for MainShell {
             )
             .on_action(cx.listener(|this, _: &actions::OpenSettings, _window, cx| {
                 if this.can_run_global_shortcut(cx) {
-                    this.open_settings_modal(cx);
+                    this.open_settings_section(SettingsSection::Appearance, cx);
                 }
             }))
             .on_action(
@@ -2303,7 +2387,8 @@ mod tests {
     }
 
     struct TestShellFixture<'a> {
-        ws: tempfile::TempDir,
+        _ws: tempfile::TempDir,
+        ws2: tempfile::TempDir,
         _session_dir: tempfile::TempDir,
         rt: TokioRuntime,
         shell: Entity<MainShell>,
@@ -2315,6 +2400,9 @@ mod tests {
         let ws = tempdir();
         assert!(ws.is_ok(), "failed to create workspace tempdir");
         let ws = ws.ok()?;
+        let ws2 = tempdir();
+        assert!(ws2.is_ok(), "failed to create second workspace tempdir");
+        let ws2 = ws2.ok()?;
         let session_dir = tempdir();
         assert!(session_dir.is_ok(), "failed to create session tempdir");
         let session_dir = session_dir.ok()?;
@@ -2350,7 +2438,8 @@ mod tests {
         });
 
         Some(TestShellFixture {
-            ws,
+            _ws: ws,
+            ws2,
             _session_dir: session_dir,
             rt,
             shell,
@@ -2374,12 +2463,12 @@ mod tests {
     }
 
     #[gpui::test]
-    fn shutdown_and_close_tab_retain_and_prune_closing_bridges(cx: &mut TestAppContext) {
+    fn switch_workspace_and_shutdown_retain_and_prune_closing_bridges(cx: &mut TestAppContext) {
         let Some(fixture) = setup_test_shell(cx) else {
             return;
         };
         let TestShellFixture {
-            ws,
+            ws2,
             rt,
             shell,
             vcx,
@@ -2387,37 +2476,34 @@ mod tests {
             ..
         } = fixture;
 
-        wait_until(vcx, "tab 1 opened", |vcx| {
+        wait_until(vcx, "initial session opened", |vcx| {
             shell.read_with(vcx, |s, cx| {
                 s.active_session(cx)
                     .is_some_and(|session| session.read(cx).model.session_id.is_some())
             })
         });
 
-        let tab2_id = shell.update_in(vcx, |s, window, cx| {
-            s.open_workspace_tab(ws.path().to_path_buf(), None, window, cx)
+        // Switching workspace gracefully shuts down the first bridge and replaces the single
+        // active session.
+        shell.update_in(vcx, |s, window, cx| {
+            s.switch_workspace(ws2.path().to_path_buf(), None, window, cx);
         });
-        wait_until(vcx, "tab 2 opened", |vcx| {
+        wait_until(vcx, "switched workspace session opened", |vcx| {
             shell.read_with(vcx, |s, cx| {
-                s.app_state().read(cx).active_tab == Some(tab2_id)
-                    && s.active_session(cx)
-                        .is_some_and(|session| session.read(cx).model.session_id.is_some())
+                s.active_session(cx)
+                    .is_some_and(|session| session.read(cx).model.session_id.is_some())
             })
         });
 
-        // Close tab 2, then simulate window-close -> immediate Cmd+Q (`shutdown_all_tabs` followed
-        // by `take_all_bridges_for_shutdown`).
-        let (closed_tab2, shutdown_bridges) = shell.update_in(vcx, |s, window, cx| {
-            let closed = s.close_tab(tab2_id, window, cx);
-            s.shutdown_all_tabs();
+        let shutdown_bridges = shell.update(vcx, |s, _cx| {
+            s.shutdown_session();
             let bridges = s.take_all_bridges_for_shutdown();
             assert!(
                 s.closing_bridges.is_empty(),
                 "take_all_bridges_for_shutdown must drain retained closing bridges"
             );
-            (closed, bridges)
+            bridges
         });
-        assert!(closed_tab2);
 
         rt.handle().block_on(async {
             for bridge in &shutdown_bridges {
@@ -2438,109 +2524,12 @@ mod tests {
             );
         }
 
-        // Tracking already-closed bridges immediately prunes them so closing_bridges stays empty.
         shell.update(vcx, |s, _cx| {
             for bridge in &all_bridges {
                 s.track_closing_bridge(bridge.clone());
             }
             assert!(s.closing_bridges.is_empty());
         });
-    }
-
-    #[gpui::test]
-    fn cold_resume_session_busy_banner_survives_tab_switches(cx: &mut TestAppContext) {
-        let Some(fixture) = setup_test_shell(cx) else {
-            return;
-        };
-        let TestShellFixture {
-            ws, rt, shell, vcx, ..
-        } = fixture;
-
-        wait_until(vcx, "tab 1 session opened", |vcx| {
-            shell.read_with(vcx, |s, cx| {
-                s.active_session(cx)
-                    .is_some_and(|session| session.read(cx).model.session_id.is_some())
-            })
-        });
-
-        let (tab1_id, tab1_session, locked_session_id) = shell.read_with(vcx, |s, cx| {
-            let tab_id = s.app_state().read(cx).active_tab;
-            let session = s.active_session(cx);
-            let sid = session.as_ref().and_then(|vm| vm.read(cx).model.session_id);
-            (tab_id, session, sid)
-        });
-        assert!(
-            tab1_id.is_some() && tab1_session.is_some() && locked_session_id.is_some(),
-            "expected initial tab and session id"
-        );
-        let (Some(tab1_id), Some(tab1_session), Some(locked_session_id)) =
-            (tab1_id, tab1_session, locked_session_id)
-        else {
-            return;
-        };
-
-        // Run a turn on tab 1 so its JSONL file is persisted and its write lock is held on disk.
-        shell.update(vcx, |s, cx| {
-            s.send_prompt("hold session lock".to_owned(), Vec::new(), cx);
-        });
-        wait_until(vcx, "tab 1 turn completed", |vcx| {
-            tab1_session.read_with(vcx, |vm, _cx| {
-                !vm.model.is_busy
-                    && vm
-                        .model
-                        .items
-                        .iter()
-                        .any(|item| matches!(item, DesktopTranscriptItem::TurnFooter { .. }))
-            })
-        });
-
-        // Open tab 2 attempting a cold resume of the already-locked session.
-        let tab2_id = shell.update_in(vcx, |s, window, cx| {
-            s.open_workspace_tab(ws.path().to_path_buf(), Some(locked_session_id), window, cx)
-        });
-
-        wait_until(vcx, "tab 2 cold resume SessionBusy", |vcx| {
-            shell.read_with(vcx, |s, cx| {
-                s.active_session(cx)
-                    .is_some_and(|vm| vm.read(cx).model.session_busy_error.is_some())
-            })
-        });
-
-        shell.read_with(vcx, |s, cx| {
-            assert!(
-                s.active_session(cx)
-                    .is_some_and(|vm| vm.read(cx).model.session_id.is_none()),
-                "failed cold resume must leave session_id == None"
-            );
-            assert!(
-                s.runtimes
-                    .get(&tab2_id)
-                    .and_then(|rt| rt.busy_banner.as_ref())
-                    .is_some_and(|(sid, _)| *sid == locked_session_id),
-                "TabRuntime must preserve the locked SessionId alongside the busy banner"
-            );
-            assert!(format!("{:?}", s.sidebar().read(cx)).contains("has_busy_banner: true"));
-        });
-
-        // Switch away to tab 1 -> sidebar banner clears.
-        assert!(shell.update_in(vcx, |s, window, cx| s.select_tab(tab1_id, window, cx)));
-        shell.read_with(vcx, |s, cx| {
-            assert!(format!("{:?}", s.sidebar().read(cx)).contains("has_busy_banner: false"));
-        });
-
-        // Switch back to tab 2 -> sidebar banner must re-display despite session_id == None.
-        assert!(shell.update_in(vcx, |s, window, cx| s.select_tab(tab2_id, window, cx)));
-        shell.read_with(vcx, |s, cx| {
-            assert!(format!("{:?}", s.sidebar().read(cx)).contains("has_busy_banner: true"));
-            assert!(
-                s.runtimes
-                    .get(&tab2_id)
-                    .and_then(|rt| rt.busy_banner.as_ref())
-                    .is_some_and(|(sid, _)| *sid == locked_session_id)
-            );
-        });
-
-        drain_shell_bridges(&rt, &shell, vcx);
     }
 
     #[gpui::test]
@@ -2559,35 +2548,40 @@ mod tests {
             })
         });
 
-        // Open a modal and verify Cmd+N / Cmd+W / Cmd+P / Shift+Tab (both keystrokes and actions)
-        // are suppressed while the modal is open.
+        let initial_sid = shell.read_with(vcx, |s, cx| {
+            s.active_session(cx)
+                .and_then(|vm| vm.read(cx).model.session_id)
+        });
+
         shell.update(vcx, |s, cx| {
-            s.app_state()
-                .update(cx, |state, cx| state.open_modal(ActiveModal::Settings, cx));
+            s.open_settings_section(SettingsSection::Models, cx);
         });
         vcx.run_until_parked();
 
-        for keys in ["cmd-n", "cmd-w", "cmd-p", "shift-tab"] {
+        for keys in ["cmd-n", "cmd-p", "shift-tab"] {
             vcx.simulate_keystrokes(keys);
             vcx.run_until_parked();
         }
-        vcx.dispatch_action(actions::NewTab);
-        vcx.dispatch_action(actions::CloseTab);
+        vcx.dispatch_action(actions::NewChat);
         vcx.dispatch_action(actions::OpenModelPicker);
         vcx.dispatch_action(actions::CyclePolicyMode);
         vcx.run_until_parked();
 
         shell.read_with(vcx, |s, cx| {
             let state = s.app_state().read(cx);
-            assert_eq!(state.tabs.len(), 1);
             assert_eq!(state.active_modal, Some(ActiveModal::Settings));
+            assert_eq!(state.settings_section, SettingsSection::Models);
+            assert_eq!(
+                s.active_session(cx)
+                    .and_then(|vm| vm.read(cx).model.session_id),
+                initial_sid
+            );
             assert!(
                 s.active_session(cx)
                     .is_some_and(|vm| vm.read(cx).model.policy_mode == PolicyMode::Standard)
             );
         });
 
-        // Close modal and verify the same shortcuts work normally again.
         shell.update_in(vcx, |s, window, cx| {
             s.app_state().update(cx, AppState::close_modal);
             s.composer().update(cx, |c, cx| c.focus_editor(window, cx));
@@ -2608,18 +2602,6 @@ mod tests {
             s.composer().update(cx, |c, cx| c.focus_editor(window, cx));
         });
         vcx.run_until_parked();
-
-        vcx.simulate_keystrokes("cmd-n");
-        vcx.run_until_parked();
-        shell.read_with(vcx, |s, cx| {
-            assert_eq!(s.app_state().read(cx).tabs.len(), 2);
-        });
-
-        vcx.simulate_keystrokes("cmd-w");
-        vcx.run_until_parked();
-        shell.read_with(vcx, |s, cx| {
-            assert_eq!(s.app_state().read(cx).tabs.len(), 1);
-        });
 
         vcx.simulate_keystrokes("shift-tab");
         wait_until(vcx, "Shift+Tab cycles policy mode to AutoEdit", |vcx| {

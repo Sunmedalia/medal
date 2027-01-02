@@ -1,4 +1,6 @@
-//! Offline end-to-end `#[gpui::test]` integration suite for [`MainShell`].
+//! Offline end-to-end `#[gpui::test]` integration suite for [`MainShell`] v2 single-session
+//! windows, non-blocking onboarding, section-routed Settings, YOLO confirmation, and clean window
+//! shutdown releasing session write locks.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
@@ -9,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::stream;
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{AppContext as _, TestAppContext, VisualTestContext, WindowHandle, WindowOptions};
 use medal_app::auth::AuthStore;
 use medal_bootstrap::LaunchOptions;
 use medal_bootstrap::client::Launch;
@@ -21,12 +23,17 @@ use medal_core::{
 use medal_desktop::runtime::TokioRuntime;
 use medal_desktop::runtime::bridge::{SessionBridgeHandle, spawn_session_bridge_with_launch};
 use medal_desktop::runtime::protocol::UiCommand;
-use medal_desktop::state::AppState;
 use medal_desktop::state::types::{
-    ActiveModal, ConfirmAction, DesktopPreferences, DesktopTranscriptItem,
+    ActiveModal, ConfirmAction, DesktopPreferences, DesktopTranscriptItem, SettingsSection,
+    ThemePreference,
 };
+use medal_desktop::state::{AppState, WindowRegistry};
+use medal_desktop::theme::MedalTheme;
+use medal_desktop::ui::chat::ChatViewEvent;
+use medal_desktop::ui::composer::ComposerEvent;
 use medal_desktop::ui::modals::ModalEvent;
 use medal_desktop::ui::shell::MainShell;
+use medal_desktop::ui::sidebar::SidebarEvent;
 use medal_protocol::{PolicyMode, StopReason, TokenUsage};
 use medal_provider::ModelCatalog;
 use medal_store::JsonlSessionStore;
@@ -121,7 +128,7 @@ where
 }
 
 #[gpui::test]
-fn unconfigured_cold_launch_opens_required_auth_modal(cx: &mut TestAppContext) {
+fn unconfigured_cold_launch_is_non_blocking_and_routes_to_models_settings(cx: &mut TestAppContext) {
     let ws = tempdir().expect("workspace tempdir");
     let session_dir = tempdir().expect("session tempdir");
     let session_dir_path = session_dir.path().to_path_buf();
@@ -161,20 +168,49 @@ fn unconfigured_cold_launch_opens_required_auth_modal(cx: &mut TestAppContext) {
             !session.read(cx).model.provider_ready,
             "unconfigured launch must report provider_ready == false"
         );
-        assert_eq!(
-            s.app_state().read(cx).active_modal,
-            Some(ActiveModal::Auth {
-                initial_provider: None,
-                required: true,
-            })
+        assert!(
+            s.app_state().read(cx).active_modal.is_none(),
+            "unconfigured cold launch must NOT pop up a blocking modal"
         );
         assert!(
-            !s.modal_host().read(cx).can_dismiss(cx),
-            "required unconfigured auth modal must not be dismissible before provider is ready"
+            !s.app_state().read(cx).inspector_open,
+            "right inspector must default to closed on cold start"
         );
     });
 
-    shell.update(vcx, |s, _cx| s.shutdown_all_tabs());
+    // Clicking the inline welcome setup strip opens Settings directly to Models & Providers.
+    shell.update(vcx, |s, cx| {
+        s.chat().update(cx, |_chat, cx| {
+            cx.emit(ChatViewEvent::OpenModelsSettings);
+        });
+    });
+    vcx.run_until_parked();
+
+    shell.read_with(vcx, |s, cx| {
+        let state = s.app_state().read(cx);
+        assert_eq!(state.active_modal, Some(ActiveModal::Settings));
+        assert_eq!(state.settings_section, SettingsSection::Models);
+        assert!(
+            s.modal_host().read(cx).can_dismiss(cx),
+            "Settings modal opened from inline setup strip must remain dismissible"
+        );
+    });
+
+    // Sidebar footer can also open Settings to a specific section cleanly.
+    shell.update(vcx, |s, cx| {
+        s.sidebar().update(cx, |_sidebar, cx| {
+            cx.emit(SidebarEvent::OpenSettings(SettingsSection::Approver));
+        });
+    });
+    vcx.run_until_parked();
+
+    shell.read_with(vcx, |s, cx| {
+        let state = s.app_state().read(cx);
+        assert_eq!(state.active_modal, Some(ActiveModal::Settings));
+        assert_eq!(state.settings_section, SettingsSection::Approver);
+    });
+
+    shell.update(vcx, |s, _cx| s.shutdown_session());
     vcx.run_until_parked();
 }
 
@@ -235,7 +271,7 @@ fn configured_offline_provider_streams_and_populates_transcript(cx: &mut TestApp
     shell.read_with(vcx, |s, cx| {
         assert!(
             s.app_state().read(cx).active_modal.is_none(),
-            "configured cold launch should not open auth modal"
+            "configured cold launch should not open any modal"
         );
     });
 
@@ -287,13 +323,15 @@ fn configured_offline_provider_streams_and_populates_transcript(cx: &mut TestApp
         );
     });
 
-    shell.update(vcx, |s, _cx| s.shutdown_all_tabs());
+    shell.update(vcx, |s, _cx| s.shutdown_session());
     vcx.run_until_parked();
 }
 
 #[gpui::test]
 #[allow(clippy::too_many_lines)]
-fn multi_tab_create_switch_and_close_shuts_down_closed_tab_bridge(cx: &mut TestAppContext) {
+fn single_session_window_registry_workspace_switch_and_shutdown_release_write_locks(
+    cx: &mut TestAppContext,
+) {
     let ws_a = tempdir().expect("ws_a tempdir");
     let ws_b = tempdir().expect("ws_b tempdir");
     let session_dir = tempdir().expect("session tempdir");
@@ -312,7 +350,7 @@ fn multi_tab_create_switch_and_close_shuts_down_closed_tab_bridge(cx: &mut TestA
             move |rt, ws_root, resume| {
                 let provider: Arc<dyn ModelProvider> =
                     Arc::new(OfflineProvider::with_batches(vec![vec![
-                        Ok(ModelStreamEvent::TextDelta("tab reply".to_owned())),
+                        Ok(ModelStreamEvent::TextDelta("window reply".to_owned())),
                         Ok(ModelStreamEvent::Done {
                             stop_reason: StopReason::EndTurn,
                         }),
@@ -330,47 +368,32 @@ fn multi_tab_create_switch_and_close_shuts_down_closed_tab_bridge(cx: &mut TestA
         )
     });
 
-    let tab1_id = shell.read_with(vcx, |s, cx| {
-        s.app_state().read(cx).active_tab.expect("initial tab1 id")
-    });
-
-    wait_until(vcx, WAIT_TIMEOUT, "tab 1 SessionOpened", |vcx| {
+    wait_until(vcx, WAIT_TIMEOUT, "workspace A SessionOpened", |vcx| {
         shell.read_with(vcx, |s, cx| {
             s.active_session(cx)
                 .is_some_and(|session| session.read(cx).model.session_id.is_some())
         })
     });
 
-    let tab1_session = shell.read_with(vcx, |s, cx| s.active_session(cx).expect("tab1 session"));
-
-    // Open a second tab in workspace B.
-    let tab2_id = shell.update_in(vcx, |s, window, cx| {
-        s.open_workspace_tab(ws_b.path().to_path_buf(), None, window, cx)
-    });
-    assert_ne!(tab1_id, tab2_id);
-
-    wait_until(vcx, WAIT_TIMEOUT, "tab 2 SessionOpened", |vcx| {
-        shell.read_with(vcx, |s, cx| {
-            s.app_state().read(cx).active_tab == Some(tab2_id)
-                && s.active_session(cx)
-                    .is_some_and(|session| session.read(cx).model.session_id.is_some())
-        })
+    let (window_id, session_a, first_session_id) = shell.read_with(vcx, |s, cx| {
+        let session = s.active_session(cx).expect("session A");
+        let sid = session.read(cx).model.session_id.expect("session A id");
+        assert_eq!(
+            s.app_state().read(cx).tabs.len(),
+            1,
+            "single-session window must hold exactly one active session"
+        );
+        let reg = cx.global::<WindowRegistry>();
+        assert_eq!(reg.find_window_by_session(sid), Some(s.window_id()));
+        (s.window_id(), session, sid)
     });
 
-    let (tab2_session, tab2_session_id) = shell.read_with(vcx, |s, cx| {
-        let session = s.active_session(cx).expect("tab2 session");
-        let sid = session.read(cx).model.session_id.expect("tab2 session_id");
-        assert_eq!(s.app_state().read(cx).tabs.len(), 2);
-        assert_eq!(s.chat().read(cx).session(), &session);
-        (session, sid)
-    });
-
-    // Complete a turn on tab 2 so its session JSONL file & write lock are acquired on disk.
+    // Complete a turn on workspace A so its JSONL file & write lock are acquired on disk.
     shell.update(vcx, |s, cx| {
-        s.send_prompt("hello tab 2".to_owned(), Vec::new(), cx);
+        s.send_prompt("hello workspace A".to_owned(), Vec::new(), cx);
     });
-    wait_until(vcx, WAIT_TIMEOUT, "tab 2 TurnCompleted", |vcx| {
-        tab2_session.read_with(vcx, |vm, _cx| {
+    wait_until(vcx, WAIT_TIMEOUT, "workspace A TurnCompleted", |vcx| {
+        session_a.read_with(vcx, |vm, _cx| {
             !vm.model.is_busy
                 && vm
                     .model
@@ -380,57 +403,226 @@ fn multi_tab_create_switch_and_close_shuts_down_closed_tab_bridge(cx: &mut TestA
         })
     });
 
-    // Switch back to tab 1 and verify ChatView rebinds immediately.
-    let switched_to_1 = shell.update_in(vcx, |s, window, cx| s.select_tab(tab1_id, window, cx));
-    assert!(switched_to_1);
-    shell.read_with(vcx, |s, cx| {
-        assert_eq!(s.app_state().read(cx).active_tab, Some(tab1_id));
-        assert_eq!(s.chat().read(cx).session(), &tab1_session);
+    // Switch this window to workspace B -> workspace A's bridge shuts down and releases its lock!
+    shell.update_in(vcx, |s, window, cx| {
+        s.switch_workspace(ws_b.path().to_path_buf(), None, window, cx);
     });
 
-    // Switch to tab 2, then close tab 2 and verify bridge shutdown + lock release.
-    let switched_to_2 = shell.update_in(vcx, |s, window, cx| s.select_tab(tab2_id, window, cx));
-    assert!(switched_to_2);
-    let closed_tab2 = shell.update_in(vcx, |s, window, cx| s.close_tab(tab2_id, window, cx));
-    assert!(closed_tab2);
+    wait_until(vcx, WAIT_TIMEOUT, "workspace B SessionOpened", |vcx| {
+        shell.read_with(vcx, |s, cx| {
+            s.active_session(cx).is_some_and(|session| {
+                let sid = session.read(cx).model.session_id;
+                sid.is_some() && sid != Some(first_session_id)
+            })
+        })
+    });
 
-    shell.read_with(vcx, |s, cx| {
+    let second_session_id = shell.read_with(vcx, |s, cx| {
+        let session = s.active_session(cx).expect("session B");
+        let sid = session.read(cx).model.session_id.expect("session B id");
         assert_eq!(s.app_state().read(cx).tabs.len(), 1);
-        assert_eq!(s.app_state().read(cx).active_tab, Some(tab1_id));
-        assert_eq!(s.chat().read(cx).session(), &tab1_session);
-        assert!(s.tab_bridge_is_closed(tab2_id).is_none());
+        assert_eq!(s.chat().read(cx).session(), &session);
+        let reg = cx.global::<WindowRegistry>();
+        assert_eq!(reg.find_window_by_session(first_session_id), None);
+        assert_eq!(reg.find_window_by_session(sid), Some(window_id));
+        sid
     });
 
-    let tab2_bridge = captured_bridges
+    let bridge_a = captured_bridges
         .lock()
         .expect("lock bridges")
-        .get(1)
-        .expect("tab2 bridge")
+        .first()
+        .expect("bridge A")
         .1
         .clone();
-
-    wait_until(vcx, WAIT_TIMEOUT, "tab 2 bridge closed", |_vcx| {
-        tab2_bridge.is_closed()
+    wait_until(vcx, WAIT_TIMEOUT, "bridge A closed", |_vcx| {
+        bridge_a.is_closed()
     });
 
-    // Verify tab 2's session write lock on disk has been cleanly released.
-    let session_dir_verify = session_dir.path().to_path_buf();
+    // Verify workspace A's session write lock on disk has been cleanly released.
+    let session_dir_verify_a = session_dir.path().to_path_buf();
     rt.handle().block_on(async move {
-        let store = JsonlSessionStore::new(&session_dir_verify);
+        let store = JsonlSessionStore::new(&session_dir_verify_a);
         let lock = store
-            .acquire_write_lock(&tab2_session_id)
+            .acquire_write_lock(&first_session_id)
             .await
-            .expect("closed tab's session write lock must be released");
+            .expect("replaced workspace's session write lock must be released");
         drop(lock);
     });
 
-    // Tab 1's bridge remains live until explicit shutdown.
+    // Run a turn on workspace B so its lock is held, then close window cleanly via Cmd+W path.
+    shell.update(vcx, |s, cx| {
+        s.send_prompt("hello workspace B".to_owned(), Vec::new(), cx);
+    });
+    wait_until(vcx, WAIT_TIMEOUT, "workspace B TurnCompleted", |vcx| {
+        shell.read_with(vcx, |s, cx| {
+            s.active_session(cx).is_some_and(|session| {
+                let model = &session.read(cx).model;
+                !model.is_busy
+                    && model
+                        .items
+                        .iter()
+                        .any(|item| matches!(item, DesktopTranscriptItem::TurnFooter { .. }))
+            })
+        })
+    });
+
+    shell.update_in(vcx, |s, window, cx| {
+        s.close_current_window(window, cx);
+    });
+
+    let bridge_b = captured_bridges
+        .lock()
+        .expect("lock bridges")
+        .get(1)
+        .expect("bridge B")
+        .1
+        .clone();
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        cx.run_until_parked();
+        if bridge_b.is_closed() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for bridge B closed on window close"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Verify WindowRegistry unregistered the closed window and session B's write lock is free.
+    cx.update(|cx| {
+        let reg = cx.global::<WindowRegistry>();
+        assert_eq!(reg.find_window_by_session(second_session_id), None);
+    });
+    let session_dir_verify_b = session_dir.path().to_path_buf();
+    rt.handle().block_on(async move {
+        let store = JsonlSessionStore::new(&session_dir_verify_b);
+        let lock = store
+            .acquire_write_lock(&second_session_id)
+            .await
+            .expect("closed window's session write lock must be released");
+        drop(lock);
+    });
+}
+
+fn open_test_shell_window(
+    ws: PathBuf,
+    session_dir: PathBuf,
+    cx: &mut TestAppContext,
+) -> WindowHandle<MainShell> {
+    cx.update(|cx| {
+        cx.open_window(WindowOptions::default(), move |window, cx| {
+            cx.new(|cx| {
+                MainShell::new_with_bridge_factory(
+                    DesktopPreferences::default(),
+                    ws,
+                    move |rt, ws_root, resume| {
+                        let provider: Arc<dyn ModelProvider> =
+                            Arc::new(OfflineProvider::with_batches(Vec::new()));
+                        let launch = build_offline_launch(&ws_root, &session_dir, Some(provider));
+                        spawn_session_bridge_with_launch(rt, launch, resume)
+                    },
+                    window,
+                    cx,
+                )
+            })
+        })
+    })
+    .expect("open test shell window")
+}
+
+#[gpui::test]
+fn multi_window_registry_focuses_owner_and_syncs_theme_globally(cx: &mut TestAppContext) {
+    let ws = tempdir().expect("workspace tempdir");
+    let session_dir = tempdir().expect("session tempdir");
+    let session_dir_path = session_dir.path().to_path_buf();
+
+    cx.update(|cx| {
+        let _ = TokioRuntime::init_global(cx).expect("init TokioRuntime");
+    });
+
+    let win_1 = open_test_shell_window(ws.path().to_path_buf(), session_dir_path.clone(), cx);
+    let win_2 = open_test_shell_window(ws.path().to_path_buf(), session_dir_path, cx);
+
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    let (sid_1, sid_2) = loop {
+        cx.run_until_parked();
+        let s1 = win_1
+            .read_with(cx, |shell, cx| {
+                shell
+                    .active_session(cx)
+                    .and_then(|s| s.read(cx).model.session_id)
+            })
+            .expect("read win_1");
+        let s2 = win_2
+            .read_with(cx, |shell, cx| {
+                shell
+                    .active_session(cx)
+                    .and_then(|s| s.read(cx).model.session_id)
+            })
+            .expect("read win_2");
+        if let (Some(id1), Some(id2)) = (s1, s2) {
+            break (id1, id2);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for both windows to open sessions"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_ne!(sid_1, sid_2);
+
+    // Clicking session 1 from Window 2's sidebar activates Window 1 instead of colliding with
+    // Window 1's session write lock (`SessionBusy`).
+    win_2
+        .update(cx, |shell, _window, cx| {
+            shell.sidebar().update(cx, |_sidebar, cx| {
+                cx.emit(SidebarEvent::OpenSession(sid_1));
+            });
+        })
+        .expect("emit OpenSession on win_2");
+    cx.run_until_parked();
+
+    let sid_2_after = win_2
+        .read_with(cx, |shell, cx| {
+            shell
+                .active_session(cx)
+                .and_then(|s| s.read(cx).model.session_id)
+        })
+        .expect("read win_2 after");
     assert_eq!(
-        shell.read_with(vcx, |s, _| s.tab_bridge_is_closed(tab1_id)),
-        Some(false)
+        sid_2_after,
+        Some(sid_2),
+        "window 2 must keep its own session while focusing window 1"
     );
-    shell.update(vcx, |s, _cx| s.shutdown_all_tabs());
-    vcx.run_until_parked();
+
+    // Changing theme preference in Window 1 updates global MedalTheme and refreshes all windows.
+    win_1
+        .update(cx, |shell, _window, cx| {
+            shell.modal_host().update(cx, |_modal, cx| {
+                cx.emit(ModalEvent::SetThemePreference(ThemePreference::Light));
+            });
+        })
+        .expect("switch theme on win_1");
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert!(!cx.global::<MedalTheme>().is_dark);
+    });
+
+    win_1
+        .update(cx, |shell, window, cx| {
+            shell.close_current_window(window, cx);
+        })
+        .expect("close win_1");
+    win_2
+        .update(cx, |shell, window, cx| {
+            shell.close_current_window(window, cx);
+        })
+        .expect("close win_2");
+    cx.run_until_parked();
 }
 
 #[gpui::test]
@@ -465,9 +657,12 @@ fn policy_mode_yolo_opens_confirm_modal_instead_of_bypassing(cx: &mut TestAppCon
         })
     });
 
-    // Attempting to enter PolicyMode::Yolo must open ConfirmAction::EnableYoloMode and NOT bypass.
+    // Selecting PolicyMode::Yolo from the composer policy popover must open
+    // ConfirmAction::EnableYoloMode and NOT bypass confirmation.
     shell.update(vcx, |s, cx| {
-        s.request_policy_mode(PolicyMode::Yolo, cx);
+        s.composer().update(cx, |_composer, cx| {
+            cx.emit(ComposerEvent::SelectPolicyMode(PolicyMode::Yolo));
+        });
     });
     vcx.run_until_parked();
 
@@ -519,6 +714,6 @@ fn policy_mode_yolo_opens_confirm_modal_instead_of_bypassing(cx: &mut TestAppCon
         })
     });
 
-    shell.update(vcx, |s, _cx| s.shutdown_all_tabs());
+    shell.update(vcx, |s, _cx| s.shutdown_session());
     vcx.run_until_parked();
 }
