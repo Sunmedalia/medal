@@ -5,15 +5,19 @@ use std::fmt;
 
 use gpui::{
     App, AppContext as _, BoxShadow, Context, ElementId, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla, point, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla, point,
+    px,
 };
 use medal_protocol::{ToolCallId, UserQuestionOption, UserQuestionRequest, UserQuestionResponse};
 
 use crate::state::SessionViewModel;
-use crate::theme::MedalTheme;
+use crate::theme::{MedalTheme, metrics};
 use crate::ui::approval_card::escape_untrusted_text;
 use crate::ui::primitives::icons::{self, IconName};
+use crate::ui::primitives::scrollbar::{
+    SCROLLBAR_TRACK_THICKNESS, ScrollbarAxis, ScrollbarState, render_scrollbar,
+};
 use crate::ui::primitives::{BadgeTone, ButtonVariant, TextEditor, TextEditorEvent, chrome};
 
 /// Events emitted by [`QuestionCardView`] when the operator submits or skips a question.
@@ -129,6 +133,8 @@ pub struct QuestionCardView {
     selection: QuestionSelectionState,
     active_call_id: Option<ToolCallId>,
     last_question_rev: u64,
+    body_scroll_handle: ScrollHandle,
+    body_scrollbar: ScrollbarState,
 }
 
 impl fmt::Debug for QuestionCardView {
@@ -176,6 +182,8 @@ impl QuestionCardView {
             selection: QuestionSelectionState::default(),
             active_call_id,
             last_question_rev,
+            body_scroll_handle: ScrollHandle::new(),
+            body_scrollbar: ScrollbarState::new(),
         };
         if view.active_call_id.is_some() {
             view.sync_freeform_placeholder(cx);
@@ -183,10 +191,16 @@ impl QuestionCardView {
         view
     }
 
+    fn reset_body_scroll(&self) {
+        self.body_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        self.body_scrollbar.reset();
+    }
+
     /// Rebind this question card to a different active tab's [`SessionViewModel`].
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
         self.session = session;
         self.last_question_rev = self.session.read(cx).revisions().question;
+        self.reset_body_scroll();
         self.session_subscription = Self::observe_session(&self.session, cx);
         self.sync_active_question(cx);
         cx.notify();
@@ -228,6 +242,7 @@ impl QuestionCardView {
         if self.active_call_id != next_call_id {
             self.active_call_id = next_call_id;
             self.selection.clear();
+            self.reset_body_scroll();
             self.freeform_editor.update(cx, TextEditor::clear);
             if self.active_call_id.is_some() {
                 self.sync_freeform_placeholder(cx);
@@ -454,7 +469,6 @@ impl QuestionCardView {
             .items_center()
             .justify_between()
             .gap(MedalTheme::space_2())
-            .pt(px(4.0))
             .child(
                 div()
                     .text_size(MedalTheme::text_xs())
@@ -472,8 +486,86 @@ impl QuestionCardView {
     }
 }
 
+impl QuestionCardView {
+    fn render_scrollable_body(
+        &self,
+        request: &UserQuestionRequest,
+        body_max_h: f32,
+        theme: &MedalTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut body_content = div().w_full().flex().flex_col().gap(px(10.0)).child(
+            div()
+                .w_full()
+                .text_size(MedalTheme::text_lg())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child(SharedString::from(escape_untrusted_text(&request.question))),
+        );
+
+        if !request.options.is_empty() {
+            let mut options_list = div().w_full().flex().flex_col().gap(px(6.0));
+            for (idx, opt) in request.options.iter().enumerate() {
+                options_list =
+                    options_list.child(self.render_option_row(idx, opt, request, theme, cx));
+            }
+            body_content = body_content.child(options_list);
+        }
+
+        if request.allow_freeform {
+            let field_label = if request.options.is_empty() {
+                "Your answer"
+            } else {
+                "Custom answer"
+            };
+            body_content = body_content.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(MedalTheme::text_xs())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_muted)
+                            .child(field_label),
+                    )
+                    .child(self.freeform_editor.clone()),
+            );
+        }
+
+        let mut scroll_inner = div()
+            .id("question-card-scroll")
+            .w_full()
+            .max_h(px(body_max_h))
+            .overflow_y_scroll()
+            .track_scroll(&self.body_scroll_handle)
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .pl(MedalTheme::space_4())
+            .pr(px(metrics::SPACE_4 + SCROLLBAR_TRACK_THICKNESS))
+            .pb(px(10.0))
+            .child(body_content);
+        scroll_inner.style().restrict_scroll_to_axis = Some(true);
+
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .child(scroll_inner)
+            .child(render_scrollbar(
+                "question-card-scrollbar",
+                "question-card-scrollbar",
+                ScrollbarAxis::Vertical,
+                self.body_scroll_handle.clone(),
+                self.body_scrollbar.clone(),
+                theme,
+            ))
+    }
+}
+
 impl Render for QuestionCardView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (pending, queued_more) = {
             let state = self.session.read(cx);
             (
@@ -495,70 +587,38 @@ impl Render for QuestionCardView {
         let freeform_text = self.freeform_editor.read(cx).text().to_owned();
         let can_submit = self.selection.can_submit(request, &freeform_text);
 
-        let mut body = div()
+        let viewport_h = f32::from(window.viewport_size().height);
+        let body_max_h = if viewport_h.is_finite() && viewport_h > 0.0 {
+            (viewport_h - 420.0).clamp(110.0, 260.0)
+        } else {
+            240.0
+        };
+
+        let header_section = div()
             .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
+            .flex_shrink_0()
             .px(MedalTheme::space_4())
-            .py(MedalTheme::space_3())
-            .child(render_question_header(request, queued_more, &theme))
-            .child(
-                div()
-                    .w_full()
-                    .text_size(MedalTheme::text_lg())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_primary)
-                    .child(SharedString::from(escape_untrusted_text(&request.question))),
-            );
-
-        if !request.options.is_empty() {
-            let mut options_list = div().w_full().flex().flex_col().gap(px(6.0));
-            for (idx, opt) in request.options.iter().enumerate() {
-                options_list =
-                    options_list.child(self.render_option_row(idx, opt, request, &theme, cx));
-            }
-            body = body.child(options_list);
-        }
-
-        if request.allow_freeform {
-            let field_label = if request.options.is_empty() {
-                "Your answer"
-            } else {
-                "Custom answer"
-            };
-            body = body.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(MedalTheme::text_xs())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_muted)
-                            .child(field_label),
-                    )
-                    .child(self.freeform_editor.clone()),
-            );
-        }
-
-        let footer = self.render_footer(request, &freeform_text, can_submit, &theme, cx);
-        let scroll_inner = div()
-            .id("question-card-scroll")
+            .pt(MedalTheme::space_3())
+            .pb(px(8.0))
+            .child(render_question_header(request, queued_more, &theme));
+        let body_section = self.render_scrollable_body(request, body_max_h, &theme, cx);
+        let footer_section = div()
             .w_full()
-            .max_h(px(340.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .child(body.child(footer));
+            .flex_shrink_0()
+            .px(MedalTheme::space_4())
+            .pt(px(8.0))
+            .pb(MedalTheme::space_3())
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .child(self.render_footer(request, &freeform_text, can_submit, &theme, cx));
 
         let card = chrome::card_shell(&theme)
             .w_full()
             .overflow_hidden()
             .border_color(theme.info.opacity(0.55))
-            .child(scroll_inner);
+            .child(header_section)
+            .child(body_section)
+            .child(footer_section);
 
         div()
             .w_full()
@@ -568,7 +628,15 @@ impl Render for QuestionCardView {
             .items_center()
             .px(MedalTheme::space_4())
             .pt(MedalTheme::space_2())
-            .child(div().w_full().max_w(px(860.0)).child(card))
+            .pb(MedalTheme::space_1())
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(860.0))
+                    .flex()
+                    .flex_col()
+                    .child(card),
+            )
     }
 }
 

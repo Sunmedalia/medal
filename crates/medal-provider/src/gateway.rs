@@ -5,7 +5,7 @@ use medal_core::{ProviderCapabilities, ProviderError};
 use reqwest::Url;
 use serde_json::Value;
 
-use crate::{CatalogModelEntry, ModelCatalog, ModelPricing, WireProtocol};
+use crate::{CatalogModelEntry, ModelCatalog, ModelPreset, ModelPricing, WireProtocol};
 
 const MAX_DISCOVERY_BYTES: usize = 4 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -94,6 +94,19 @@ impl ProbeResult {
                     if entry.display_name == *id {
                         entry.display_name.clone_from(&template.display_name);
                     }
+                    if let Some(overrides) = self.overrides.get(id) {
+                        overrides.apply(&mut entry);
+                    }
+                } else if let Some(preset) = ModelPreset::from_model_id(id).or_else(|| {
+                    id.rsplit_once('/')
+                        .and_then(|(_, suffix)| ModelPreset::from_model_id(suffix))
+                }) {
+                    entry.capabilities = preset.capabilities;
+                    entry.max_compaction_trigger_tokens =
+                        preset.recommended_budget.max_compaction_trigger_tokens;
+                    entry.supports_temperature = preset.protocol == WireProtocol::OpenAiChat;
+                    entry.preserve_reasoning_content =
+                        entry.provider_id == "deepseek" || preset.id.starts_with("deepseek");
                     if let Some(overrides) = self.overrides.get(id) {
                         overrides.apply(&mut entry);
                     }
@@ -960,5 +973,46 @@ mod tests {
         .await;
         assert!(!keyless_ant.ok);
         assert!(keyless_ant.message.contains("requires an API key"));
+    }
+
+    #[test]
+    fn probe_models_with_defaults_applies_preset_fallback_and_preserves_gateway_override() {
+        let data = json!({
+            "data": [
+                {"id": "deepseek-v4.1-flash"},
+                {"id": "workbuddy-ai/deepseek-v4.1-flash", "context_window": 512_000}
+            ]
+        });
+        let discovered = parse_openai_discovered_models(
+            "my-gateway",
+            WireProtocol::OpenAiChat,
+            "https://gateway.example.com/v1",
+            &data,
+        );
+        let probe = ProbeResult {
+            ok: true,
+            latency_ms: 10,
+            message: "ok".to_owned(),
+            discovered_models: discovered,
+            overrides: data["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    (
+                        m["id"].as_str().unwrap().to_owned(),
+                        GatewayOverrides::read(m),
+                    )
+                })
+                .collect(),
+        };
+
+        let models = probe.models_with_defaults(&ModelCatalog::builtin());
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].model_id, "deepseek-v4.1-flash");
+        assert_eq!(models[0].capabilities.context_window, 1_000_000);
+        assert!(models[0].preserve_reasoning_content);
+        assert_eq!(models[1].model_id, "workbuddy-ai/deepseek-v4.1-flash");
+        assert_eq!(models[1].capabilities.context_window, 512_000);
     }
 }

@@ -8,14 +8,17 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
-    AnyElement, App, ElementId, Font, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
-    TextRun, Window, div, font, px, relative,
+    AnyElement, App, Div, ElementId, Font, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledText, TextRun, Window, div, font, px, relative,
 };
 use similar::{ChangeTag, TextDiff};
 
 use crate::theme::MedalTheme;
 use crate::ui::primitives::DiffLineKind;
+use crate::ui::primitives::scrollbar::{
+    SCROLLBAR_TRACK_THICKNESS, ScrollbarAxis, ScrollbarState, render_scrollbar,
+};
 
 /// Lines exceeding this UTF-8 byte length skip `similar::TextDiff::from_words` to prevent CPU
 /// spikes on minified or generated files.
@@ -878,16 +881,23 @@ pub fn render_parsed_diff(
     render_parsed_diff_with_expand(id, parsed, theme, None)
 }
 
-/// Render a pre-parsed [`ParsedDiff`] with an optional `Show all` callback button when truncated.
-pub fn render_parsed_diff_with_expand(
-    id: impl Into<ElementId>,
-    parsed: &ParsedDiff,
-    theme: &MedalTheme,
-    on_expand: Option<DiffExpandHandler>,
-) -> AnyElement {
-    let root_id: ElementId = id.into();
+/// Element identifiers and debug selectors for [`render_scrollable_parsed_diff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollableDiffIds {
+    /// Root diff card element ID.
+    pub card: &'static str,
+    /// 2D scrollable diff viewport element ID and debug selector.
+    pub viewport: &'static str,
+    /// Vertical overlay scrollbar element ID and debug selector.
+    pub scrollbar_y: &'static str,
+    /// Horizontal overlay scrollbar element ID and debug selector.
+    pub scrollbar_x: &'static str,
+}
+
+/// Render all rows of a [`ParsedDiff`] into an expandable flex column ready to be hosted inside a
+/// scroll viewport.
+pub fn render_parsed_diff_rows(parsed: &ParsedDiff, theme: &MedalTheme) -> Div {
     let mono_font = font(MedalTheme::mono_font());
-    let scroll_id = ElementId::NamedChild(Box::new(root_id.clone()), SharedString::new_static("x"));
     let blank_gutter = SharedString::from(" ".repeat(parsed.gutter_width));
 
     let mut inner_rows = div().min_w_full().flex_shrink_0().flex().flex_col();
@@ -903,15 +913,177 @@ pub fn render_parsed_diff_with_expand(
         ));
     }
 
-    let rows = div()
+    inner_rows
+}
+
+/// Render the optional truncation footer (`"... N more lines"`) and `"Show all"` button when
+/// `parsed.hidden_lines > 0`.
+pub fn render_parsed_diff_footer(
+    root_id: ElementId,
+    parsed: &ParsedDiff,
+    theme: &MedalTheme,
+    on_expand: Option<DiffExpandHandler>,
+) -> Option<Div> {
+    if parsed.hidden_lines == 0 {
+        return None;
+    }
+
+    let noun = if parsed.hidden_lines == 1 {
+        "line"
+    } else {
+        "lines"
+    };
+    let mut footer = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(MedalTheme::space_2())
+        .px(MedalTheme::space_3())
+        .py(px(6.0))
+        .bg(theme.bg_sidebar)
+        .border_t_1()
+        .border_color(theme.border_subtle)
+        .font_family(MedalTheme::ui_font())
+        .text_size(MedalTheme::text_xs())
+        .text_color(theme.text_muted)
+        .child(SharedString::from(format!(
+            "... {} more {noun} ({} total)",
+            parsed.hidden_lines, parsed.total_lines
+        )));
+
+    if let Some(expand_cb) = on_expand {
+        let expand_id =
+            ElementId::NamedChild(Box::new(root_id), SharedString::new_static("expand"));
+        let hover_bg = theme.bg_surface_hover;
+        let hover_text = theme.text_primary;
+        let active_bg = theme.bg_surface_active;
+        footer = footer.child(
+            div()
+                .id(expand_id)
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(MedalTheme::radius_sm())
+                .bg(theme.bg_elevated)
+                .border_1()
+                .border_color(theme.border)
+                .text_size(MedalTheme::text_xs())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).text_color(hover_text))
+                .active(move |s| s.bg(active_bg))
+                .on_click(move |_ev, window, cx| {
+                    expand_cb(window, cx);
+                })
+                .child(SharedString::from(format!(
+                    "Show all {} lines",
+                    parsed.total_lines
+                ))),
+        );
+    }
+
+    Some(footer)
+}
+
+/// Render a pre-parsed [`ParsedDiff`] inside a unified 2D scrollable viewport (`overflow_scroll`
+/// with axis-restricted wheel scrolling) paired with interactive vertical and horizontal overlay
+/// scrollbars.
+pub fn render_scrollable_parsed_diff(
+    ids: ScrollableDiffIds,
+    parsed: &ParsedDiff,
+    scroll_handle: &ScrollHandle,
+    scrollbar_state: &ScrollbarState,
+    theme: &MedalTheme,
+    on_expand: Option<DiffExpandHandler>,
+) -> AnyElement {
+    let mut viewport = div()
+        .id(ids.viewport)
+        .debug_selector(move || ids.viewport.into())
+        .size_full()
+        .overflow_scroll()
+        .track_scroll(scroll_handle)
+        .flex()
+        .flex_row()
+        .items_start()
+        .pr(px(SCROLLBAR_TRACK_THICKNESS))
+        .pb(px(SCROLLBAR_TRACK_THICKNESS))
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .child(render_parsed_diff_rows(parsed, theme));
+    viewport.style().restrict_scroll_to_axis = Some(true);
+
+    let scroll_area = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .child(viewport)
+        .child(render_scrollbar(
+            ids.scrollbar_y,
+            ids.scrollbar_y,
+            ScrollbarAxis::Vertical,
+            scroll_handle.clone(),
+            scrollbar_state.clone(),
+            theme,
+        ))
+        .child(render_scrollbar(
+            ids.scrollbar_x,
+            ids.scrollbar_x,
+            ScrollbarAxis::Horizontal,
+            scroll_handle.clone(),
+            scrollbar_state.clone(),
+            theme,
+        ));
+
+    div()
+        .id(ids.card)
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(MedalTheme::radius_md())
+        .bg(theme.bg_code)
+        .border_1()
+        .border_color(theme.border)
+        .overflow_hidden()
+        .font_family(MedalTheme::mono_font())
+        .text_size(MedalTheme::text_mono())
+        .line_height(relative(1.45))
+        .child(scroll_area)
+        .children(render_parsed_diff_footer(
+            ids.card.into(),
+            parsed,
+            theme,
+            on_expand,
+        ))
+        .into_any_element()
+}
+
+/// Render a pre-parsed [`ParsedDiff`] with an optional `Show all` callback button when truncated.
+pub fn render_parsed_diff_with_expand(
+    id: impl Into<ElementId>,
+    parsed: &ParsedDiff,
+    theme: &MedalTheme,
+    on_expand: Option<DiffExpandHandler>,
+) -> AnyElement {
+    let root_id: ElementId = id.into();
+    let scroll_id = ElementId::NamedChild(Box::new(root_id.clone()), SharedString::new_static("x"));
+
+    let mut rows = div()
         .id(scroll_id)
         .w_full()
         .overflow_x_scroll()
         .flex()
         .flex_row()
-        .child(inner_rows);
+        .child(render_parsed_diff_rows(parsed, theme));
+    // Restrict horizontal scroll to horizontal wheel/Shift-wheel deltas so vertical scrolling
+    // inside parent containers (chat transcript, approval cards, etc.) is never hijacked sideways.
+    rows.style().restrict_scroll_to_axis = Some(true);
 
-    let mut container = div()
+    div()
         .id(root_id.clone())
         .w_full()
         .flex()
@@ -924,68 +1096,9 @@ pub fn render_parsed_diff_with_expand(
         .font_family(MedalTheme::mono_font())
         .text_size(MedalTheme::text_mono())
         .line_height(relative(1.45))
-        .child(rows);
-
-    if parsed.hidden_lines > 0 {
-        let noun = if parsed.hidden_lines == 1 {
-            "line"
-        } else {
-            "lines"
-        };
-        let mut footer = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(MedalTheme::space_2())
-            .px(MedalTheme::space_3())
-            .py(px(6.0))
-            .bg(theme.bg_sidebar)
-            .border_t_1()
-            .border_color(theme.border_subtle)
-            .font_family(MedalTheme::ui_font())
-            .text_size(MedalTheme::text_xs())
-            .text_color(theme.text_muted)
-            .child(SharedString::from(format!(
-                "... {} more {noun} ({} total)",
-                parsed.hidden_lines, parsed.total_lines
-            )));
-
-        if let Some(expand_cb) = on_expand {
-            let expand_id =
-                ElementId::NamedChild(Box::new(root_id), SharedString::new_static("expand"));
-            let hover_bg = theme.bg_surface_hover;
-            let hover_text = theme.text_primary;
-            let active_bg = theme.bg_surface_active;
-            footer = footer.child(
-                div()
-                    .id(expand_id)
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .rounded(MedalTheme::radius_sm())
-                    .bg(theme.bg_elevated)
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_size(MedalTheme::text_xs())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_secondary)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg).text_color(hover_text))
-                    .active(move |s| s.bg(active_bg))
-                    .on_click(move |_ev, window, cx| {
-                        expand_cb(window, cx);
-                    })
-                    .child(SharedString::from(format!(
-                        "Show all {} lines",
-                        parsed.total_lines
-                    ))),
-            );
-        }
-
-        container = container.child(footer);
-    }
-
-    container.into_any_element()
+        .child(rows)
+        .children(render_parsed_diff_footer(root_id, parsed, theme, on_expand))
+        .into_any_element()
 }
 
 fn render_diff_row(

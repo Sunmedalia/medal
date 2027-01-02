@@ -152,8 +152,20 @@ impl TitlebarView {
                 .pr(MedalTheme::space_2())
                 .border_r_1()
                 .border_color(theme.border)
-                .window_control_area(WindowControlArea::Drag)
                 .child(sidebar_toggle)
+                .child(
+                    div()
+                        .id("titlebar-sidebar-drag-spacer")
+                        .debug_selector(|| "titlebar-sidebar-drag-spacer".into())
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag)
+                        .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _cx| {
+                            if ev.click_count == 2 {
+                                handle_titlebar_double_click(window);
+                            }
+                        }),
+                )
         } else {
             let leading_pad = if self.align_with_sidebar {
                 MedalTheme::traffic_light_inset_left()
@@ -166,8 +178,10 @@ impl TitlebarView {
                 ButtonVariant::Ghost,
                 theme,
             )
+            .debug_selector(|| "titlebar-new-chat".into())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                cx.stop_propagation();
                 cx.emit(TitlebarEvent::NewSession);
             }));
 
@@ -246,6 +260,7 @@ impl Render for TitlebarView {
             .child(
                 div()
                     .id("titlebar-drag-spacer")
+                    .debug_selector(|| "titlebar-drag-spacer".into())
                     .flex_1()
                     .h_full()
                     .min_w(px(24.0))
@@ -257,7 +272,7 @@ impl Render for TitlebarView {
                     .window_control_area(WindowControlArea::Drag)
                     .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _cx| {
                         if ev.click_count == 2 {
-                            window.zoom_window();
+                            handle_titlebar_double_click(window);
                         }
                     })
                     .children(session_title_label.map(|title| {
@@ -275,6 +290,14 @@ impl Render for TitlebarView {
             )
             .children(right)
     }
+}
+
+/// Trigger the platform-native titlebar double-click action on empty drag regions.
+fn handle_titlebar_double_click(window: &mut Window) {
+    #[cfg(target_os = "macos")]
+    window.titlebar_double_click();
+    #[cfg(not(target_os = "macos"))]
+    window.zoom_window();
 }
 
 /// Render a crisp SVG left-sidebar or right-inspector toggle icon button.
@@ -305,6 +328,7 @@ fn render_panel_toggle_button(
 
     div()
         .id(id)
+        .debug_selector(move || id.into())
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -316,7 +340,10 @@ fn render_panel_toggle_button(
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(active_bg))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(on_click)
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
         .child(icons::icon(icon_name, px(15.0), icon_color))
 }
 
@@ -639,6 +666,118 @@ mod tests {
         assert_eq!(
             titlebar.read_with(cx, |tb, _| tb.last_app_snapshot.session_title.clone()),
             Some("你好".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn sidebar_toggle_button_is_outside_drag_spacers_and_handles_double_click_as_toggle_only(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gpui::{Modifiers, MouseUpEvent};
+
+        use crate::state::types::DesktopPreferences;
+
+        cx.update(|cx| cx.set_global(MedalTheme::dark()));
+        let app_state = cx.update(|cx| AppState::create(DesktopPreferences::default(), cx));
+        let events: Rc<RefCell<Vec<TitlebarEvent>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let (titlebar, cx) =
+            cx.add_window_view(|_window, cx| TitlebarView::new(app_state.clone(), cx));
+        let events_for_sub = Rc::clone(&events);
+        let app_for_sub = app_state.clone();
+        let _sub = cx.update(|_window, cx| {
+            cx.subscribe(&titlebar, move |_view, event: &TitlebarEvent, cx| {
+                events_for_sub.borrow_mut().push(*event);
+                if *event == TitlebarEvent::ToggleSidebar {
+                    app_for_sub.update(cx, AppState::toggle_sidebar);
+                }
+            })
+        });
+        cx.run_until_parked();
+
+        let toggle_bounds_open = cx
+            .debug_bounds("titlebar-toggle-sidebar")
+            .expect("sidebar toggle button bounds when open");
+        let sidebar_spacer = cx
+            .debug_bounds("titlebar-sidebar-drag-spacer")
+            .expect("sidebar drag spacer bounds when open");
+        let main_spacer = cx
+            .debug_bounds("titlebar-drag-spacer")
+            .expect("main drag spacer bounds when open");
+
+        assert!(
+            !toggle_bounds_open.intersects(&sidebar_spacer),
+            "sidebar toggle button must not overlap sidebar drag spacer"
+        );
+        assert!(
+            !toggle_bounds_open.intersects(&main_spacer),
+            "sidebar toggle button must not overlap main drag spacer"
+        );
+
+        let center = toggle_bounds_open.center();
+
+        // Simulate a rapid double-click (click_count 1 followed by click_count 2) on the sidebar
+        // toggle button: it must toggle closed then open without overlapping any drag spacer.
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: center,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: center,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        cx.run_until_parked();
+
+        assert!(
+            !app_state.read_with(cx, |s, _| s.sidebar_open),
+            "first click should collapse the sidebar"
+        );
+
+        let toggle_bounds_closed = cx
+            .debug_bounds("titlebar-toggle-sidebar")
+            .expect("sidebar toggle button bounds when closed");
+        let main_spacer_closed = cx
+            .debug_bounds("titlebar-drag-spacer")
+            .expect("main drag spacer bounds when closed");
+        assert_eq!(
+            toggle_bounds_closed, toggle_bounds_open,
+            "sidebar toggle button should stay pinned in place across collapse"
+        );
+        assert!(
+            !toggle_bounds_closed.intersects(&main_spacer_closed),
+            "sidebar toggle button must not overlap main drag spacer when collapsed"
+        );
+
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: center,
+            modifiers: Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: center,
+            modifiers: Modifiers::default(),
+            click_count: 2,
+        });
+        cx.run_until_parked();
+
+        assert!(
+            app_state.read_with(cx, |s, _| s.sidebar_open),
+            "second click of a double-click should expand the sidebar back open"
+        );
+        assert_eq!(
+            *events.borrow(),
+            vec![TitlebarEvent::ToggleSidebar, TitlebarEvent::ToggleSidebar]
         );
     }
 }

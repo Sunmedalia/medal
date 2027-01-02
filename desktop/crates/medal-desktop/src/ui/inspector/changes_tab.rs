@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use medal_protocol::PolicyMode;
 
@@ -18,9 +18,11 @@ use crate::ui::inspector::{
     InspectorEvent, InspectorView, disabled_button, disabled_icon_label_button, icon_label_button,
 };
 use crate::ui::primitives::diff_view::{
-    DiffExpandHandler, parse_unified_diff_cached, render_parsed_diff_with_expand,
+    DiffExpandHandler, ScrollableDiffIds, parse_unified_diff_cached, render_scrollable_parsed_diff,
 };
-use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, IconName, chrome, icons};
+use crate::ui::primitives::{
+    BadgeTone, ButtonSize, ButtonVariant, IconName, ScrollbarState, chrome, icons,
+};
 
 /// Maximum diff lines displayed inside the inspector unified diff pane before clicking
 /// `"Show all N lines"`.
@@ -219,6 +221,8 @@ pub(super) fn render_changes_tab(
                 parsed_loaded: parsed_loaded.as_deref(),
                 loading: diff_loading,
                 error: diff_error,
+                scroll_handle: view.changes_diff_scroll(),
+                scrollbar_state: view.changes_diff_scrollbar_state(),
             },
             theme,
             cx,
@@ -259,10 +263,12 @@ fn render_changes_rows_list(
         .w_full()
         .max_h(px(260.0))
         .overflow_y_scroll()
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .flex()
         .flex_col()
         .gap(px(4.0))
         .p(MedalTheme::space_2());
+    rows_list.style().restrict_scroll_to_axis = Some(true);
 
     for row in &changes.rows {
         let is_selected = selected_index == Some(row.index);
@@ -297,6 +303,8 @@ struct DiffPaneState<'a> {
     parsed_loaded: Option<&'a crate::ui::primitives::diff_view::ParsedDiff>,
     loading: bool,
     error: Option<&'a str>,
+    scroll_handle: &'a ScrollHandle,
+    scrollbar_state: &'a ScrollbarState,
 }
 
 fn render_pending_restore_banner(
@@ -899,6 +907,58 @@ fn render_diff_pane_header(
         .child(header_right)
 }
 
+fn render_diff_pane_error(
+    state: &DiffPaneState<'_>,
+    err: &str,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> AnyElement {
+    let retry_btn = state.selected_index.map(|idx| {
+        let from_turn = state.from_turn;
+        icon_label_button(
+            "inspector-change-diff-retry",
+            IconName::RotateCcw,
+            "Retry",
+            ButtonVariant::Secondary,
+            ButtonSize::Sm,
+            theme,
+        )
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            this.select_change_diff(from_turn, idx, cx);
+        }))
+    });
+    div()
+        .id("inspector-change-diff-error")
+        .debug_selector(|| "inspector-change-diff-error".into())
+        .flex_1()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(MedalTheme::space_2())
+        .p(MedalTheme::space_3())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(MedalTheme::text_xs())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.danger)
+                .child(icons::icon_sm(IconName::AlertTriangle, theme.danger))
+                .child("Failed to load diff"),
+        )
+        .child(
+            div()
+                .text_size(MedalTheme::text_xs())
+                .text_color(theme.text_secondary)
+                .child(SharedString::from(err.to_owned())),
+        )
+        .children(retry_btn)
+        .into_any_element()
+}
+
 fn render_diff_pane_body(
     state: &DiffPaneState<'_>,
     theme: &MedalTheme,
@@ -922,50 +982,7 @@ fn render_diff_pane_body(
     }
 
     if let Some(err) = state.error {
-        let retry_btn = state.selected_index.map(|idx| {
-            let from_turn = state.from_turn;
-            icon_label_button(
-                "inspector-change-diff-retry",
-                IconName::RotateCcw,
-                "Retry",
-                ButtonVariant::Secondary,
-                ButtonSize::Sm,
-                theme,
-            )
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                this.select_change_diff(from_turn, idx, cx);
-            }))
-        });
-        return div()
-            .id("inspector-change-diff-error")
-            .debug_selector(|| "inspector-change-diff-error".into())
-            .flex_1()
-            .w_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(MedalTheme::space_2())
-            .p(MedalTheme::space_3())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_size(MedalTheme::text_xs())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.danger)
-                    .child(icons::icon_sm(IconName::AlertTriangle, theme.danger))
-                    .child("Failed to load diff"),
-            )
-            .child(
-                div()
-                    .text_size(MedalTheme::text_xs())
-                    .text_color(theme.text_secondary)
-                    .child(SharedString::from(err.to_owned())),
-            )
-            .children(retry_btn)
-            .into_any_element();
+        return render_diff_pane_error(state, err, theme, cx);
     }
 
     if let Some(parsed) = state.parsed_loaded {
@@ -974,15 +991,23 @@ fn render_diff_pane_body(
             let _ = weak.update(cx, super::InspectorView::expand_changes_diff);
         });
         return div()
-            .id("inspector-diff-scroll")
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .p(MedalTheme::space_2())
-            .child(render_parsed_diff_with_expand(
-                "inspector-diff",
+            .overflow_hidden()
+            .child(render_scrollable_parsed_diff(
+                ScrollableDiffIds {
+                    card: "inspector-diff",
+                    viewport: "inspector-diff-scroll",
+                    scrollbar_y: "inspector-diff-scrollbar-y",
+                    scrollbar_x: "inspector-diff-scrollbar-x",
+                },
                 parsed,
+                state.scroll_handle,
+                state.scrollbar_state,
                 theme,
                 Some(on_expand),
             ))

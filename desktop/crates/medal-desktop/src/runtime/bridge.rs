@@ -32,7 +32,7 @@ use medal_bootstrap::client::{Client, Launch, NativeHost};
 use medal_bootstrap::config::{
     ResolvedConfig, cli_base_url_applies_to_provider, credential_target,
     default_global_config_path, load_project_config_with_trust, load_toml_file_lenient,
-    resolve_api_key_with_source, resolve_config_with_auth,
+    resolve_api_key_with_source, resolve_config_with_auth, resolve_live_target,
 };
 use medal_bootstrap::error::CliError;
 use medal_bootstrap::reviewer::{dry_run_saved_verbose, dry_run_test_cli_verbose};
@@ -284,6 +284,116 @@ pub fn build_desktop_launch(
     Ok((launch, warnings))
 }
 
+/// Probe custom gateway `/models` metadata on desktop startup when the resolved active model uses
+/// a non-Anthropic custom `base_url` and is absent from the local catalog.
+///
+/// Mirrors CLI startup (`medal-cli/src/startup.rs`) and live model switching
+/// (`medal-bootstrap/src/client.rs::resolve_model`) so gateway models start with their advertised
+/// `context_window`, `max_output_tokens`, and pricing immediately on project open.
+async fn hydrate_desktop_gateway_model(
+    launch: &mut Launch,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    hydrate_desktop_gateway_model_with(launch, shutdown_rx, |entry, api_key| async move {
+        discover_gateway_model(&entry, api_key.as_deref()).await
+    })
+    .await;
+}
+
+async fn hydrate_desktop_gateway_model_with<F, Fut>(
+    launch: &mut Launch,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    discover: F,
+) where
+    F: FnOnce(CatalogModelEntry, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<CatalogModelEntry>, medal_core::ProviderError>>,
+{
+    let should_discover = launch.config.base_url.is_some()
+        && launch.config.catalog_entry.protocol != WireProtocol::AnthropicMessages
+        && launch.options.catalog.as_ref().is_none_or(|catalog| {
+            catalog
+                .lookup(
+                    Some(&launch.config.catalog_entry.provider_id),
+                    &launch.config.catalog_entry.model_id,
+                )
+                .is_none()
+        });
+    if !should_discover {
+        return;
+    }
+
+    let probe_entry = launch.config.catalog_entry.clone();
+    let api_key = launch.config.api_key.clone();
+    let discover_fut = discover(probe_entry.clone(), api_key);
+    tokio::pin!(discover_fut);
+
+    let discovered = loop {
+        tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+            result = &mut discover_fut => {
+                match result {
+                    Ok(Some(found)) => break found,
+                    Ok(None) => {
+                        tracing::debug!(
+                            provider = %probe_entry.provider_id,
+                            model = %probe_entry.model_id,
+                            "gateway did not list startup model; using resolved defaults"
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            provider = %probe_entry.provider_id,
+                            model = %probe_entry.model_id,
+                            error = %err,
+                            "gateway startup model discovery unavailable; using resolved defaults"
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    let catalog = launch
+        .options
+        .catalog
+        .get_or_insert_with(ModelCatalog::builtin);
+    catalog.insert(discovered);
+
+    let fallback_auth = AuthStore::default();
+    let auth = launch.options.auth_store.as_ref().unwrap_or(&fallback_auth);
+    let prev_thinking = launch.config.thinking.clone();
+    let provider_id = launch.config.catalog_entry.provider_id.clone();
+    let model_id = launch.config.model_id.clone();
+
+    if let Ok(mut refreshed) = resolve_live_target(
+        &launch.config,
+        launch.options.global_cfg.as_ref(),
+        launch.options.project_cfg.as_ref(),
+        catalog,
+        Some(&provider_id),
+        &model_id,
+        prev_thinking.effort,
+        auth,
+        |key| std::env::var(key).ok(),
+    ) {
+        if matches!(prev_thinking.mode, ThinkingMode::Disabled)
+            || (refreshed.catalog_entry.capabilities.supports_thinking
+                && matches!(prev_thinking.mode, ThinkingMode::Budget { .. }))
+        {
+            refreshed.thinking = prev_thinking;
+        }
+        catalog.insert(refreshed.catalog_entry.clone());
+        launch.config = refreshed;
+    }
+}
+
 /// Spawn a production background session bridge actor for `workspace_root` on `rt`.
 ///
 /// Disk configuration loading and [`Client`] startup execute entirely on the Tokio runtime so
@@ -295,7 +405,7 @@ pub fn spawn_session_bridge(
 ) -> SessionBridgeHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
     let (event_tx, event_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (closed_tx, closed_rx) = watch::channel(false);
 
     drop(rt.spawn(async move {
@@ -316,7 +426,12 @@ pub fn spawn_session_bridge(
         }
 
         match loaded {
-            Ok((launch, startup_warnings)) => {
+            Ok((mut launch, startup_warnings)) => {
+                hydrate_desktop_gateway_model(&mut launch, &mut shutdown_rx).await;
+                if *shutdown_rx.borrow() {
+                    let _ = event_tx.try_send(BridgeEvent::BridgeClosed);
+                    return;
+                }
                 let strategy = LaunchStrategy::DesktopDisk { workspace_root };
                 Box::pin(run_bridge_actor(
                     launch,
@@ -2798,10 +2913,10 @@ async fn handle_switch_session(
             .await;
         }
     };
-    // Preserve dynamically discovered gateway model capabilities/pricing across New Chat when the
-    // new session resolves to the same `(provider_id, model_id)` that isn't in the static catalog.
-    if target.is_none()
-        && next_launch.config.catalog_entry.provider_id == active_entry.provider_id
+    // Preserve dynamically discovered gateway model capabilities/pricing across session switches
+    // (both New Chat and resuming another session bound to the same gateway model) when the
+    // freshly loaded launch resolves to the same `(provider_id, model_id)` not in static catalog.
+    if next_launch.config.catalog_entry.provider_id == active_entry.provider_id
         && next_launch.config.model_id == active_entry.model_id
         && let Some(catalog) = next_launch.options.catalog.as_mut()
         && catalog
@@ -5103,6 +5218,117 @@ mod tests {
             }
 
             bridge.shutdown_and_wait().await;
+        });
+    }
+
+    fn build_gateway_test_launch(
+        ws: &Path,
+        global_cfg: medal_bootstrap::config::FileConfig,
+        auth: AuthStore,
+    ) -> Launch {
+        let catalog = ModelCatalog::builtin();
+        let cli = LaunchOptions::new(ws);
+        let resolved = resolve_config_with_auth(
+            &cli,
+            Some(global_cfg.clone()),
+            None,
+            &catalog,
+            false,
+            &auth,
+            |_| None,
+        )
+        .expect("resolve gateway launch");
+        let mut launch = Launch::new(resolved);
+        launch.options.catalog = Some(catalog);
+        launch.options.auth_store = Some(auth);
+        launch.options.global_cfg = Some(global_cfg);
+        launch
+    }
+
+    #[test]
+    fn startup_gateway_hydration_discovers_advertised_context_window_and_respects_custom_override()
+    {
+        use medal_app::auth::StoredCredential;
+        use medal_bootstrap::config::{CustomModelConfig, FileConfig};
+
+        let rt = TokioRuntime::new().expect("tokio runtime");
+        rt.handle().block_on(async {
+            let ws = tempdir().expect("ws");
+            let mut auth = AuthStore::default();
+            auth.providers.insert(
+                "my-gateway".to_owned(),
+                StoredCredential::ApiKey {
+                    key: "sk-gw".to_owned(),
+                    base_url: Some("https://gateway.example.com/v1".to_owned()),
+                    protocol: Some(WireProtocol::OpenAiChat),
+                },
+            );
+
+            let mock_discover = |mut entry: CatalogModelEntry, api_key: Option<String>| async move {
+                assert_eq!(api_key.as_deref(), Some("sk-gw"));
+                assert_eq!(entry.provider_id, "my-gateway");
+                assert_eq!(entry.model_id, "custom-1m-model");
+                entry.capabilities.context_window = 1_000_000;
+                entry.capabilities.max_output_tokens = 65_536;
+                Ok(Some(entry))
+            };
+
+            // 1. Without explicit custom context_window, startup discovers 1M from `/v1/models`
+            //    and preserves an explicit `effort = "off"` (`ThinkingMode::Disabled`) config.
+            let mut global_cfg = FileConfig {
+                provider: Some("my-gateway".to_owned()),
+                model: Some("custom-1m-model".to_owned()),
+                effort: Some("off".to_owned()),
+                ..FileConfig::default()
+            };
+            let mut launch = build_gateway_test_launch(ws.path(), global_cfg.clone(), auth.clone());
+            assert_eq!(launch.config.budget.context_window, 200_000);
+            assert_eq!(launch.config.thinking.mode, ThinkingMode::Disabled);
+
+            let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+            hydrate_desktop_gateway_model_with(&mut launch, &mut shutdown_rx, mock_discover).await;
+
+            assert_eq!(launch.config.budget.context_window, 1_000_000);
+            assert_eq!(
+                launch.config.catalog_entry.capabilities.max_output_tokens,
+                65_536
+            );
+            assert_eq!(launch.config.thinking.mode, ThinkingMode::Disabled);
+            assert_eq!(
+                launch
+                    .options
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.lookup(Some("my-gateway"), "custom-1m-model"))
+                    .map(|e| e.capabilities.context_window),
+                Some(1_000_000)
+            );
+
+            // 2. Explicit `[models."custom-1m-model"].context_window` still wins over `/v1/models`.
+            global_cfg.models.insert(
+                "custom-1m-model".to_owned(),
+                CustomModelConfig {
+                    provider: Some("my-gateway".to_owned()),
+                    context_window: Some(512_000),
+                    ..CustomModelConfig::default()
+                },
+            );
+            let mut launch_override = build_gateway_test_launch(ws.path(), global_cfg, auth);
+            hydrate_desktop_gateway_model_with(
+                &mut launch_override,
+                &mut shutdown_rx,
+                mock_discover,
+            )
+            .await;
+            assert_eq!(launch_override.config.budget.context_window, 512_000);
+            assert_eq!(
+                launch_override
+                    .config
+                    .catalog_entry
+                    .capabilities
+                    .max_output_tokens,
+                65_536
+            );
         });
     }
 }

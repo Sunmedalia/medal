@@ -6,26 +6,36 @@ use std::sync::Arc;
 
 use gpui::{
     App, AppContext as _, BoxShadow, Context, ElementId, Entity, EventEmitter, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla, point, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla, point,
+    px,
 };
 use medal_protocol::{ApprovalDecision, CapabilityKind, ToolCallId};
 use serde_json::Value;
 
 use crate::state::SessionViewModel;
 use crate::state::types::PendingApprovalView;
-use crate::theme::MedalTheme;
-use crate::ui::primitives::diff_view::compute_unified_diff;
+use crate::theme::{MedalTheme, metrics};
+use crate::ui::primitives::diff_view::{
+    compute_unified_diff, parse_unified_diff_cached, render_parsed_diff_footer,
+    render_parsed_diff_rows,
+};
 use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::markdown::render_selectable_plain_text;
+use crate::ui::primitives::scrollbar::{
+    SCROLLBAR_TRACK_THICKNESS, ScrollbarAxis, ScrollbarState, render_scrollbar,
+};
 use crate::ui::primitives::{
-    BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome, render_unified_diff,
+    BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome,
 };
 
 const MAX_APPROVAL_JSON_BYTES: usize = 16 * 1024;
 const MAX_APPROVAL_JSON_LINES: usize = 80;
 const MAX_DIFF_PREVIEW_LINES: usize = 80;
 const MAX_SUBAGENT_PREVIEW_LINES: usize = 20;
+const MIN_PREVIEW_MAX_HEIGHT: f32 = 84.0;
+const MAX_PREVIEW_MAX_HEIGHT: f32 = 240.0;
+const APPROVAL_VIEWPORT_RESERVED_HEIGHT: f32 = 460.0;
 
 /// Events emitted by [`ApprovalCardView`] when the operator resolves a pending tool approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +97,7 @@ pub enum ApprovalPreview {
         path: String,
         /// Optional short summary (e.g. `"3 edits"` or `"120 bytes, 5 lines"`).
         summary: Option<String>,
-        /// Unified diff payload passed directly to [`render_unified_diff`].
+        /// Unified diff payload parsed via [`parse_unified_diff_cached`].
         diff_text: String,
     },
     /// Subagent spawn preview (`spawn_subagent`).
@@ -228,6 +238,8 @@ pub struct ApprovalCardView {
     active_call_id: Option<ToolCallId>,
     last_approval_rev: u64,
     cached_preview: Option<CachedApprovalPreview>,
+    preview_scroll_handle: ScrollHandle,
+    preview_scrollbar: ScrollbarState,
 }
 
 impl fmt::Debug for ApprovalCardView {
@@ -285,7 +297,15 @@ impl ApprovalCardView {
             active_call_id,
             last_approval_rev,
             cached_preview: None,
+            preview_scroll_handle: ScrollHandle::new(),
+            preview_scrollbar: ScrollbarState::new(),
         }
+    }
+
+    fn reset_preview_scroll(&self) {
+        self.preview_scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
+        self.preview_scrollbar.reset();
     }
 
     /// Rebind this approval card to a different active tab's [`SessionViewModel`].
@@ -293,6 +313,7 @@ impl ApprovalCardView {
         self.session = session;
         self.last_approval_rev = self.session.read(cx).revisions().approval;
         self.cached_preview = None;
+        self.reset_preview_scroll();
         self.session_subscription = Self::observe_session(&self.session, cx);
         self.sync_active_call(cx);
         cx.notify();
@@ -336,6 +357,7 @@ impl ApprovalCardView {
             self.showing_deny_reason = false;
             self.show_raw_json = false;
             self.cached_preview = None;
+            self.reset_preview_scroll();
             self.deny_reason_editor.update(cx, TextEditor::clear);
         }
     }
@@ -387,6 +409,7 @@ impl ApprovalCardView {
         self.showing_deny_reason = false;
         self.show_raw_json = false;
         self.cached_preview = None;
+        self.reset_preview_scroll();
         self.deny_reason_editor.update(cx, TextEditor::clear);
         cx.emit(ApprovalCardEvent::Respond { call_id, decision });
         cx.notify();
@@ -403,6 +426,7 @@ impl ApprovalCardView {
         self.showing_deny_reason = false;
         self.show_raw_json = false;
         self.cached_preview = None;
+        self.reset_preview_scroll();
         self.deny_reason_editor.update(cx, TextEditor::clear);
         cx.emit(ApprovalCardEvent::ApproveAndAutoEdit { call_id });
         cx.notify();
@@ -441,8 +465,7 @@ impl ApprovalCardView {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(MedalTheme::space_2())
-            .pt(px(4.0));
+            .gap(MedalTheme::space_2());
 
         let mut allow_group = div()
             .flex()
@@ -450,11 +473,11 @@ impl ApprovalCardView {
             .items_center()
             .gap(MedalTheme::space_2())
             .child(
-                emerald_primary_button("approval-allow-once", "Allow Once", theme).on_click(
-                    cx.listener(move |this, _ev, _window, cx| {
+                emerald_primary_button("approval-allow-once", "Allow Once", theme)
+                    .debug_selector(|| "approval-allow-once".into())
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.emit_decision(call_once.clone(), ApprovalDecision::ApproveOnce, cx);
-                    }),
-                ),
+                    })),
             );
 
         if let Some((session_label, session_decision)) = plan.session_action.clone() {
@@ -542,6 +565,7 @@ impl ApprovalCardView {
                     ButtonSize::Md,
                     theme,
                 )
+                .debug_selector(|| "approval-deny".into())
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     this.emit_decision(
                         call_deny.clone(),
@@ -600,8 +624,7 @@ impl ApprovalCardView {
 }
 
 impl Render for ApprovalCardView {
-    #[allow(clippy::too_many_lines)]
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (approval, queued_more) = {
             let state = self.session.read(cx);
             (
@@ -621,65 +644,65 @@ impl Render for ApprovalCardView {
 
         let plan = compute_approval_action_plan(&approval);
         let preview = self.get_or_build_preview(&approval);
-        let (cap_label, cap_tone) = capability_badge(approval.capability);
+        let extra_chrome =
+            estimate_extra_chrome_height(&approval, &preview, self.showing_deny_reason);
+        let preview_max_height =
+            compute_preview_max_height(f32::from(window.viewport_size().height), extra_chrome);
 
-        let card_border = if approval.outside_sandbox {
-            theme.danger
-        } else if approval.sandbox_retry {
-            theme.warning
-        } else {
-            theme.warning.opacity(0.45)
+        let header_section = self.render_header_section(&approval, queued_more, &theme, cx);
+        let scroll_ctx = PreviewScrollContext {
+            max_height: preview_max_height,
+            scroll_handle: &self.preview_scroll_handle,
+            scrollbar_state: &self.preview_scrollbar,
+            theme: &theme,
         };
-
-        let mut scroll_inner = div()
-            .id("approval-card-scroll")
+        let preview_section = div()
             .w_full()
-            .max_h(px(340.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col();
+            .min_w_0()
+            .px(MedalTheme::space_4())
+            .pb(px(10.0))
+            .child(render_preview_section(&preview, &scroll_ctx, cx));
+        let footer_section = self.render_footer_section(&approval, &plan, &theme, cx);
 
-        if approval.outside_sandbox {
-            scroll_inner = scroll_inner.child(render_alert_banner(
-                "OUTSIDE SANDBOX",
-                "This operation requests bypassing or overriding OS sandbox boundaries.",
-                true,
-                &theme,
-            ));
-        }
+        let card = build_approval_card_shell(
+            &approval,
+            &theme,
+            header_section,
+            preview_section,
+            footer_section,
+        );
 
-        if approval.sandbox_retry {
-            scroll_inner = scroll_inner.child(render_alert_banner(
-                "SANDBOX RETRY",
-                "Retrying a command that was blocked by the OS sandbox.",
-                false,
-                &theme,
-            ));
-        }
-
-        let clean_reason = clean_approval_reason(&approval.reason);
-        let header_row =
-            render_approval_header(&approval, cap_label, cap_tone, queued_more, &theme);
-
-        let mut body = div()
+        div()
+            .debug_selector(|| "approval-card-root".into())
             .w_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .items_center()
             .px(MedalTheme::space_4())
-            .py(MedalTheme::space_3())
-            .child(header_row);
-
-        if !clean_reason.is_empty() {
-            body = body.child(
+            .pt(MedalTheme::space_2())
+            .pb(MedalTheme::space_1())
+            .child(
                 div()
+                    .debug_selector(|| "approval-card-wrap".into())
                     .w_full()
-                    .text_size(MedalTheme::text_sm())
-                    .text_color(theme.text_secondary)
-                    .child(SharedString::from(clean_reason)),
-            );
-        }
+                    .max_w(px(860.0))
+                    .flex()
+                    .flex_col()
+                    .child(card),
+            )
+    }
+}
 
+impl ApprovalCardView {
+    fn render_header_section(
+        &self,
+        approval: &PendingApprovalView,
+        queued_more: usize,
+        theme: &MedalTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let (cap_label, cap_tone) = capability_badge(approval.capability);
         let toggle_label = if self.show_raw_json {
             "Formatted"
         } else {
@@ -692,38 +715,198 @@ impl Render for ApprovalCardView {
             toggle_label,
             ButtonVariant::Ghost,
             ButtonSize::Sm,
-            &theme,
+            theme,
         )
         .on_click(cx.listener(|this, _ev, _window, cx| {
             this.show_raw_json = !this.show_raw_json;
+            this.reset_preview_scroll();
             cx.notify();
         }));
 
-        body = body
-            .child(div().w_full().flex().justify_end().child(raw_toggle))
-            .child(render_preview_section(&preview, &theme, cx))
-            .child(self.render_actions_bar(&approval, &plan, &theme, cx));
+        let clean_reason = clean_approval_reason(&approval.reason);
+        let header_row = render_approval_header(
+            approval,
+            cap_label,
+            cap_tone,
+            queued_more,
+            raw_toggle,
+            theme,
+        );
 
-        if self.showing_deny_reason {
-            body = body.child(self.render_deny_reason_row(&theme, cx));
-        }
-
-        let card = chrome::card_shell(&theme)
-            .w_full()
-            .overflow_hidden()
-            .border_color(card_border)
-            .child(scroll_inner.child(body));
-
-        div()
+        let mut header_section = div()
+            .debug_selector(|| "approval-card-header".into())
             .w_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .items_center()
+            .gap(px(6.0))
             .px(MedalTheme::space_4())
-            .pt(MedalTheme::space_2())
-            .child(div().w_full().max_w(px(860.0)).child(card))
+            .pt(MedalTheme::space_3())
+            .pb(px(8.0))
+            .child(header_row);
+
+        if !clean_reason.is_empty() {
+            header_section = header_section.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(MedalTheme::text_sm())
+                    .text_color(theme.text_secondary)
+                    .child(SharedString::from(clean_reason)),
+            );
+        }
+
+        header_section
     }
+
+    fn render_footer_section(
+        &self,
+        approval: &PendingApprovalView,
+        plan: &ApprovalActionPlan,
+        theme: &MedalTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut footer_section = div()
+            .debug_selector(|| "approval-card-footer".into())
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(MedalTheme::space_4())
+            .pt(px(8.0))
+            .pb(MedalTheme::space_3())
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .child(self.render_actions_bar(approval, plan, theme, cx));
+
+        if self.showing_deny_reason {
+            footer_section = footer_section.child(self.render_deny_reason_row(theme, cx));
+        }
+
+        footer_section
+    }
+}
+
+fn build_approval_card_shell(
+    approval: &PendingApprovalView,
+    theme: &MedalTheme,
+    header_section: gpui::Div,
+    preview_section: gpui::Div,
+    footer_section: gpui::Div,
+) -> gpui::Div {
+    let card_border = if approval.outside_sandbox {
+        theme.danger
+    } else if approval.sandbox_retry {
+        theme.warning
+    } else {
+        theme.warning.opacity(0.45)
+    };
+
+    let mut card = chrome::card_shell(theme)
+        .debug_selector(|| "approval-card-shell".into())
+        .w_full()
+        .overflow_hidden()
+        .border_color(card_border);
+
+    if approval.outside_sandbox {
+        card = card.child(render_alert_banner(
+            "OUTSIDE SANDBOX",
+            "This operation requests bypassing or overriding OS sandbox boundaries.",
+            true,
+            theme,
+        ));
+    }
+
+    if approval.sandbox_retry {
+        card = card.child(render_alert_banner(
+            "SANDBOX RETRY",
+            "Retrying a command that was blocked by the OS sandbox.",
+            false,
+            theme,
+        ));
+    }
+
+    card.child(header_section)
+        .child(preview_section)
+        .child(footer_section)
+}
+
+fn compute_preview_max_height(viewport_height: f32, extra_chrome_height: f32) -> f32 {
+    let height = if viewport_height.is_finite() && viewport_height > 0.0 {
+        viewport_height
+    } else {
+        metrics::WINDOW_DEFAULT_HEIGHT
+    };
+    let extra = if extra_chrome_height.is_finite() && extra_chrome_height > 0.0 {
+        extra_chrome_height
+    } else {
+        0.0
+    };
+    (height - APPROVAL_VIEWPORT_RESERVED_HEIGHT - extra)
+        .clamp(MIN_PREVIEW_MAX_HEIGHT, MAX_PREVIEW_MAX_HEIGHT)
+}
+
+fn estimate_extra_chrome_height(
+    approval: &PendingApprovalView,
+    preview: &ApprovalPreview,
+    showing_deny_reason: bool,
+) -> f32 {
+    let mut extra = 0.0;
+    if approval.outside_sandbox {
+        extra += 34.0;
+    }
+    if approval.sandbox_retry {
+        extra += 34.0;
+    }
+    if showing_deny_reason {
+        extra += 44.0;
+    }
+    match preview {
+        ApprovalPreview::Shell {
+            cwd,
+            is_background,
+            bypass_sandbox,
+            allow_network,
+            allow_git_write,
+            extra_writable_paths,
+            allow_read_paths,
+            allow_unix_sockets,
+            justification,
+            ..
+        } => {
+            let has_meta = *is_background
+                || *bypass_sandbox
+                || *allow_network
+                || *allow_git_write
+                || cwd.is_some();
+            if has_meta {
+                extra += 26.0;
+            }
+            if !extra_writable_paths.is_empty()
+                || !allow_read_paths.is_empty()
+                || !allow_unix_sockets.is_empty()
+                || justification.is_some()
+            {
+                extra += 32.0;
+            }
+        }
+        ApprovalPreview::Subagent { system_prompt, .. } => {
+            extra += 26.0;
+            if system_prompt.is_some() {
+                extra += 44.0;
+            }
+        }
+        ApprovalPreview::Diff { .. } | ApprovalPreview::Json { .. } => {}
+    }
+    extra
+}
+
+struct PreviewScrollContext<'a> {
+    max_height: f32,
+    scroll_handle: &'a ScrollHandle,
+    scrollbar_state: &'a ScrollbarState,
+    theme: &'a MedalTheme,
 }
 
 fn render_approval_header(
@@ -731,6 +914,7 @@ fn render_approval_header(
     cap_label: &'static str,
     cap_tone: BadgeTone,
     queued_more: usize,
+    raw_toggle: impl IntoElement,
     theme: &MedalTheme,
 ) -> gpui::Div {
     let shield_icon = if approval.outside_sandbox {
@@ -739,6 +923,8 @@ fn render_approval_header(
         icons::icon_sm(IconName::Shield, theme.warning)
     };
     let mut header_left = div()
+        .flex_1()
+        .min_w_0()
         .flex()
         .flex_wrap()
         .items_center()
@@ -784,6 +970,7 @@ fn render_approval_header(
         .justify_between()
         .gap(MedalTheme::space_2())
         .child(header_left)
+        .child(raw_toggle)
 }
 
 fn render_alert_banner(
@@ -810,6 +997,7 @@ fn render_alert_banner(
 
     div()
         .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_wrap()
         .items_center()
@@ -837,18 +1025,53 @@ fn render_alert_banner(
         )
 }
 
+fn render_scrollable_text_viewport(
+    id: &'static str,
+    scrollbar_id: &'static str,
+    scroll: &PreviewScrollContext<'_>,
+    content: impl IntoElement,
+) -> gpui::Div {
+    let mut viewport = div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .w_full()
+        .max_h(px(scroll.max_height))
+        .overflow_y_scroll()
+        .track_scroll(scroll.scroll_handle)
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .pl(MedalTheme::space_3())
+        .pr(px(metrics::SPACE_3 + SCROLLBAR_TRACK_THICKNESS))
+        .py(MedalTheme::space_2())
+        .child(content);
+    viewport.style().restrict_scroll_to_axis = Some(true);
+
+    div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .child(viewport)
+        .child(render_scrollbar(
+            scrollbar_id,
+            scrollbar_id,
+            ScrollbarAxis::Vertical,
+            scroll.scroll_handle.clone(),
+            scroll.scrollbar_state.clone(),
+            scroll.theme,
+        ))
+}
+
 fn render_preview_section(
     preview: &ApprovalPreview,
-    theme: &MedalTheme,
+    scroll: &PreviewScrollContext<'_>,
     cx: &App,
 ) -> gpui::AnyElement {
     match preview {
-        ApprovalPreview::Shell { .. } => render_shell_preview(preview, theme, cx),
+        ApprovalPreview::Shell { .. } => render_shell_preview(preview, scroll, cx),
         ApprovalPreview::Diff {
             path,
             summary,
             diff_text,
-        } => render_diff_preview(path, summary.as_deref(), diff_text, theme),
+        } => render_diff_preview(path, summary.as_deref(), diff_text, scroll),
         ApprovalPreview::Subagent {
             mode,
             model,
@@ -865,17 +1088,17 @@ fn render_preview_section(
             system_prompt.as_deref(),
             prompt,
             *truncated,
-            theme,
+            scroll,
         ),
         ApprovalPreview::Json { pretty, truncated } => {
-            render_json_preview(pretty, *truncated, theme, cx)
+            render_json_preview(pretty, *truncated, scroll, cx)
         }
     }
 }
 
 fn render_shell_preview(
     preview: &ApprovalPreview,
-    theme: &MedalTheme,
+    scroll: &PreviewScrollContext<'_>,
     cx: &App,
 ) -> gpui::AnyElement {
     let ApprovalPreview::Shell {
@@ -893,8 +1116,9 @@ fn render_shell_preview(
     else {
         return div().into_any_element();
     };
+    let theme = scroll.theme;
 
-    let mut box_el = div().w_full().flex().flex_col().gap(px(6.0));
+    let mut box_el = div().w_full().min_w_0().flex().flex_col().gap(px(6.0));
     let mut meta_badges = div().flex().flex_wrap().items_center().gap(px(6.0));
     let mut has_meta = false;
 
@@ -934,14 +1158,18 @@ fn render_shell_preview(
         box_el = box_el.child(meta_badges);
     }
 
+    let mut detail_lines = div().w_full().flex().flex_col().gap(px(4.0));
+    let mut has_details = false;
     for (label, items) in [
         ("Extra write paths", extra_writable_paths),
         ("Extra read paths", allow_read_paths),
         ("Unix sockets", allow_unix_sockets),
     ] {
         if !items.is_empty() {
-            box_el = box_el.child(
+            has_details = true;
+            detail_lines = detail_lines.child(
                 div()
+                    .w_full()
                     .text_size(MedalTheme::text_xs())
                     .text_color(theme.warning)
                     .child(SharedString::from(format!("{label}: {}", items.join(", ")))),
@@ -950,23 +1178,42 @@ fn render_shell_preview(
     }
 
     if let Some(why) = justification {
-        box_el = box_el.child(
+        has_details = true;
+        detail_lines = detail_lines.child(
             div()
+                .w_full()
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_secondary)
                 .child(SharedString::from(format!("Justification: {why}"))),
         );
     }
+    if has_details {
+        let mut details_box = div()
+            .id("approval-shell-meta")
+            .w_full()
+            .max_h(px(64.0))
+            .overflow_y_scroll()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .child(detail_lines);
+        details_box.style().restrict_scroll_to_axis = Some(true);
+        box_el = box_el.child(details_box);
+    }
 
     box_el
-        .child(render_shell_command_box(command, theme, cx))
+        .child(render_shell_command_box(command, scroll, cx))
         .into_any_element()
 }
 
-fn render_shell_command_box(command: &str, theme: &MedalTheme, cx: &App) -> gpui::Div {
+fn render_shell_command_box(
+    command: &str,
+    scroll: &PreviewScrollContext<'_>,
+    cx: &App,
+) -> gpui::Div {
+    let theme = scroll.theme;
     let cmd_lines = format_shell_command_display(command);
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .rounded(MedalTheme::radius_md())
@@ -977,6 +1224,7 @@ fn render_shell_command_box(command: &str, theme: &MedalTheme, cx: &App) -> gpui
         .child(
             div()
                 .w_full()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1006,30 +1254,23 @@ fn render_shell_command_box(command: &str, theme: &MedalTheme, cx: &App) -> gpui
                     cx,
                 )),
         )
-        .child(
-            div()
-                .id("approval-shell-cmd")
-                .w_full()
-                .max_h(px(160.0))
-                .overflow_y_scroll()
-                .px(MedalTheme::space_3())
-                .py(MedalTheme::space_2())
-                .child(render_selectable_plain_text(
-                    "approval-shell-cmd-text",
-                    &cmd_lines,
-                    true,
-                    theme,
-                )),
-        )
+        .child(render_scrollable_text_viewport(
+            "approval-shell-cmd",
+            "approval-shell-cmd-scrollbar",
+            scroll,
+            render_selectable_plain_text("approval-shell-cmd-text", &cmd_lines, true, theme),
+        ))
 }
 
 fn render_diff_preview(
     path: &str,
     summary: Option<&str>,
     diff_text: &str,
-    theme: &MedalTheme,
+    scroll: &PreviewScrollContext<'_>,
 ) -> gpui::AnyElement {
+    let theme = scroll.theme;
     let mut header = div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(MedalTheme::space_2())
@@ -1065,28 +1306,85 @@ fn render_diff_preview(
             .child(empty_msg)
             .into_any_element()
     } else {
-        div()
-            .id("approval-diff-scroll")
-            .w_full()
-            .max_h(px(220.0))
-            .overflow_y_scroll()
-            .child(render_unified_diff(
-                "approval-unified-diff",
-                diff_text,
-                Some(MAX_DIFF_PREVIEW_LINES),
-                theme,
-            ))
-            .into_any_element()
+        render_scrollable_diff_card(diff_text, scroll)
     };
 
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(6.0))
         .child(header)
         .child(diff_body)
         .into_any_element()
+}
+
+fn render_scrollable_diff_card(
+    diff_text: &str,
+    scroll: &PreviewScrollContext<'_>,
+) -> gpui::AnyElement {
+    let theme = scroll.theme;
+    let parsed = parse_unified_diff_cached(diff_text, Some(MAX_DIFF_PREVIEW_LINES));
+    let mut viewport = div()
+        .id("approval-diff-scroll")
+        .debug_selector(|| "approval-diff-scroll".into())
+        .w_full()
+        .max_h(px(scroll.max_height))
+        .overflow_scroll()
+        .track_scroll(scroll.scroll_handle)
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_row()
+        .items_start()
+        .pr(px(SCROLLBAR_TRACK_THICKNESS))
+        .pb(px(SCROLLBAR_TRACK_THICKNESS))
+        .child(render_parsed_diff_rows(&parsed, theme));
+    viewport.style().restrict_scroll_to_axis = Some(true);
+
+    let mut card = div()
+        .id("approval-unified-diff")
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .rounded(MedalTheme::radius_md())
+        .bg(theme.bg_code)
+        .border_1()
+        .border_color(theme.border)
+        .overflow_hidden()
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .child(viewport)
+                .child(render_scrollbar(
+                    "approval-diff-scrollbar-y",
+                    "approval-diff-scrollbar-y",
+                    ScrollbarAxis::Vertical,
+                    scroll.scroll_handle.clone(),
+                    scroll.scrollbar_state.clone(),
+                    theme,
+                ))
+                .child(render_scrollbar(
+                    "approval-diff-scrollbar-x",
+                    "approval-diff-scrollbar-x",
+                    ScrollbarAxis::Horizontal,
+                    scroll.scroll_handle.clone(),
+                    scroll.scrollbar_state.clone(),
+                    theme,
+                )),
+        );
+    if let Some(footer) = render_parsed_diff_footer(
+        ElementId::Name("approval-unified-diff".into()),
+        &parsed,
+        theme,
+        None,
+    ) {
+        card = card.child(footer);
+    }
+    card.into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1098,9 +1396,11 @@ fn render_subagent_preview(
     system_prompt: Option<&str>,
     prompt: &str,
     truncated: bool,
-    theme: &MedalTheme,
+    scroll: &PreviewScrollContext<'_>,
 ) -> gpui::AnyElement {
+    let theme = scroll.theme;
     let mut pills = div()
+        .flex_shrink_0()
         .flex()
         .flex_wrap()
         .items_center()
@@ -1128,12 +1428,19 @@ fn render_subagent_preview(
         ));
     }
 
-    let mut box_el = div().w_full().flex().flex_col().gap(px(6.0)).child(pills);
+    let mut box_el = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(pills);
 
     if let Some(sys) = system_prompt {
         box_el = box_el.child(
             div()
                 .w_full()
+                .flex_shrink_0()
                 .px(MedalTheme::space_3())
                 .py(MedalTheme::space_2())
                 .rounded(MedalTheme::radius_md())
@@ -1148,19 +1455,23 @@ fn render_subagent_preview(
 
     box_el = box_el.child(
         div()
-            .id("approval-subagent-prompt")
             .w_full()
-            .max_h(px(160.0))
-            .overflow_y_scroll()
-            .px(MedalTheme::space_3())
-            .py(MedalTheme::space_2())
+            .min_w_0()
             .rounded(MedalTheme::radius_md())
             .bg(theme.bg_code)
             .border_1()
             .border_color(theme.border)
-            .text_size(MedalTheme::text_sm())
-            .text_color(theme.text_primary)
-            .child(SharedString::from(prompt.to_owned())),
+            .overflow_hidden()
+            .child(render_scrollable_text_viewport(
+                "approval-subagent-prompt",
+                "approval-subagent-scrollbar",
+                scroll,
+                div()
+                    .w_full()
+                    .text_size(MedalTheme::text_sm())
+                    .text_color(theme.text_primary)
+                    .child(SharedString::from(prompt.to_owned())),
+            )),
     );
 
     if truncated {
@@ -1177,67 +1488,67 @@ fn render_subagent_preview(
 fn render_json_preview(
     pretty: &str,
     truncated: bool,
-    theme: &MedalTheme,
+    scroll: &PreviewScrollContext<'_>,
     cx: &App,
 ) -> gpui::AnyElement {
-    let mut box_el = div().w_full().flex().flex_col().gap(px(4.0)).child(
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .rounded(MedalTheme::radius_md())
-            .bg(theme.bg_code)
-            .border_1()
-            .border_color(theme.border)
-            .overflow_hidden()
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(MedalTheme::space_3())
-                    .py(px(4.0))
-                    .border_b_1()
-                    .border_color(theme.border_subtle)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(icons::icon_xs(IconName::FileCode, theme.text_muted))
-                            .child(
-                                div()
-                                    .text_size(MedalTheme::text_xs())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text_muted)
-                                    .child("Arguments (JSON)"),
-                            ),
-                    )
-                    .child(chrome::copy_button_with_feedback(
-                        "approval-copy-json",
-                        "Copy",
-                        pretty.to_owned(),
-                        theme,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .id("approval-json-preview")
-                    .w_full()
-                    .max_h(px(180.0))
-                    .overflow_y_scroll()
-                    .px(MedalTheme::space_3())
-                    .py(MedalTheme::space_2())
-                    .child(render_selectable_plain_text(
-                        "approval-json-preview-text",
-                        pretty,
-                        true,
-                        theme,
-                    )),
-            ),
-    );
+    let theme = scroll.theme;
+    let mut box_el = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .rounded(MedalTheme::radius_md())
+                .bg(theme.bg_code)
+                .border_1()
+                .border_color(theme.border)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(MedalTheme::space_3())
+                        .py(px(4.0))
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(icons::icon_xs(IconName::FileCode, theme.text_muted))
+                                .child(
+                                    div()
+                                        .text_size(MedalTheme::text_xs())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.text_muted)
+                                        .child("Arguments (JSON)"),
+                                ),
+                        )
+                        .child(chrome::copy_button_with_feedback(
+                            "approval-copy-json",
+                            "Copy",
+                            pretty.to_owned(),
+                            theme,
+                            cx,
+                        )),
+                )
+                .child(render_scrollable_text_viewport(
+                    "approval-json-preview",
+                    "approval-json-scrollbar",
+                    scroll,
+                    render_selectable_plain_text("approval-json-preview-text", pretty, true, theme),
+                )),
+        );
     if truncated {
         box_el = box_el.child(
             div()
@@ -2062,6 +2373,248 @@ mod tests {
             notify_count.get(),
             0,
             "ApprovalCardView must ignore unrelated streaming updates"
+        );
+    }
+
+    #[test]
+    fn preview_max_height_scales_cleanly_across_window_heights() {
+        assert!((compute_preview_max_height(860.0, 0.0) - MAX_PREVIEW_MAX_HEIGHT).abs() < 0.01);
+        assert!((compute_preview_max_height(600.0, 0.0) - 140.0).abs() < 0.01);
+        assert!((compute_preview_max_height(600.0, 78.0) - MIN_PREVIEW_MAX_HEIGHT).abs() < 0.01);
+        assert!((compute_preview_max_height(480.0, 0.0) - MIN_PREVIEW_MAX_HEIGHT).abs() < 0.01);
+        assert!((compute_preview_max_height(f32::NAN, 0.0) - MAX_PREVIEW_MAX_HEIGHT).abs() < 0.01);
+    }
+
+    struct ApprovalCenterHarness {
+        approval_card: Entity<ApprovalCardView>,
+        width: f32,
+        height: f32,
+    }
+
+    impl Render for ApprovalCenterHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(self.width))
+                .h(px(self.height))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(div().flex_1().min_h_0().w_full().overflow_hidden())
+                .child(self.approval_card.clone())
+                .child(
+                    div()
+                        .debug_selector(|| "fake-composer".into())
+                        .w_full()
+                        .h(px(120.0))
+                        .flex_shrink_0(),
+                )
+        }
+    }
+
+    fn assert_card_header_and_actions_fully_visible(vcx: &mut gpui::VisualTestContext) {
+        let shell = vcx.debug_bounds("approval-card-shell").expect("card shell");
+        let header = vcx.debug_bounds("approval-card-header").expect("header");
+        let allow = vcx.debug_bounds("approval-allow-once").expect("allow btn");
+        let deny = vcx.debug_bounds("approval-deny").expect("deny btn");
+        let composer = vcx.debug_bounds("fake-composer").expect("composer");
+
+        assert!(
+            header.top() >= shell.top(),
+            "header clipped at top: header={header:?} shell={shell:?}"
+        );
+        assert!(
+            allow.bottom() <= shell.bottom(),
+            "allow button clipped at bottom: allow={allow:?} shell={shell:?}"
+        );
+        assert!(
+            deny.bottom() <= shell.bottom(),
+            "deny button clipped at bottom: deny={deny:?} shell={shell:?}"
+        );
+        assert!(
+            shell.bottom() <= composer.top(),
+            "approval card overlaps composer: shell={shell:?} composer={composer:?}"
+        );
+    }
+
+    fn make_long_shell_session(cx: &mut App) -> Entity<SessionViewModel> {
+        use std::path::PathBuf;
+
+        use crate::state::types::TabId;
+
+        let long_cmd = (1..=30)
+            .map(|i| {
+                format!(
+                    "echo \"step {i}: inspecting crates/*/src desktop/crates/*/src --flag-{i}\""
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.new(|_cx| {
+            let mut vm = SessionViewModel::new(TabId::new(), PathBuf::from("/tmp/ws"));
+            let mut first = sample_approval(
+                "shell_exec",
+                json!({"command": long_cmd}),
+                ApprovalOptions {
+                    session_decision: None,
+                    session_scope: None,
+                    allow_auto_edit: true,
+                },
+            );
+            first.outside_sandbox = true;
+            let mut second = sample_approval(
+                "shell_exec",
+                json!({"command": "echo short"}),
+                ApprovalOptions::default(),
+            );
+            second.call_id = ToolCallId::new("call_test_next").expect("next call");
+            vm.model.pending_approval = Some(first);
+            vm.model.approval_queue.push_back(second);
+            vm
+        })
+    }
+
+    #[gpui::test]
+    fn long_shell_command_keeps_header_and_actions_visible_and_scrolls_command_box(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gpui::{Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent, TouchPhase};
+
+        let card_slot: Rc<RefCell<Option<Entity<ApprovalCardView>>>> = Rc::new(RefCell::new(None));
+        let card_slot_clone = card_slot.clone();
+
+        let (harness, vcx) = cx.add_window_view(|_window, cx| {
+            let session = make_long_shell_session(cx);
+            let approval_card = cx.new(|cx| ApprovalCardView::new(session, cx));
+            *card_slot_clone.borrow_mut() = Some(approval_card.clone());
+            ApprovalCenterHarness {
+                approval_card,
+                width: 960.0,
+                height: 600.0,
+            }
+        });
+        vcx.run_until_parked();
+        assert_card_header_and_actions_fully_visible(vcx);
+
+        let card = card_slot.borrow().clone().expect("card");
+        let max_y = card.read_with(vcx, |view, _| {
+            view.preview_scroll_handle.max_offset().height
+        });
+        assert!(max_y > px(40.0), "expected overflow, got {max_y:?}");
+
+        let cmd_bounds = vcx.debug_bounds("approval-shell-cmd").expect("cmd box");
+        let header_before = vcx.debug_bounds("approval-card-header").expect("header");
+        let allow_before = vcx.debug_bounds("approval-allow-once").expect("allow");
+
+        vcx.simulate_event(ScrollWheelEvent {
+            position: cmd_bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-90.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+        });
+        vcx.run_until_parked();
+
+        let after_wheel_y = card.read_with(vcx, |view, _| view.preview_scroll_handle.offset().y);
+        assert!(after_wheel_y < px(0.0), "got {after_wheel_y:?}");
+        assert_eq!(
+            vcx.debug_bounds("approval-card-header"),
+            Some(header_before)
+        );
+        assert_eq!(vcx.debug_bounds("approval-allow-once"), Some(allow_before));
+        assert_card_header_and_actions_fully_visible(vcx);
+
+        let sb_bounds = vcx
+            .debug_bounds("approval-shell-cmd-scrollbar")
+            .expect("command vertical scrollbar");
+        let drag_start = point(sb_bounds.center().x, sb_bounds.top() + px(12.0));
+        let drag_end = point(sb_bounds.center().x, sb_bounds.bottom() - px(4.0));
+        vcx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_move(drag_end, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+
+        let after_drag_y = card.read_with(vcx, |view, _| view.preview_scroll_handle.offset().y);
+        assert!(
+            after_drag_y < after_wheel_y,
+            "before={after_wheel_y:?}, after={after_drag_y:?}"
+        );
+
+        card.update(vcx, |view, cx| {
+            view.showing_deny_reason = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert_card_header_and_actions_fully_visible(vcx);
+
+        card.update(vcx, |view, cx| {
+            view.emit_decision(
+                ToolCallId::new("call_test_1").expect("id"),
+                ApprovalDecision::ApproveOnce,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            card.read_with(vcx, |view, _| view.preview_scroll_handle.offset()),
+            point(px(0.0), px(0.0))
+        );
+        drop(harness);
+    }
+
+    #[gpui::test]
+    fn long_diff_approval_scrolls_both_axes_and_keeps_actions_pinned(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+
+        use crate::state::types::TabId;
+
+        let card_slot: Rc<RefCell<Option<Entity<ApprovalCardView>>>> = Rc::new(RefCell::new(None));
+        let card_slot_clone = card_slot.clone();
+        let long_content = (1..=60)
+            .map(|i| {
+                format!(
+                    "pub const LONG_LINE_{i:02}: &str = \"{}\";",
+                    "segment_value_".repeat(12)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let (_harness, vcx) = cx.add_window_view(|_window, cx| {
+            let session = cx.new(|_cx| {
+                let mut vm = SessionViewModel::new(TabId::new(), PathBuf::from("/tmp/ws"));
+                vm.model.pending_approval = Some(sample_approval(
+                    "write_file",
+                    json!({"path": "src/generated.rs", "content": long_content}),
+                    ApprovalOptions::default(),
+                ));
+                vm
+            });
+            let approval_card = cx.new(|cx| ApprovalCardView::new(session, cx));
+            *card_slot_clone.borrow_mut() = Some(approval_card.clone());
+            ApprovalCenterHarness {
+                approval_card,
+                width: 900.0,
+                height: 600.0,
+            }
+        });
+        vcx.run_until_parked();
+
+        assert_card_header_and_actions_fully_visible(vcx);
+        let card = card_slot.borrow().clone().expect("card");
+        let max_offset = card.read_with(vcx, |view, _| view.preview_scroll_handle.max_offset());
+        assert!(
+            max_offset.height > px(40.0),
+            "long diff preview must scroll vertically, got {max_offset:?}"
+        );
+        assert!(
+            max_offset.width > px(40.0),
+            "wide diff preview must scroll horizontally, got {max_offset:?}"
         );
     }
 }

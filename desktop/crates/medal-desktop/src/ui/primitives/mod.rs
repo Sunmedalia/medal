@@ -12,6 +12,7 @@ pub mod diff_view;
 pub mod icons;
 pub mod markdown;
 pub mod pulse;
+pub mod scrollbar;
 pub mod syntax;
 pub mod text_editor;
 pub mod utf16;
@@ -24,6 +25,7 @@ pub use diff_view::render_unified_diff;
 pub use icons::{IconName, icon, icon_md, icon_sm, icon_xs, tinted_icon_button};
 pub use markdown::render_markdown_blocks;
 pub use pulse::{PulseCaret, PulseDot};
+pub use scrollbar::{SCROLLBAR_TRACK_THICKNESS, ScrollbarAxis, ScrollbarState, render_scrollbar};
 pub use text_editor::TextEditor;
 
 /// Editing mode controlling single-line vs auto-growing multiline behavior in [`TextEditor`].

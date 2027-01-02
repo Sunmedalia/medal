@@ -12,7 +12,7 @@ use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, px,
+    div, point, px,
 };
 
 use crate::runtime::protocol::UiCommand;
@@ -26,7 +26,8 @@ use crate::ui::inspector::git_tab::{
 };
 use crate::ui::inspector::terminal_tab::TerminalTabState;
 use crate::ui::primitives::{
-    BadgeTone, ButtonSize, ButtonVariant, IconName, TextEditor, TextEditorEvent, chrome, icons,
+    BadgeTone, ButtonSize, ButtonVariant, IconName, ScrollbarState, TextEditor, TextEditorEvent,
+    chrome, icons,
 };
 
 /// Events emitted by [`InspectorView`] for the root workbench shell to handle or dispatch.
@@ -99,6 +100,8 @@ pub struct InspectorView {
 
     confirming_forget_restore: bool,
     changes_diff_expanded: bool,
+    changes_diff_scroll: ScrollHandle,
+    changes_diff_scrollbar_state: ScrollbarState,
     bg_jobs_expanded: bool,
     last_hydration_generation: u64,
     last_revisions: SessionRevisions,
@@ -190,6 +193,8 @@ impl InspectorView {
 
             confirming_forget_restore: false,
             changes_diff_expanded: false,
+            changes_diff_scroll: ScrollHandle::new(),
+            changes_diff_scrollbar_state: ScrollbarState::new(),
             bg_jobs_expanded: false,
             last_hydration_generation,
             last_revisions,
@@ -330,6 +335,7 @@ impl InspectorView {
                 this.last_hydration_generation = hydration_gen;
                 this.confirming_forget_restore = false;
                 this.changes_diff_expanded = false;
+                this.reset_changes_diff_scroll();
                 this.git_state.reset_for_session(cx);
             }
 
@@ -338,6 +344,7 @@ impl InspectorView {
                 if branch_error_none {
                     this.git_state.selected_diff = None;
                     this.git_state.diff_expanded = false;
+                    this.git_state.reset_diff_scroll();
                     this.git_state.branch_dropdown_open = false;
                     this.git_state.confirming_discard_path = None;
                     this.git_state.branch_input.update(cx, TextEditor::clear);
@@ -409,6 +416,7 @@ impl InspectorView {
     pub fn set_session(&mut self, session: Entity<SessionViewModel>, cx: &mut Context<Self>) {
         self.confirming_forget_restore = false;
         self.changes_diff_expanded = false;
+        self.reset_changes_diff_scroll();
         self.git_state.reset_for_session(cx);
         if self.session.read(cx).model.workspace_root != session.read(cx).model.workspace_root {
             self.close_terminal(cx);
@@ -711,6 +719,19 @@ impl InspectorView {
 
     // --- Changes tab actions ---
 
+    pub(super) const fn changes_diff_scroll(&self) -> &ScrollHandle {
+        &self.changes_diff_scroll
+    }
+
+    pub(super) const fn changes_diff_scrollbar_state(&self) -> &ScrollbarState {
+        &self.changes_diff_scrollbar_state
+    }
+
+    fn reset_changes_diff_scroll(&self) {
+        self.changes_diff_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.changes_diff_scrollbar_state.reset();
+    }
+
     pub(super) const fn is_changes_diff_expanded(&self) -> bool {
         self.changes_diff_expanded
     }
@@ -729,6 +750,7 @@ impl InspectorView {
         cx: &mut Context<Self>,
     ) {
         self.changes_diff_expanded = false;
+        self.reset_changes_diff_scroll();
         let request_id = self.session.update(cx, |vm, cx| {
             let id = vm.model.begin_change_diff_load();
             vm.set_selected_change(Some(row_index), cx);
@@ -746,6 +768,7 @@ impl InspectorView {
 
     pub(super) fn refresh_changes_from_turn(&mut self, from_turn: usize, cx: &mut Context<Self>) {
         self.changes_diff_expanded = false;
+        self.reset_changes_diff_scroll();
         cx.emit(InspectorEvent::SendCommand(UiCommand::RefreshChanges {
             from_turn: from_turn.max(1),
         }));
@@ -964,6 +987,7 @@ impl InspectorView {
             staged,
         });
         self.git_state.diff_expanded = false;
+        self.git_state.reset_diff_scroll();
         let request_id = self.session.update(cx, |vm, cx| {
             let id = vm.model.begin_git_diff_load();
             cx.notify();
@@ -982,6 +1006,7 @@ impl InspectorView {
     pub(super) fn select_git_commit_diff(&mut self, sha: String, cx: &mut Context<Self>) {
         self.git_state.selected_diff = Some(GitDiffSelection::Commit(sha.clone()));
         self.git_state.diff_expanded = false;
+        self.git_state.reset_diff_scroll();
         let request_id = self.session.update(cx, |vm, cx| {
             let id = vm.model.begin_git_diff_load();
             cx.notify();
@@ -1000,6 +1025,7 @@ impl InspectorView {
         }
         self.git_state.selected_diff = Some(GitDiffSelection::Branch(trimmed.clone()));
         self.git_state.diff_expanded = false;
+        self.git_state.reset_diff_scroll();
         let request_id = self.session.update(cx, |vm, cx| {
             let id = vm.model.begin_git_diff_load();
             cx.notify();
@@ -1026,6 +1052,7 @@ impl InspectorView {
     pub(super) fn clear_git_diff_preview(&mut self, cx: &mut Context<Self>) {
         self.git_state.selected_diff = None;
         self.git_state.diff_expanded = false;
+        self.git_state.reset_diff_scroll();
         self.session.update(cx, |vm, cx| {
             vm.model.git_diff_request_id = vm.model.git_diff_request_id.wrapping_add(1).max(1);
             vm.model.loaded_git_diff = None;
