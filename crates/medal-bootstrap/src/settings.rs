@@ -10,7 +10,7 @@ use medal_app::{
 };
 use medal_core::PolicyRule;
 use medal_protocol::{PolicyMode, WireProtocol};
-use medal_provider::{CatalogModelEntry, ModelCatalog};
+use medal_provider::{CatalogModelEntry, ModelCatalog, ModelPreset};
 
 use crate::{
     config::{
@@ -441,6 +441,16 @@ pub(crate) fn add_catalog_model(
     let proto = protocol.unwrap_or(WireProtocol::OpenAiChat);
     if catalog.lookup(Some(provider_id), model_id).is_none() {
         let template = catalog.lookup(None, model_id);
+        let preset = template
+            .is_none()
+            .then(|| {
+                ModelPreset::from_model_id(model_id).or_else(|| {
+                    model_id
+                        .rsplit_once('/')
+                        .and_then(|(_, suffix)| ModelPreset::from_model_id(suffix))
+                })
+            })
+            .flatten();
         catalog.insert(CatalogModelEntry {
             provider_id: provider_id.to_owned(),
             model_id: model_id.to_owned(),
@@ -448,14 +458,33 @@ pub(crate) fn add_catalog_model(
             protocol: proto,
             base_url: base_url.map(str::to_owned),
             env_vars: Vec::new(),
-            capabilities: template.map(|e| e.capabilities.clone()).unwrap_or_default(),
+            capabilities: template
+                .map(|e| e.capabilities.clone())
+                .or_else(|| preset.as_ref().map(|p| p.capabilities.clone()))
+                .unwrap_or_default(),
             preserve_reasoning_content: provider_id == "deepseek"
-                || template.is_some_and(|e| e.preserve_reasoning_content),
-            supports_temperature: template.map_or(proto == WireProtocol::OpenAiChat, |e| {
-                e.supports_temperature
-            }),
+                || template.is_some_and(|e| e.preserve_reasoning_content)
+                || preset
+                    .as_ref()
+                    .is_some_and(|p| p.id.starts_with("deepseek")),
+            supports_temperature: template.map_or_else(
+                || {
+                    preset
+                        .as_ref()
+                        .map_or(proto == WireProtocol::OpenAiChat, |p| {
+                            p.protocol == WireProtocol::OpenAiChat
+                        })
+                },
+                |e| e.supports_temperature,
+            ),
             pricing: template.and_then(|e| e.pricing),
-            max_compaction_trigger_tokens: template.and_then(|e| e.max_compaction_trigger_tokens),
+            max_compaction_trigger_tokens: template
+                .and_then(|e| e.max_compaction_trigger_tokens)
+                .or_else(|| {
+                    preset
+                        .as_ref()
+                        .and_then(|p| p.recommended_budget.max_compaction_trigger_tokens)
+                }),
         });
     }
 }

@@ -1,7 +1,7 @@
 //! 模型目录条目、提供商作用域端点与凭据隔离解析及运行时 `/model` 切换。
 
 use medal_core::ReasoningEffort;
-use medal_provider::{CatalogModelEntry, ModelCatalog, WireProtocol};
+use medal_provider::{CatalogModelEntry, ModelCatalog, ModelPreset, WireProtocol};
 
 use crate::LaunchOptions;
 use crate::auth::{AuthStore, normalize_provider_id};
@@ -669,6 +669,10 @@ pub fn build_effective_catalog_entry(
             _ => WireProtocol::OpenAiChat,
         };
         let template = provider_hint.and_then(|_| catalog.lookup(None, model_id));
+        let preset = template
+            .is_none()
+            .then(|| lookup_preset_fallback(model_id))
+            .flatten();
         CatalogModelEntry {
             provider_id: inferred_provider.clone(),
             model_id: model_id.to_owned(),
@@ -676,14 +680,33 @@ pub fn build_effective_catalog_entry(
             protocol,
             base_url: None,
             env_vars: Vec::new(),
-            capabilities: template.map(|e| e.capabilities.clone()).unwrap_or_default(),
+            capabilities: template
+                .map(|e| e.capabilities.clone())
+                .or_else(|| preset.as_ref().map(|p| p.capabilities.clone()))
+                .unwrap_or_default(),
             preserve_reasoning_content: inferred_provider == "deepseek"
-                || template.is_some_and(|e| e.preserve_reasoning_content),
-            supports_temperature: template.map_or(protocol == WireProtocol::OpenAiChat, |e| {
-                e.supports_temperature
-            }),
+                || template.is_some_and(|e| e.preserve_reasoning_content)
+                || preset
+                    .as_ref()
+                    .is_some_and(|p| p.id.starts_with("deepseek")),
+            supports_temperature: template.map_or_else(
+                || {
+                    preset
+                        .as_ref()
+                        .map_or(protocol == WireProtocol::OpenAiChat, |p| {
+                            p.protocol == WireProtocol::OpenAiChat
+                        })
+                },
+                |e| e.supports_temperature,
+            ),
             pricing: template.and_then(|e| e.pricing),
-            max_compaction_trigger_tokens: template.and_then(|e| e.max_compaction_trigger_tokens),
+            max_compaction_trigger_tokens: template
+                .and_then(|e| e.max_compaction_trigger_tokens)
+                .or_else(|| {
+                    preset
+                        .as_ref()
+                        .and_then(|p| p.recommended_budget.max_compaction_trigger_tokens)
+                }),
         }
     };
 
@@ -715,6 +738,14 @@ pub fn build_effective_catalog_entry(
     }
 
     entry
+}
+
+fn lookup_preset_fallback(model_id: &str) -> Option<ModelPreset> {
+    ModelPreset::from_model_id(model_id).or_else(|| {
+        model_id
+            .rsplit_once('/')
+            .and_then(|(_, suffix)| ModelPreset::from_model_id(suffix))
+    })
 }
 
 fn infer_provider_from_model(model_id: &str) -> String {
@@ -761,4 +792,47 @@ pub fn resolve_api_key_with_source(
         auth,
         env_lookup,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_gateway_deepseek_v4_1_flash_uses_1m_preset_fallback_and_honors_custom_override() {
+        let catalog = ModelCatalog::builtin();
+
+        let gateway_entry = build_effective_catalog_entry(
+            &catalog,
+            Some("my-gateway"),
+            "deepseek-v4.1-flash",
+            None,
+        );
+        assert_eq!(gateway_entry.provider_id, "my-gateway");
+        assert_eq!(gateway_entry.capabilities.context_window, 1_000_000);
+        assert_eq!(gateway_entry.capabilities.max_output_tokens, 65_536);
+        assert!(gateway_entry.preserve_reasoning_content);
+
+        let namespaced = build_effective_catalog_entry(
+            &catalog,
+            Some("my-gateway"),
+            "workbuddy-ai/deepseek-v4.1-flash",
+            None,
+        );
+        assert_eq!(namespaced.capabilities.context_window, 1_000_000);
+        assert!(namespaced.preserve_reasoning_content);
+
+        let custom = CustomModelConfig {
+            provider: Some("my-gateway".to_owned()),
+            context_window: Some(256_000),
+            ..CustomModelConfig::default()
+        };
+        let overridden = build_effective_catalog_entry(
+            &catalog,
+            Some("my-gateway"),
+            "deepseek-v4.1-flash",
+            Some(&custom),
+        );
+        assert_eq!(overridden.capabilities.context_window, 256_000);
+    }
 }
