@@ -1045,6 +1045,13 @@ impl MainShell {
         }
     }
 
+    /// Return whether this window still owns a live or still-draining session bridge, pruning
+    /// bridges that have already finished shutting down.
+    pub fn has_live_bridges(&mut self) -> bool {
+        self.prune_closing_bridges();
+        self.runtime.is_some() || !self.closing_bridges.is_empty()
+    }
+
     fn unregister_window(&self, cx: &mut Context<Self>) {
         if cx.try_global::<WindowRegistry>().is_some() {
             let wid = self.window_id;
