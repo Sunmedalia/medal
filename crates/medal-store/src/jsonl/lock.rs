@@ -24,6 +24,21 @@ pub(super) fn canonical_lock_path(root_dir: &Path, session_id: &SessionId) -> Pa
     dir.join(session_lock_file_name(session_id))
 }
 
+/// 实时规范化 `root_dir`（目录已存在时跳过 `create_dir_all`，仅在缺失时按需创建），
+/// 避免长期缓存旧路径导致符号链接重定向或工作目录切换后出现锁脑裂 / 永久 ENOENT。
+fn ensure_canonical_root(root_dir: &Path) -> Result<PathBuf, StoreError> {
+    if let Ok(canon) = std::fs::canonicalize(root_dir) {
+        return Ok(canon);
+    }
+    std::fs::create_dir_all(root_dir).map_err(|err| StoreError::Io {
+        message: format!(
+            "failed to create session directory '{}': {err}",
+            root_dir.display()
+        ),
+    })?;
+    Ok(std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf()))
+}
+
 #[derive(Debug)]
 pub(super) struct JsonlSessionWriteGuard {
     file: Option<File>,
@@ -92,6 +107,34 @@ fn open_lock_file(lock_path: &Path) -> Result<File, StoreError> {
         })
 }
 
+fn open_lock_file_ensuring_dir(root_dir: &Path, lock_path: &Path) -> Result<File, StoreError> {
+    match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+    {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let parent = lock_path.parent().unwrap_or(root_dir);
+            std::fs::create_dir_all(parent).map_err(|dir_err| StoreError::Io {
+                message: format!(
+                    "failed to create session directory '{}': {dir_err}",
+                    parent.display()
+                ),
+            })?;
+            open_lock_file(lock_path)
+        }
+        Err(err) => Err(StoreError::Io {
+            message: format!(
+                "failed to open session lock '{}': {err}",
+                lock_path.display()
+            ),
+        }),
+    }
+}
+
 #[cfg(unix)]
 fn try_flock_nonblocking(
     file: &File,
@@ -124,6 +167,7 @@ fn try_flock_nonblocking(
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 fn try_flock_nonblocking(
     _file: &File,
     _exclusive: bool,
@@ -137,14 +181,7 @@ pub(super) fn acquire_session_write_lock_blocking(
     root_dir: &Path,
     session_id: SessionId,
 ) -> Result<SessionWriteLock, StoreError> {
-    std::fs::create_dir_all(root_dir).map_err(|err| StoreError::Io {
-        message: format!(
-            "failed to create session directory '{}': {err}",
-            root_dir.display()
-        ),
-    })?;
-
-    let lock_path = canonical_lock_path(root_dir, &session_id);
+    let lock_path = ensure_canonical_root(root_dir)?.join(session_lock_file_name(&session_id));
     {
         let mut active = ACTIVE_SESSION_LOCKS
             .lock()
@@ -154,7 +191,7 @@ pub(super) fn acquire_session_write_lock_blocking(
         }
     }
 
-    let file = match open_lock_file(&lock_path) {
+    let file = match open_lock_file_ensuring_dir(root_dir, &lock_path) {
         Ok(file) => file,
         Err(err) => {
             ACTIVE_SESSION_LOCKS
@@ -187,14 +224,7 @@ pub(super) fn acquire_unleased_append_guard_blocking(
     root_dir: &Path,
     session_id: SessionId,
 ) -> Result<SharedAppendLease, StoreError> {
-    std::fs::create_dir_all(root_dir).map_err(|err| StoreError::Io {
-        message: format!(
-            "failed to create session directory '{}': {err}",
-            root_dir.display()
-        ),
-    })?;
-
-    let lock_path = canonical_lock_path(root_dir, &session_id);
+    let lock_path = ensure_canonical_root(root_dir)?.join(session_lock_file_name(&session_id));
     {
         let active = ACTIVE_SESSION_LOCKS
             .lock()
@@ -204,20 +234,31 @@ pub(super) fn acquire_unleased_append_guard_blocking(
         }
     }
 
-    let file = open_lock_file(&lock_path)?;
+    let file = open_lock_file_ensuring_dir(root_dir, &lock_path)?;
     try_flock_nonblocking(&file, false, session_id, &lock_path)?;
     Ok(SharedAppendLease { file: Some(file) })
 }
 
-pub(super) fn lock_matches_session(
+pub(super) fn lock_path_from_write_lock(lock: &SessionWriteLock) -> Option<PathBuf> {
+    lock.downcast_guard::<JsonlSessionWriteGuard>()
+        .map(|guard| guard.lock_path().to_path_buf())
+}
+
+/// 在异步路径零系统调用提取写锁对应的锁文件路径，把文件系统规范化比对延后到阻塞线程池执行。
+pub(super) fn extract_write_lock_path(
     lock: &SessionWriteLock,
+    session_id: SessionId,
+) -> Option<PathBuf> {
+    if lock.session_id() != session_id {
+        return None;
+    }
+    lock_path_from_write_lock(lock)
+}
+
+pub(super) fn verify_write_lock_path(
+    guard_lock_path: &Path,
     root_dir: &Path,
     session_id: SessionId,
 ) -> bool {
-    if lock.session_id() != session_id {
-        return false;
-    }
-    let expected = canonical_lock_path(root_dir, &session_id);
-    lock.downcast_guard::<JsonlSessionWriteGuard>()
-        .is_some_and(|guard| guard.lock_path() == expected)
+    guard_lock_path == canonical_lock_path(root_dir, &session_id)
 }

@@ -11,10 +11,14 @@
 //! - **区分保活注释帧与实质数据帧**：将 `: keepalive` 等注释行作为 [`SseFrame::Comment`] 独立上抛，
 //!   使上层驱动仅在收到实质 [`SseFrame::Event`] 时重置空闲计时器，防止无限注释流绕过超时。
 
+use std::borrow::Cow;
+
 use medal_core::ProviderError;
 
 /// 默认单个 SSE 事件/行缓冲上限（16 MiB），足以承载大型工具参数与加密推理块同时防止 OOM。
 pub(crate) const DEFAULT_MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+/// 可复用内部缓冲在遭遇超大单帧后的回缩阈值，防止常驻内存膨胀。
+const REUSABLE_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
 
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
@@ -36,6 +40,15 @@ pub(crate) enum SseFrame {
     Event(SseEvent),
     /// 以 `:` 开头的注释行（常用于网关/代理保活，如 `: OPENROUTER PROCESSING`）。
     Comment(String),
+}
+
+enum SseFrameRef<'a> {
+    Event {
+        event: &'a str,
+        data: &'a str,
+        id: Option<&'a str>,
+    },
+    Comment(&'a str),
 }
 
 /// 增量有界 SSE 字节流解码器（零 `unsafe`、无 panic）。
@@ -77,8 +90,71 @@ impl SseDecoder {
     }
 
     /// 喂入一段原始网络字节分片，产出本分片内完成的全部 [`SseFrame`]。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, ProviderError> {
         let mut frames = Vec::new();
+        self.feed_frames(chunk, |frame| {
+            match frame {
+                SseFrameRef::Event { event, data, id } => frames.push(SseFrame::Event(SseEvent {
+                    event: event.to_owned(),
+                    data: data.to_owned(),
+                    id: id.map(str::to_owned),
+                })),
+                SseFrameRef::Comment(comment) => frames.push(SseFrame::Comment(comment.to_owned())),
+            }
+            Ok(())
+        })?;
+        Ok(frames)
+    }
+
+    /// 在底层字节流正常 EOF 时调用：冲刷未以换行结尾的末行及未跟空行的末尾事件。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn finish(&mut self) -> Result<Vec<SseFrame>, ProviderError> {
+        let mut frames = Vec::new();
+        self.finish_frames(|frame| {
+            match frame {
+                SseFrameRef::Event { event, data, id } => frames.push(SseFrame::Event(SseEvent {
+                    event: event.to_owned(),
+                    data: data.to_owned(),
+                    id: id.map(str::to_owned),
+                })),
+                SseFrameRef::Comment(comment) => frames.push(SseFrame::Comment(comment.to_owned())),
+            }
+            Ok(())
+        })?;
+        Ok(frames)
+    }
+
+    /// 零中间帧分配地消费本分片内完成的全部实质 SSE 事件（注释保活帧直接忽略且不分配）。
+    pub(crate) fn feed_events<F>(
+        &mut self,
+        chunk: &[u8],
+        mut on_event: F,
+    ) -> Result<(), ProviderError>
+    where
+        F: FnMut(&str, &str) -> Result<(), ProviderError>,
+    {
+        self.feed_frames(chunk, |frame| match frame {
+            SseFrameRef::Event { event, data, .. } => on_event(event, data),
+            SseFrameRef::Comment(_) => Ok(()),
+        })
+    }
+
+    /// 在正常 EOF 时零中间帧分配地冲刷末行及末尾未发事件。
+    pub(crate) fn finish_events<F>(&mut self, mut on_event: F) -> Result<(), ProviderError>
+    where
+        F: FnMut(&str, &str) -> Result<(), ProviderError>,
+    {
+        self.finish_frames(|frame| match frame {
+            SseFrameRef::Event { event, data, .. } => on_event(event, data),
+            SseFrameRef::Comment(_) => Ok(()),
+        })
+    }
+
+    fn feed_frames<F>(&mut self, chunk: &[u8], mut on_frame: F) -> Result<(), ProviderError>
+    where
+        F: FnMut(SseFrameRef<'_>) -> Result<(), ProviderError>,
+    {
         let mut idx = 0;
 
         if !self.bom_checked {
@@ -99,49 +175,44 @@ impl SseDecoder {
                         let prefix = self.bom_buf;
                         let prefix_len = self.bom_len;
                         self.bom_len = 0;
-                        self.feed_body_bytes(&prefix[..prefix_len], &mut frames)?;
+                        self.feed_body_bytes(&prefix[..prefix_len], &mut on_frame)?;
                     }
                 }
             }
         }
 
         if idx < chunk.len() {
-            self.feed_body_bytes(&chunk[idx..], &mut frames)?;
+            self.feed_body_bytes(&chunk[idx..], &mut on_frame)?;
         }
 
-        Ok(frames)
+        Ok(())
     }
 
-    /// 在底层字节流正常 EOF 时调用：冲刷未以换行结尾的末行及未跟空行的末尾事件。
-    pub(crate) fn finish(&mut self) -> Result<Vec<SseFrame>, ProviderError> {
-        let mut frames = Vec::new();
-
+    fn finish_frames<F>(&mut self, mut on_frame: F) -> Result<(), ProviderError>
+    where
+        F: FnMut(SseFrameRef<'_>) -> Result<(), ProviderError>,
+    {
         if !self.bom_checked && self.bom_len > 0 {
             self.bom_checked = true;
             let prefix = self.bom_buf;
             let prefix_len = self.bom_len;
             self.bom_len = 0;
-            self.feed_body_bytes(&prefix[..prefix_len], &mut frames)?;
+            self.feed_body_bytes(&prefix[..prefix_len], &mut on_frame)?;
         }
 
         self.pending_cr = false;
 
         if !self.line_buf.is_empty() {
-            self.process_completed_line(&mut frames)?;
+            self.process_buffered_line(&mut on_frame)?;
         }
 
-        if let Some(evt) = self.dispatch_pending_event() {
-            frames.push(SseFrame::Event(evt));
-        }
-
-        Ok(frames)
+        self.dispatch_pending_event(&mut on_frame)
     }
 
-    fn feed_body_bytes(
-        &mut self,
-        bytes: &[u8],
-        frames: &mut Vec<SseFrame>,
-    ) -> Result<(), ProviderError> {
+    fn feed_body_bytes<F>(&mut self, bytes: &[u8], on_frame: &mut F) -> Result<(), ProviderError>
+    where
+        F: FnMut(SseFrameRef<'_>) -> Result<(), ProviderError>,
+    {
         let mut pos = 0;
         if self.pending_cr {
             self.pending_cr = false;
@@ -154,8 +225,18 @@ impl SseDecoder {
             let remaining = &bytes[pos..];
             if let Some(rel_end) = remaining.iter().position(|&b| b == b'\n' || b == b'\r') {
                 let line_part = &remaining[..rel_end];
-                self.push_line_bytes(line_part)?;
-                self.process_completed_line(frames)?;
+                if self.line_buf.is_empty() {
+                    // 零拷贝快路径：完整行直接落在当前网络分片内，跳过 `line_buf` 拷贝与分配
+                    if line_part.is_empty() {
+                        self.dispatch_pending_event(on_frame)?;
+                    } else {
+                        self.ensure_capacity_for(line_part.len())?;
+                        self.process_raw_line_slice(line_part, on_frame)?;
+                    }
+                } else {
+                    self.push_line_bytes(line_part)?;
+                    self.process_buffered_line(on_frame)?;
+                }
 
                 let delim = remaining[rel_end];
                 pos += rel_end + 1;
@@ -205,22 +286,41 @@ impl SseDecoder {
         Ok(())
     }
 
-    fn process_completed_line(&mut self, frames: &mut Vec<SseFrame>) -> Result<(), ProviderError> {
+    fn process_buffered_line<F>(&mut self, on_frame: &mut F) -> Result<(), ProviderError>
+    where
+        F: FnMut(SseFrameRef<'_>) -> Result<(), ProviderError>,
+    {
         if self.line_buf.is_empty() {
-            if let Some(evt) = self.dispatch_pending_event() {
-                frames.push(SseFrame::Event(evt));
-            }
-            return Ok(());
+            return self.dispatch_pending_event(on_frame);
         }
 
-        let raw_line = std::mem::take(&mut self.line_buf);
-        let decoded = String::from_utf8_lossy(&raw_line);
+        // 临时移出后复用原堆容量（避免每行 free+malloc），遇超大单行后释放回缩
+        let mut raw_line = std::mem::take(&mut self.line_buf);
+        let res = self.process_raw_line_slice(&raw_line, on_frame);
+        raw_line.clear();
+        if raw_line.capacity() <= REUSABLE_BUF_SHRINK_THRESHOLD {
+            self.line_buf = raw_line;
+        }
+        res
+    }
+
+    fn process_raw_line_slice<F>(
+        &mut self,
+        raw_line: &[u8],
+        on_frame: &mut F,
+    ) -> Result<(), ProviderError>
+    where
+        F: FnMut(SseFrameRef<'_>) -> Result<(), ProviderError>,
+    {
+        let decoded = match std::str::from_utf8(raw_line) {
+            Ok(valid) => Cow::Borrowed(valid),
+            Err(_) => String::from_utf8_lossy(raw_line),
+        };
         let line = decoded.as_ref();
 
         if let Some(rest) = line.strip_prefix(':') {
-            let comment = rest.strip_prefix(' ').unwrap_or(rest).to_owned();
-            frames.push(SseFrame::Comment(comment));
-            return Ok(());
+            let comment = rest.strip_prefix(' ').unwrap_or(rest);
+            return on_frame(SseFrameRef::Comment(comment));
         }
 
         let (field, value) = match line.split_once(':') {
@@ -268,7 +368,13 @@ impl SseDecoder {
                         ),
                     });
                 }
-                self.last_event_id = Some(value.to_owned());
+                match &mut self.last_event_id {
+                    Some(slot) => {
+                        slot.clear();
+                        slot.push_str(value);
+                    }
+                    None => self.last_event_id = Some(value.to_owned()),
+                }
             }
             _ => {}
         }
@@ -276,18 +382,27 @@ impl SseDecoder {
         Ok(())
     }
 
-    fn dispatch_pending_event(&mut self) -> Option<SseEvent> {
-        let event = std::mem::take(&mut self.event_type);
-        let data = std::mem::take(&mut self.data_buf);
+    fn dispatch_pending_event<F>(&mut self, on_frame: &mut F) -> Result<(), ProviderError>
+    where
+        F: FnMut(SseFrameRef<'_>) -> Result<(), ProviderError>,
+    {
         let had_data = std::mem::replace(&mut self.has_data, false);
         if !had_data {
-            return None;
+            self.event_type.clear();
+            self.data_buf.clear();
+            return Ok(());
         }
-        Some(SseEvent {
-            event,
-            data,
-            id: self.last_event_id.clone(),
-        })
+        let res = on_frame(SseFrameRef::Event {
+            event: &self.event_type,
+            data: &self.data_buf,
+            id: self.last_event_id.as_deref(),
+        });
+        self.event_type.clear();
+        self.data_buf.clear();
+        if self.data_buf.capacity() > REUSABLE_BUF_SHRINK_THRESHOLD {
+            self.data_buf = String::new();
+        }
+        res
     }
 }
 
@@ -436,6 +551,317 @@ mod tests {
                 data: "real".to_owned(),
                 id: None,
             })]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "micro-benchmark for SSE stream pipeline and request body encoding"]
+    #[allow(clippy::too_many_lines)]
+    async fn bench_sse_pipeline_and_request_encoding() {
+        use std::fmt::Write as _;
+        use std::time::{Duration, Instant};
+
+        use bytes::Bytes;
+        use futures::{StreamExt, stream};
+        use medal_core::{CacheTtl, ModelRequest, ReasoningEffort, ThinkingConfig};
+        use medal_protocol::{
+            CapabilityKind, ConcurrencySafety, ContentBlock, Message, ToolCallId, ToolSpec,
+        };
+        use serde_json::json;
+
+        let median_ms = |mut samples: Vec<f64>| -> f64 {
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
+        };
+
+        // 1. SSE streams: 10,000 events each fed in 512-byte chunks
+        let mut ant_raw = String::with_capacity(1_200_000);
+        ant_raw.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5000,\"output_tokens\":1}}}\n\n");
+        ant_raw.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
+        for i in 0..10_000 {
+            let _ = writeln!(
+                ant_raw,
+                "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"token_{i} \"}}}}\n"
+            );
+        }
+        ant_raw.push_str(
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        ant_raw.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10000}}\n\n");
+        ant_raw.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+        let ant_chunks: Vec<Bytes> = ant_raw
+            .as_bytes()
+            .chunks(512)
+            .map(Bytes::copy_from_slice)
+            .collect();
+
+        let mut oai_raw = String::with_capacity(2_200_000);
+        for i in 0..10_000 {
+            let _ = writeln!(
+                oai_raw,
+                "data: {{\"id\":\"chatcmpl-bench\",\"object\":\"chat.completion.chunk\",\"created\":1730000000,\"model\":\"gpt-4o\",\"system_fingerprint\":\"fp_123456\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"token_{i} \"}},\"logprobs\":null,\"finish_reason\":null}}]}}\n"
+            );
+        }
+        oai_raw.push_str("data: {\"id\":\"chatcmpl-bench\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5000,\"completion_tokens\":10000,\"prompt_tokens_details\":{\"cached_tokens\":4000}}}\n\ndata: [DONE]\n\n");
+        let oai_chunks: Vec<Bytes> = oai_raw
+            .as_bytes()
+            .chunks(512)
+            .map(Bytes::copy_from_slice)
+            .collect();
+
+        let mut resp_raw = String::with_capacity(2_000_000);
+        resp_raw.push_str("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\"}}\n\n");
+        for i in 0..10_000 {
+            let _ = writeln!(
+                resp_raw,
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"sequence_number\":{i},\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"token_{i} \",\"logprobs\":[]}}\n"
+            );
+        }
+        resp_raw.push_str("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"content\":[]}}\n\n");
+        resp_raw.push_str("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5000,\"output_tokens\":10000,\"input_tokens_details\":{\"cached_tokens\":4000}}}}\n\n");
+        let resp_chunks: Vec<Bytes> = resp_raw
+            .as_bytes()
+            .chunks(512)
+            .map(Bytes::copy_from_slice)
+            .collect();
+
+        let mut ant_sse_ms = Vec::new();
+        let mut oai_sse_ms = Vec::new();
+        let mut resp_sse_ms = Vec::new();
+
+        for _ in 0..9 {
+            let t = Instant::now();
+            let mut s = crate::http::drive_sse_bytes_stream_into(
+                stream::iter(ant_chunks.clone().into_iter().map(Ok)),
+                crate::anthropic::AnthropicSseParser::default(),
+                Duration::from_secs(60),
+                crate::anthropic::AnthropicSseParser::feed_into,
+                crate::anthropic::AnthropicSseParser::finish_on_eof,
+            );
+            let mut count = 0usize;
+            while let Some(ev) = s.next().await {
+                assert!(ev.is_ok());
+                count += 1;
+            }
+            assert!(count > 10_000);
+            ant_sse_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = Instant::now();
+            let mut s = crate::http::drive_sse_bytes_stream_into(
+                stream::iter(oai_chunks.clone().into_iter().map(Ok)),
+                crate::openai::OpenAiSseParser::default(),
+                Duration::from_secs(60),
+                |parser, _evt, data, out| parser.feed_into(data, out),
+                crate::openai::OpenAiSseParser::finish_on_eof,
+            );
+            let mut count = 0usize;
+            while let Some(ev) = s.next().await {
+                assert!(ev.is_ok());
+                count += 1;
+            }
+            assert!(count > 10_000);
+            oai_sse_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = Instant::now();
+            let mut s = crate::http::drive_sse_bytes_stream_into(
+                stream::iter(resp_chunks.clone().into_iter().map(Ok)),
+                crate::openai_responses::OpenAiResponsesSseParser::default(),
+                Duration::from_secs(60),
+                crate::openai_responses::OpenAiResponsesSseParser::feed_into,
+                crate::openai_responses::OpenAiResponsesSseParser::finish_on_eof,
+            );
+            let mut count = 0usize;
+            while let Some(ev) = s.next().await {
+                assert!(ev.is_ok());
+                count += 1;
+            }
+            assert!(count > 10_000);
+            resp_sse_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // 2. Request encoding: 200-message session + 20 tool specs (~500 KiB JSON), 100 iterations
+        let mut messages = Vec::with_capacity(200);
+        for i in 0..50 {
+            messages.push(Message::user_text(format!(
+                "User turn {i}: inspect and optimize module crates/pkg_{i}/src/lib.rs with full details. {}",
+                "context_padding ".repeat(20)
+            )));
+            let cid = ToolCallId::new(format!("call_{i:04}")).unwrap();
+            messages.push(Message::assistant(vec![
+                ContentBlock::Thinking {
+                    text: "analyzing module structure and hot paths ".repeat(12),
+                    signature: Some("sig_encrypted_blob_0123456789abcdef".repeat(4)),
+                    redacted: false,
+                },
+                ContentBlock::text(format!("Reading target file for step {i}.")),
+                ContentBlock::ToolUse {
+                    id: cid.clone(),
+                    name: "read_file".to_owned(),
+                    input: json!({
+                        "path": format!("crates/pkg_{i}/src/lib.rs"),
+                        "start_line": 1,
+                        "max_lines": 250
+                    }),
+                },
+            ]));
+            messages.push(Message::tool_results(vec![ContentBlock::tool_result_text(
+                cid,
+                "pub fn sample_line(x: usize) -> usize { x + 1 }\n".repeat(120),
+                false,
+            )]));
+            messages.push(Message::assistant(vec![ContentBlock::text(
+                "Summary of findings and proposed edits for this file. ".repeat(10),
+            )]));
+        }
+        let tools: Vec<ToolSpec> = (0..20)
+            .map(|i| ToolSpec {
+                name: format!("tool_{i:02}"),
+                description: format!("Detailed tool description for tool_{i:02} with usage instructions and constraints."),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Workspace relative path" },
+                        "pattern": { "type": "string", "description": "Regex or glob pattern" },
+                        "max_results": { "type": "integer", "minimum": 1, "maximum": 2000 },
+                        "flags": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["path"]
+                }),
+                capability: CapabilityKind::FsRead,
+                concurrency: ConcurrencySafety::ReadOnlyParallel,
+            })
+            .collect();
+        let req = ModelRequest {
+            model: "claude-sonnet-5-6".to_owned(),
+            system_prompt: "You are a helpful coding assistant.\n".repeat(100),
+            messages,
+            tools,
+            max_tokens: 16_384,
+            temperature: Some(0.2),
+            thinking: ThinkingConfig::adaptive(ReasoningEffort::High),
+            enable_prompt_cache: true,
+            cache_ttl: CacheTtl::Extended,
+            cache_key: Some("session-bench-key".to_owned()),
+        };
+
+        let ant_cfg = crate::anthropic::AnthropicConfig::new("sk-ant-bench");
+        let oai_cfg = crate::openai::OpenAiConfig::deepseek("sk-ds-bench");
+        let resp_cfg = crate::openai_responses::OpenAiResponsesConfig::new("sk-oai-bench");
+
+        let mut ant_enc_ms = Vec::new();
+        let mut oai_enc_ms = Vec::new();
+        let mut resp_enc_ms = Vec::new();
+
+        for _ in 0..7 {
+            let t = Instant::now();
+            let mut total = 0usize;
+            for _ in 0..100 {
+                let bytes = crate::anthropic::encode_request_body(&req, &ant_cfg).unwrap();
+                total += bytes.len();
+            }
+            std::hint::black_box(total);
+            ant_enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = Instant::now();
+            let mut total = 0usize;
+            for _ in 0..100 {
+                let bytes = crate::openai::encode_request_body(&req, &oai_cfg).unwrap();
+                total += bytes.len();
+            }
+            std::hint::black_box(total);
+            oai_enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = Instant::now();
+            let mut total = 0usize;
+            for _ in 0..100 {
+                let bytes = crate::openai_responses::encode_request_body(&req, &resp_cfg).unwrap();
+                total += bytes.len();
+            }
+            std::hint::black_box(total);
+            resp_enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        println!(
+            "BENCH_PROVIDER sse_ant_10k_ms={:.3} sse_oai_10k_ms={:.3} sse_resp_10k_ms={:.3} enc_ant_100x_ms={:.3} enc_oai_100x_ms={:.3} enc_resp_100x_ms={:.3}",
+            median_ms(ant_sse_ms),
+            median_ms(oai_sse_ms),
+            median_ms(resp_sse_ms),
+            median_ms(ant_enc_ms),
+            median_ms(oai_enc_ms),
+            median_ms(resp_enc_ms),
+        );
+    }
+
+    #[test]
+    fn typed_sse_parsers_handle_escaped_strings_and_non_standard_json_types() {
+        // Escaped strings & non-object/non-string field values must not crash or lose data
+        let mut ant = crate::anthropic::AnthropicSseParser::default();
+        let evs = ant
+            .feed(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"line1\n\"quoted\""}}"#,
+            )
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        // Non-object delta ignored gracefully
+        assert_eq!(
+            ant.feed(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":["unexpected"]}"#
+            )
+            .unwrap(),
+            [] as [medal_core::ModelStreamEvent; 0]
+        );
+
+        let mut oai = crate::openai::OpenAiSseParser::default();
+        let evs = oai
+            .feed(r#"{"choices":[{"index":0,"delta":{"content":"hi\n\"there\"","tool_calls":null}}]}"#)
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        // Non-array tool_calls tolerated like Value::as_array()
+        let evs = oai
+            .feed(r#"{"choices":[{"index":0,"delta":{"content":"ok","tool_calls":{"unexpected":true}}}]}"#)
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        // Numeric error code handled like string code
+        let err = oai
+            .feed(r#"{"error":{"message":"rate limit","code":429,"type":"rate_limit_error"}}"#)
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::RateLimited { .. }));
+
+        let mut resp = crate::openai_responses::OpenAiResponsesSseParser::default();
+        let evs = resp
+            .feed(
+                "response.output_text.delta",
+                r#"{"type":"response.output_text.delta","delta":"hello\nworld"}"#,
+            )
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        // Non-string delta ignored gracefully
+        assert_eq!(
+            resp.feed(
+                "response.output_text.delta",
+                r#"{"type":"response.output_text.delta","delta":{"nested":true}}"#
+            )
+            .unwrap(),
+            [] as [medal_core::ModelStreamEvent; 0]
+        );
+        // Non-array summary & content tolerated like Value::as_array()
+        assert_eq!(
+            resp.feed(
+                "response.output_item.done",
+                r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","status":"completed","summary":"plain-text-quirk"}}"#
+            )
+            .unwrap(),
+            [] as [medal_core::ModelStreamEvent; 0]
+        );
+        assert_eq!(
+            resp.feed(
+                "response.output_item.done",
+                r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","status":"completed","content":"plain-text-quirk"}}"#
+            )
+            .unwrap(),
+            [] as [medal_core::ModelStreamEvent; 0]
         );
     }
 }

@@ -136,22 +136,22 @@ impl TypedTool for GlobTool {
 
         let compiled = CompiledGlob::compile_path_pattern(&args.pattern)?;
 
-        let base_input = args.base_dir.as_deref().unwrap_or(".");
-        let safe_base = ctx
-            .sandbox
-            .validate_path(Path::new(base_input), PathAccess::Read)
-            .map_err(|err| map_sandbox_err(&err))?;
-
-        let workspace_root = std::fs::canonicalize(&ctx.workspace_root)
-            .unwrap_or_else(|_| ctx.workspace_root.clone());
+        let base_input = args.base_dir.unwrap_or_else(|| ".".to_owned());
         let limit = args
             .max_results
             .unwrap_or(DEFAULT_MAX_RESULTS)
             .clamp(1, MAX_RESULTS_CAP);
         let no_ignore = args.no_ignore.unwrap_or(false);
+        let sandbox = Arc::clone(&ctx.sandbox);
+        let raw_workspace_root = ctx.workspace_root;
         let cancel = ctx.cancel;
 
         let (matches, total_found, hit_scan_cap) = tokio::task::spawn_blocking(move || {
+            let safe_base = sandbox
+                .validate_path(Path::new(&base_input), PathAccess::Read)
+                .map_err(|err| map_sandbox_err(&err))?;
+            let workspace_root =
+                std::fs::canonicalize(&raw_workspace_root).unwrap_or(raw_workspace_root);
             walk_glob_parallel(
                 &compiled,
                 &safe_base,
@@ -262,19 +262,26 @@ fn walk_glob_parallel(
             if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 return WalkState::Continue;
             }
-            let cred_rel = entry
-                .path()
-                .strip_prefix(&workspace_root)
-                .or_else(|_| entry.path().strip_prefix(&safe_base))
-                .unwrap_or_else(|_| entry.path());
-            if is_protected_credential_path(cred_rel) {
-                return WalkState::Continue;
+            let entry_path = entry.path();
+            if entry.depth() == 0 {
+                let cred_rel = entry_path
+                    .strip_prefix(&workspace_root)
+                    .or_else(|_| entry_path.strip_prefix(&safe_base))
+                    .unwrap_or(entry_path);
+                if is_protected_credential_path(cred_rel) {
+                    return WalkState::Continue;
+                }
             }
-            let match_rel = normalize_rel_path(entry.path(), &safe_base);
-            if compiled.is_match(&match_rel) {
+            if compiled.is_match_path(entry_path, &safe_base) {
                 total_matches.fetch_add(1, Ordering::Relaxed);
                 let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
-                let workspace_rel = normalize_rel_path(entry.path(), &workspace_root);
+                if collector.local.len() >= collector.limit
+                    && let Some(worst) = collector.local.peek()
+                    && mtime < worst.mtime
+                {
+                    return WalkState::Continue;
+                }
+                let workspace_rel = normalize_rel_path(entry_path, &workspace_root);
                 push_bounded_top_n(
                     &mut collector.local,
                     WorstFirstCandidate {

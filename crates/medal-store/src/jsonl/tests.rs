@@ -1188,3 +1188,44 @@ async fn prefix_scan_skips_unrelated_logs_and_never_prunes_the_snapshot() {
     assert_eq!(store.parse_count(), 1);
     assert_eq!(fs::read(&path).await.unwrap(), padded);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retargeted_root_symlink_does_not_cause_lock_split_brain_or_enoent() {
+    use std::os::unix::fs::symlink;
+
+    let base = tempdir().unwrap();
+    let target_a = base.path().join("target_a");
+    let target_b = base.path().join("target_b");
+    let link = base.path().join("sessions_link");
+    std::fs::create_dir_all(&target_a).unwrap();
+    std::fs::create_dir_all(&target_b).unwrap();
+    symlink(&target_a, &link).unwrap();
+
+    let old_store = JsonlSessionStore::new(&link);
+    let sid = SessionId::new();
+    let lease_a = old_store.acquire_write_lock(&sid).await.unwrap();
+    old_store
+        .append_locked(&lease_a, &list_root(1))
+        .await
+        .unwrap();
+    drop(lease_a);
+
+    // 将符号链接重定向到 target_b 并移除旧目录 target_a
+    std::fs::remove_file(&link).unwrap();
+    symlink(&target_b, &link).unwrap();
+    std::fs::remove_dir_all(&target_a).unwrap();
+
+    let new_store = JsonlSessionStore::new(&link);
+    let lease_b = old_store.acquire_write_lock(&sid).await.unwrap();
+    old_store
+        .append_locked(&lease_b, &list_root(2))
+        .await
+        .unwrap();
+    assert!(matches!(
+        new_store.acquire_write_lock(&sid).await,
+        Err(StoreError::SessionBusy { session_id }) if session_id == sid
+    ));
+    drop(lease_b);
+    new_store.delete_session(&sid).await.unwrap();
+}

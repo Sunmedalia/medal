@@ -6,14 +6,18 @@
 
 mod delta;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-use medal_protocol::{EntryId, EntryPayload, SessionEntry, SessionId, SessionMeta};
+use medal_protocol::{
+    EntryId, EntryPayload, PolicyMode, ReasoningEffort, SessionEntry, SessionId, SessionMeta,
+    StopReason,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{build_session_meta_with_head, extract_title_from_blocks};
@@ -51,6 +55,27 @@ impl FileStamp {
                 }
             },
             Err(_) => (0, 0),
+        };
+        Self {
+            mtime_secs,
+            mtime_nanos,
+            size,
+        }
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::useless_conversion)]
+    pub(crate) fn from_unix_stat(st: &rustix::fs::Stat) -> Self {
+        let st_mtime = i64::from(st.st_mtime);
+        let size = u64::try_from(st.st_size).unwrap_or(0);
+        let nsec = u32::try_from(st.st_mtime_nsec).unwrap_or(0);
+        let (mtime_secs, mtime_nanos) = if st_mtime < 0 && nsec > 0 {
+            (
+                st_mtime.saturating_add(1),
+                1_000_000_000_u32.saturating_sub(nsec),
+            )
+        } else {
+            (st_mtime, nsec)
         };
         Self {
             mtime_secs,
@@ -121,20 +146,204 @@ impl IndexedSession {
     }
 }
 
+/// 进程内索引缓存使用的文件版本标识：除 `(mtime, size)` 外在 Unix 上附带 `(dev, ino, ctime)`，
+/// 准确识别原子 `rename`、原地覆写与截断，杜绝跨进程陈旧缓存。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    pub(crate) stamp: FileStamp,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+}
+
+impl FileIdentity {
+    pub(crate) fn from_metadata(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                stamp: FileStamp::from_metadata(meta),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_secs: meta.ctime(),
+                ctime_nanos: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                stamp: FileStamp::from_metadata(meta),
+            }
+        }
+    }
+}
+
 /// 持久化到 `<root_dir>/index.json` 的目录级会话元数据索引。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionIndex {
     pub(crate) version: u16,
-    pub(crate) entries: BTreeMap<String, IndexedSession>,
+    pub(crate) entries: HashMap<String, IndexedSession>,
 }
 
 impl Default for SessionIndex {
     fn default() -> Self {
         Self {
             version: INDEX_SCHEMA_VERSION,
-            entries: BTreeMap::new(),
+            entries: HashMap::new(),
         }
     }
+}
+
+#[derive(Debug)]
+struct CachedTable {
+    by_key: HashMap<Arc<str>, u32>,
+    items: Vec<(Arc<str>, IndexedSession)>,
+}
+
+impl CachedTable {
+    fn from_entries(entries: HashMap<String, IndexedSession>) -> Self {
+        let mut by_key = HashMap::with_capacity(entries.len());
+        let mut items = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            if let Ok(idx) = u32::try_from(items.len()) {
+                let key: Arc<str> = Arc::from(k);
+                by_key.insert(Arc::clone(&key), idx);
+                items.push((key, v));
+            }
+        }
+        Self { by_key, items }
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.by_key.contains_key(key)
+    }
+}
+
+#[derive(Debug)]
+struct CachedSnapshot {
+    id: FileIdentity,
+    table: Arc<CachedTable>,
+}
+
+#[derive(Debug)]
+struct CachedDelta {
+    id: FileIdentity,
+    snapshot_stamp: FileStamp,
+    table: Arc<CachedTable>,
+    extra_keys: usize,
+}
+
+/// 分别缓存大快照（`index.json`）与有界增量（`index.delta.json`），避免每次列举全量重解析。
+#[derive(Debug, Default)]
+pub(crate) struct IndexCache {
+    snapshot: Option<CachedSnapshot>,
+    delta: Option<CachedDelta>,
+}
+
+impl IndexCache {
+    pub(crate) fn matches_snapshot_metadata(&self, meta: &Metadata) -> bool {
+        let id = FileIdentity::from_metadata(meta);
+        self.snapshot.as_ref().is_some_and(|snap| snap.id == id)
+    }
+
+    fn clear(&mut self) {
+        self.snapshot = None;
+        self.delta = None;
+    }
+}
+
+/// 指向已缓存 [`IndexView`] 内部槽位的紧凑句柄（8 字节），热路径下避免每文件分配 `String` 键。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum IndexSlot {
+    Snapshot(u32),
+    Delta(u32),
+}
+
+/// 不可变共享索引视图：热命中时直接按槽位下标 O(1) 读取，无需复制整个索引映射。
+#[derive(Debug)]
+pub(crate) struct IndexView {
+    snapshot: Arc<CachedTable>,
+    delta: Option<Arc<CachedTable>>,
+    total_keys: usize,
+}
+
+impl IndexView {
+    pub(crate) fn lookup_slot(&self, key: &str) -> Option<(IndexSlot, &IndexedSession)> {
+        if let Some(delta) = self.delta.as_deref()
+            && let Some(&idx) = delta.by_key.get(key)
+        {
+            return delta
+                .items
+                .get(idx as usize)
+                .map(|(_, entry)| (IndexSlot::Delta(idx), entry));
+        }
+        let &idx = self.snapshot.by_key.get(key)?;
+        self.snapshot
+            .items
+            .get(idx as usize)
+            .map(|(_, entry)| (IndexSlot::Snapshot(idx), entry))
+    }
+
+    pub(crate) fn get_slot(&self, slot: IndexSlot) -> Option<&IndexedSession> {
+        match slot {
+            IndexSlot::Snapshot(idx) => self.snapshot.items.get(idx as usize).map(|(_, e)| e),
+            IndexSlot::Delta(idx) => self
+                .delta
+                .as_deref()?
+                .items
+                .get(idx as usize)
+                .map(|(_, e)| e),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn get_slot_with_key(&self, slot: IndexSlot) -> Option<(&str, &IndexedSession)> {
+        match slot {
+            IndexSlot::Snapshot(idx) => self
+                .snapshot
+                .items
+                .get(idx as usize)
+                .map(|(k, e)| (k.as_ref(), e)),
+            IndexSlot::Delta(idx) => self
+                .delta
+                .as_deref()?
+                .items
+                .get(idx as usize)
+                .map(|(k, e)| (k.as_ref(), e)),
+        }
+    }
+
+    pub(crate) fn total_keys(&self) -> usize {
+        self.total_keys
+    }
+
+    pub(crate) fn into_owned_map(self) -> HashMap<String, IndexedSession> {
+        let mut map = HashMap::with_capacity(self.total_keys);
+        for (k, v) in &self.snapshot.items {
+            map.insert(k.to_string(), v.clone());
+        }
+        if let Some(delta) = self.delta {
+            for (k, v) in &delta.items {
+                map.insert(k.to_string(), v.clone());
+            }
+        }
+        map
+    }
+}
+
+/// 目录扫描加载索引的结果：要么命中共享缓存视图，要么回退为可重建的空索引。
+pub(crate) enum LoadedIndex {
+    Cached(IndexView),
+    Uncached(SessionIndex, IndexLoadState),
 }
 
 /// 读取 `index.json` 时的初始健康状态。
@@ -203,13 +412,13 @@ pub(crate) fn lock_read_retry(
     }
 }
 
-// 在同一个文件描述符上读取快照和指纹，避免并发 rename 时混用两个版本。
-fn read_snapshot(path: &Path) -> std::io::Result<(Vec<u8>, FileStamp)> {
+// 在同一个文件描述符上读取快照和版本标识，避免并发 rename 时混用两个版本。
+fn read_snapshot_with_identity(path: &Path) -> std::io::Result<(Vec<u8>, FileIdentity)> {
     let mut file = File::open(path)?;
-    let stamp = FileStamp::from_metadata(&file.metadata()?);
-    let mut bytes = Vec::new();
+    let identity = FileIdentity::from_metadata(&file.metadata()?);
+    let mut bytes = Vec::with_capacity(usize::try_from(identity.stamp.size).unwrap_or(0));
     file.read_to_end(&mut bytes)?;
-    Ok((bytes, stamp))
+    Ok((bytes, identity))
 }
 
 /// 从磁盘加载 `index.json`；若缺失、损坏或版本不兼容则优雅回退为空索引。
@@ -221,12 +430,152 @@ pub(crate) fn load_index_from_disk(root_dir: &Path) -> (SessionIndex, IndexLoadS
     (index, state)
 }
 
+fn refresh_cached_snapshot(root_dir: &Path, cache: &mut IndexCache) -> Option<IndexLoadState> {
+    let path = root_dir.join(INDEX_FILE_NAME);
+    let snap_meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            cache.clear();
+            return Some(IndexLoadState::Missing);
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to stat session index; rebuilding index"
+            );
+            cache.clear();
+            return Some(IndexLoadState::Corrupted);
+        }
+    };
+
+    let disk_id = FileIdentity::from_metadata(&snap_meta);
+    if cache.snapshot.as_ref().is_some_and(|s| s.id == disk_id) {
+        return None;
+    }
+
+    match read_snapshot_with_identity(&path) {
+        Ok((bytes, actual_id)) => match serde_json::from_slice::<SessionIndex>(&bytes) {
+            Ok(index) if index.version == INDEX_SCHEMA_VERSION => {
+                cache.snapshot = Some(CachedSnapshot {
+                    id: actual_id,
+                    table: Arc::new(CachedTable::from_entries(index.entries)),
+                });
+                cache.delta = None;
+                None
+            }
+            Ok(index) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    version = index.version,
+                    expected = INDEX_SCHEMA_VERSION,
+                    "session index version mismatch; rebuilding index"
+                );
+                cache.clear();
+                Some(IndexLoadState::Corrupted)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "corrupted session index; rebuilding index"
+                );
+                cache.clear();
+                Some(IndexLoadState::Corrupted)
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            cache.clear();
+            Some(IndexLoadState::Missing)
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to read session index; rebuilding index"
+            );
+            cache.clear();
+            Some(IndexLoadState::Corrupted)
+        }
+    }
+}
+
+fn refresh_cached_delta(
+    root_dir: &Path,
+    snap_table: &CachedTable,
+    snap_stamp: FileStamp,
+    cache: &mut IndexCache,
+) -> (Option<Arc<CachedTable>>, usize) {
+    if snap_stamp.size < delta::MIN_SNAPSHOT_BYTES {
+        cache.delta = None;
+        return (None, 0);
+    }
+    let delta_path = root_dir.join(delta::FILE_NAME);
+    let Ok(dm) = std::fs::metadata(&delta_path) else {
+        cache.delta = None;
+        return (None, 0);
+    };
+    if dm.len() > delta::MAX_BYTES as u64 {
+        cache.delta = None;
+        return (None, 0);
+    }
+    let delta_id = FileIdentity::from_metadata(&dm);
+    let cache_hit = cache
+        .delta
+        .as_ref()
+        .is_some_and(|cd| cd.id == delta_id && cd.snapshot_stamp == snap_stamp);
+    if !cache_hit {
+        if let Some((delta_index, actual_delta_id)) =
+            delta::read_with_identity(root_dir, snap_stamp)
+        {
+            let extra = delta_index
+                .entries
+                .keys()
+                .filter(|k| !snap_table.contains_key(k))
+                .count();
+            cache.delta = Some(CachedDelta {
+                id: actual_delta_id,
+                snapshot_stamp: snap_stamp,
+                table: Arc::new(CachedTable::from_entries(delta_index.entries)),
+                extra_keys: extra,
+            });
+        } else {
+            cache.delta = None;
+        }
+    }
+    cache
+        .delta
+        .as_ref()
+        .map_or((None, 0), |cd| (Some(Arc::clone(&cd.table)), cd.extra_keys))
+}
+
+/// 带进程内缓存校验地加载 `index.json` 与 `index.delta.json`。
+/// 仅当磁盘文件身份发生变化时才读取并反序列化对应文件；增量变更无需重读主快照。
+pub(crate) fn load_cached_index(root_dir: &Path, cache: &mut IndexCache) -> LoadedIndex {
+    if let Some(state) = refresh_cached_snapshot(root_dir, cache) {
+        return LoadedIndex::Uncached(SessionIndex::default(), state);
+    }
+    let Some(snap) = &cache.snapshot else {
+        return LoadedIndex::Uncached(SessionIndex::default(), IndexLoadState::Missing);
+    };
+    let snap_table = Arc::clone(&snap.table);
+    let snap_stamp = snap.id.stamp;
+    let (delta_table, extra_keys) = refresh_cached_delta(root_dir, &snap_table, snap_stamp, cache);
+
+    let total_keys = snap_table.len().saturating_add(extra_keys);
+    LoadedIndex::Cached(IndexView {
+        snapshot: snap_table,
+        delta: delta_table,
+        total_keys,
+    })
+}
+
 fn load_snapshot(root_dir: &Path) -> (SessionIndex, IndexLoadState, Option<FileStamp>) {
     let path = root_dir.join(INDEX_FILE_NAME);
-    match read_snapshot(&path) {
-        Ok((bytes, stamp)) => match serde_json::from_slice::<SessionIndex>(&bytes) {
+    match read_snapshot_with_identity(&path) {
+        Ok((bytes, identity)) => match serde_json::from_slice::<SessionIndex>(&bytes) {
             Ok(index) if index.version == INDEX_SCHEMA_VERSION => {
-                (index, IndexLoadState::Valid, Some(stamp))
+                (index, IndexLoadState::Valid, Some(identity.stamp))
             }
             Ok(index) => {
                 tracing::warn!(
@@ -374,18 +723,196 @@ pub(crate) fn persist_scanned_index(
     })
 }
 
+/// 从 [`SessionEntry`] 提取出的轻量索引增量载荷，避免在非媒体小事件路径上整条克隆 `SessionEntry`。
+#[derive(Debug)]
+pub(crate) struct IndexEntryUpdate {
+    id: EntryId,
+    parent_id: Option<EntryId>,
+    timestamp_ms: i64,
+    is_end_turn: bool,
+    kind: IndexEntryKind,
+}
+
+#[derive(Debug)]
+enum IndexEntryKind {
+    SessionCreated {
+        initial: Option<Box<(SessionMeta, Option<EntryId>)>>,
+    },
+    BranchSwitched,
+    ModelChanged {
+        previous: String,
+        current: String,
+        provider: Option<String>,
+    },
+    ModelAndPolicyChanged {
+        previous: String,
+        current: String,
+        provider: Option<String>,
+        current_mode: PolicyMode,
+    },
+    PolicyModeChanged {
+        current: PolicyMode,
+    },
+    ThinkingChanged {
+        effort: Option<ReasoningEffort>,
+    },
+    SessionRenamed {
+        title: String,
+    },
+    UserMessage {
+        preview: Option<String>,
+    },
+    Other,
+}
+
+impl IndexEntryUpdate {
+    pub(crate) fn from_entry(session_id: SessionId, entry: &SessionEntry) -> Self {
+        let is_end_turn = matches!(
+            entry.payload,
+            EntryPayload::AssistantMessage {
+                stop_reason: StopReason::EndTurn,
+                ..
+            }
+        );
+        let kind = match &entry.payload {
+            EntryPayload::SessionCreated { .. } => IndexEntryKind::SessionCreated {
+                initial: build_session_meta_with_head(session_id, std::slice::from_ref(entry))
+                    .map(Box::new),
+            },
+            EntryPayload::BranchSwitched { .. } => IndexEntryKind::BranchSwitched,
+            EntryPayload::ModelChanged {
+                previous,
+                current,
+                provider,
+            } => IndexEntryKind::ModelChanged {
+                previous: previous.clone(),
+                current: current.clone(),
+                provider: provider.clone(),
+            },
+            EntryPayload::ModelAndPolicyChanged {
+                previous,
+                current,
+                provider,
+                current_mode,
+                ..
+            } => IndexEntryKind::ModelAndPolicyChanged {
+                previous: previous.clone(),
+                current: current.clone(),
+                provider: provider.clone(),
+                current_mode: *current_mode,
+            },
+            EntryPayload::PolicyModeChanged { current, .. } => {
+                IndexEntryKind::PolicyModeChanged { current: *current }
+            }
+            EntryPayload::ThinkingChanged { thinking } => IndexEntryKind::ThinkingChanged {
+                effort: if thinking.is_enabled() {
+                    thinking.effort
+                } else {
+                    None
+                },
+            },
+            EntryPayload::SessionRenamed { title } => IndexEntryKind::SessionRenamed {
+                title: title.clone(),
+            },
+            EntryPayload::UserMessage { content } => IndexEntryKind::UserMessage {
+                preview: extract_title_from_blocks(content),
+            },
+            _ => IndexEntryKind::Other,
+        };
+        Self {
+            id: entry.id,
+            parent_id: entry.parent_id,
+            timestamp_ms: entry.timestamp_ms,
+            is_end_turn,
+            kind,
+        }
+    }
+
+    fn initial_indexed(
+        self,
+        session_id: SessionId,
+        new_stamp: FileStamp,
+    ) -> Option<IndexedSession> {
+        let (meta, head) = match self.kind {
+            IndexEntryKind::SessionCreated { initial } => *initial?,
+            IndexEntryKind::BranchSwitched => return None,
+            other => {
+                let mut meta = SessionMeta {
+                    id: session_id,
+                    title: None,
+                    model: String::new(),
+                    provider: None,
+                    workspace_root: None,
+                    policy_mode: None,
+                    thinking_effort: None,
+                    created_at_ms: self.timestamp_ms,
+                    updated_at_ms: self.timestamp_ms,
+                    entry_count: 1,
+                };
+                match other {
+                    IndexEntryKind::ModelChanged {
+                        previous,
+                        current,
+                        provider,
+                    } => {
+                        if provider.is_some() {
+                            meta.provider = provider;
+                        } else if current != previous {
+                            meta.provider = None;
+                        }
+                        meta.model = current;
+                    }
+                    IndexEntryKind::ModelAndPolicyChanged {
+                        previous,
+                        current,
+                        provider,
+                        current_mode,
+                    } => {
+                        meta.policy_mode = Some(current_mode);
+                        if provider.is_some() {
+                            meta.provider = provider;
+                        } else if current != previous {
+                            meta.provider = None;
+                        }
+                        meta.model = current;
+                    }
+                    IndexEntryKind::PolicyModeChanged { current } => {
+                        meta.policy_mode = Some(current);
+                    }
+                    IndexEntryKind::ThinkingChanged { effort } => {
+                        meta.thinking_effort = effort;
+                    }
+                    IndexEntryKind::SessionRenamed { title } => {
+                        meta.title = Some(title);
+                    }
+                    IndexEntryKind::UserMessage { preview } => {
+                        meta.title = preview;
+                    }
+                    IndexEntryKind::Other
+                    | IndexEntryKind::SessionCreated { .. }
+                    | IndexEntryKind::BranchSwitched => {}
+                }
+                (meta, Some(self.id))
+            }
+        };
+        Some(IndexedSession::new(new_stamp, head, meta))
+    }
+}
+
 /// 仅暂存摘要，每个会话最多一条。进程退出后文件指纹不符会触发单文件回放。
 #[derive(Debug, Default)]
 pub(crate) struct IndexBatch {
-    pending: BTreeMap<String, IndexedSession>,
-    // 仅保留一个已成功发布的基线，不参与下次刷盘合并。
-    published: Option<(String, IndexedSession)>,
+    pending: HashMap<String, IndexedSession>,
+    // 保留最近成功发布的活跃会话基线（有界容量），多会话交替写入时不回读完整 index.json。
+    published: HashMap<String, IndexedSession>,
     writes: usize,
 }
 
 impl IndexBatch {
     const LIMIT: usize = 32;
+    const PUBLISHED_CAP: usize = 32;
 
+    #[cfg(test)]
     pub(crate) fn record(
         &mut self,
         root_dir: &Path,
@@ -395,15 +922,30 @@ impl IndexBatch {
         new_stamp: FileStamp,
         repaired: bool,
     ) -> std::io::Result<()> {
+        let update = IndexEntryUpdate::from_entry(session_id, entry);
+        self.record_update(
+            root_dir, session_id, update, prev_stamp, new_stamp, repaired,
+        )
+    }
+
+    pub(crate) fn record_update(
+        &mut self,
+        root_dir: &Path,
+        session_id: SessionId,
+        update: IndexEntryUpdate,
+        prev_stamp: Option<FileStamp>,
+        new_stamp: FileStamp,
+        repaired: bool,
+    ) -> std::io::Result<()> {
         let key = session_file_key(&session_id);
         let previous = self.take_baseline(&key);
-        if repaired || matches!(entry.payload, EntryPayload::BranchSwitched { .. }) {
+        if repaired || matches!(update.kind, IndexEntryKind::BranchSwitched) {
             // 修复可能使文件缩短，分叉则需要从活跃路径重新推导元数据。
             return invalidate(root_dir, &key);
         }
+        let end_turn = update.is_end_turn;
         let updated = if prev_stamp.is_none() {
-            build_session_meta_with_head(session_id, std::slice::from_ref(entry))
-                .map(|(meta, head)| IndexedSession::new(new_stamp, head, meta))
+            update.initial_indexed(session_id, new_stamp)
         } else {
             // 不保留旧快照中的其他会话，避免覆盖并发进程的更新；若本地暂存基线已被其他进程推进，再尝试读取磁盘最新基线。
             let previous = previous
@@ -418,19 +960,12 @@ impl IndexBatch {
                         .remove(&key)
                         .filter(|old| Some(old.stamp()) == prev_stamp)
                 });
-            previous.and_then(|old| apply_incremental_append(old, entry, new_stamp))
+            previous.and_then(|old| apply_incremental_update(old, update, new_stamp))
         };
         if let Some(updated) = updated {
             self.pending.insert(key, updated);
             self.writes += 1;
             // CLI 列表往往由另一实例读取，正常回复结束时就发布摘要。
-            let end_turn = matches!(
-                entry.payload,
-                EntryPayload::AssistantMessage {
-                    stop_reason: medal_protocol::StopReason::EndTurn,
-                    ..
-                }
-            );
             if prev_stamp.is_none() || end_turn || self.writes >= Self::LIMIT {
                 self.flush(root_dir)?;
             }
@@ -440,10 +975,8 @@ impl IndexBatch {
     }
 
     fn take_baseline(&mut self, key: &str) -> Option<IndexedSession> {
-        let published = self.published.take_if(|(cached, _)| cached == key);
-        self.pending
-            .remove(key)
-            .or_else(|| published.map(|(_, entry)| entry))
+        let published = self.published.remove(key);
+        self.pending.remove(key).or(published)
     }
 
     pub(crate) fn remove(&mut self, root_dir: &Path, session_id: SessionId) -> std::io::Result<()> {
@@ -465,9 +998,17 @@ impl IndexBatch {
                 std::fs::metadata(root_dir.join(key))
                     .is_ok_and(|m| FileStamp::from_metadata(&m) == updated.stamp())
             });
-            if let Some(key) = pending.keys().next_back().cloned() {
+            if !pending.is_empty() {
+                let flushed_keys: Vec<String> = pending.keys().cloned().collect();
                 let mut published = delta::publish(root_dir, pending)?;
-                self.published = published.entries.remove_entry(&key);
+                if self.published.len().saturating_add(flushed_keys.len()) > Self::PUBLISHED_CAP {
+                    self.published.clear();
+                }
+                for key in flushed_keys {
+                    if let Some((k, v)) = published.entries.remove_entry(&key) {
+                        self.published.insert(k, v);
+                    }
+                }
             }
             Ok(())
         })
@@ -485,70 +1026,88 @@ fn invalidate(root_dir: &Path, key: &str) -> std::io::Result<()> {
     })
 }
 
-fn apply_incremental_append(
+fn apply_incremental_update(
     existing: IndexedSession,
-    entry: &SessionEntry,
+    update: IndexEntryUpdate,
     new_stamp: FileStamp,
 ) -> Option<IndexedSession> {
     if existing.invalid {
         return None;
     }
     if matches!(
-        entry.payload,
-        EntryPayload::BranchSwitched { .. } | EntryPayload::SessionCreated { .. }
+        update.kind,
+        IndexEntryKind::BranchSwitched | IndexEntryKind::SessionCreated { .. }
     ) {
         return None;
     }
-    if existing.head_entry_id.is_none() || entry.parent_id != existing.head_entry_id {
+    if existing.head_entry_id.is_none() || update.parent_id != existing.head_entry_id {
         return None;
     }
 
     let mut meta = existing.meta?;
-    meta.updated_at_ms = entry.timestamp_ms;
+    meta.updated_at_ms = update.timestamp_ms;
     meta.entry_count = meta.entry_count.saturating_add(1);
 
-    match &entry.payload {
-        EntryPayload::ModelChanged {
+    match update.kind {
+        IndexEntryKind::ModelChanged {
             previous,
             current,
             provider,
-        }
-        | EntryPayload::ModelAndPolicyChanged {
-            previous,
-            current,
-            provider,
-            ..
         } => {
-            if let EntryPayload::ModelAndPolicyChanged { current_mode, .. } = &entry.payload {
-                meta.policy_mode = Some(*current_mode);
-            }
-            meta.model.clone_from(current);
             if provider.is_some() {
-                meta.provider.clone_from(provider);
+                meta.provider = provider;
             } else if current != previous {
                 meta.provider = None;
             }
+            meta.model = current;
         }
-        EntryPayload::PolicyModeChanged { current, .. } => {
-            meta.policy_mode = Some(*current);
+        IndexEntryKind::ModelAndPolicyChanged {
+            previous,
+            current,
+            provider,
+            current_mode,
+        } => {
+            meta.policy_mode = Some(current_mode);
+            if provider.is_some() {
+                meta.provider = provider;
+            } else if current != previous {
+                meta.provider = None;
+            }
+            meta.model = current;
         }
-        EntryPayload::ThinkingChanged { thinking } => {
-            meta.thinking_effort = if thinking.is_enabled() {
-                thinking.effort
-            } else {
-                None
-            };
+        IndexEntryKind::PolicyModeChanged { current } => {
+            meta.policy_mode = Some(current);
         }
-        EntryPayload::SessionRenamed { title } => {
-            meta.title = Some(title.clone());
+        IndexEntryKind::ThinkingChanged { effort } => {
+            meta.thinking_effort = effort;
         }
-        EntryPayload::UserMessage { content } if meta.title.is_none() => {
-            meta.title = extract_title_from_blocks(content);
+        IndexEntryKind::SessionRenamed { title } => {
+            meta.title = Some(title);
         }
-        _ => {}
+        IndexEntryKind::UserMessage { preview } if meta.title.is_none() => {
+            meta.title = preview;
+        }
+        IndexEntryKind::UserMessage { .. }
+        | IndexEntryKind::Other
+        | IndexEntryKind::BranchSwitched
+        | IndexEntryKind::SessionCreated { .. } => {}
     }
 
-    Some(IndexedSession::new(new_stamp, Some(entry.id), meta))
+    Some(IndexedSession::new(new_stamp, Some(update.id), meta))
+}
+
+#[cfg(test)]
+fn apply_incremental_append(
+    existing: IndexedSession,
+    entry: &SessionEntry,
+    new_stamp: FileStamp,
+) -> Option<IndexedSession> {
+    let sid = existing.meta.as_ref().map_or_else(SessionId::new, |m| m.id);
+    apply_incremental_update(
+        existing,
+        IndexEntryUpdate::from_entry(sid, entry),
+        new_stamp,
+    )
 }
 
 #[cfg(test)]
@@ -879,9 +1438,174 @@ mod tests {
             .unwrap();
         assert_eq!(batch.pending[&key].meta.as_ref().unwrap().entry_count, 4);
         batch.flush(dir.path()).unwrap();
-        assert!(batch.published.is_some());
+        assert!(!batch.published.is_empty());
         batch.remove(dir.path(), sid).unwrap();
-        assert!(batch.published.is_none());
+        assert!(batch.published.is_empty());
+    }
+
+    #[test]
+    fn published_baseline_retains_multiple_concurrent_sessions() {
+        let dir = tempdir().unwrap();
+        let s1 = SessionId::new();
+        let s2 = SessionId::new();
+        let k1 = session_file_key(&s1);
+        let k2 = session_file_key(&s2);
+        let p1 = dir.path().join(&k1);
+        let p2 = dir.path().join(&k2);
+        let save = |path: &Path, data: &str| {
+            std::fs::write(path, data).unwrap();
+            FileStamp::from_metadata(&std::fs::metadata(path).unwrap())
+        };
+        let make_root = || {
+            SessionEntry::new(
+                None,
+                1,
+                EntryPayload::SessionCreated {
+                    model: "m".into(),
+                    provider: None,
+                    system_prompt: String::new(),
+                    workspace_root: None,
+                    thinking: None,
+                    policy_mode: None,
+                },
+            )
+        };
+        let r1 = make_root();
+        let r2 = make_root();
+        let st1 = save(&p1, "a");
+        let st2 = save(&p2, "b");
+
+        let mut batch = IndexBatch::default();
+        batch.record(dir.path(), s1, &r1, None, st1, false).unwrap();
+        batch.record(dir.path(), s2, &r2, None, st2, false).unwrap();
+        assert!(batch.published.contains_key(&k1));
+        assert!(batch.published.contains_key(&k2));
+
+        // Remove sidecars so only in-memory published baselines can satisfy the next appends.
+        let _ = std::fs::remove_file(dir.path().join(INDEX_FILE_NAME));
+        let _ = std::fs::remove_file(dir.path().join(delta::FILE_NAME));
+
+        let n1 = SessionEntry::new(
+            Some(r1.id),
+            2,
+            EntryPayload::SessionRenamed { title: "s1".into() },
+        );
+        let n2 = SessionEntry::new(
+            Some(r2.id),
+            3,
+            EntryPayload::SessionRenamed { title: "s2".into() },
+        );
+        batch
+            .record(dir.path(), s1, &n1, Some(st1), save(&p1, "aa"), false)
+            .unwrap();
+        batch
+            .record(dir.path(), s2, &n2, Some(st2), save(&p2, "bb"), false)
+            .unwrap();
+        assert_eq!(batch.pending[&k1].meta.as_ref().unwrap().entry_count, 2);
+        assert_eq!(batch.pending[&k2].meta.as_ref().unwrap().entry_count, 2);
+    }
+
+    #[test]
+    fn index_cache_validates_snapshot_and_delta_independently() {
+        let dir = tempdir().unwrap();
+        let s1 = SessionId::new();
+        let s2 = SessionId::new();
+        let k1 = session_file_key(&s1);
+        let k2 = session_file_key(&s2);
+        let root1 = SessionEntry::new(
+            None,
+            100,
+            EntryPayload::SessionCreated {
+                model: "m1".into(),
+                provider: None,
+                system_prompt: String::new(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        let root2 = SessionEntry::new(
+            None,
+            200,
+            EntryPayload::SessionCreated {
+                model: "m2".into(),
+                provider: None,
+                system_prompt: String::new(),
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+            },
+        );
+        let (m1, h1) = build_session_meta_with_head(s1, std::slice::from_ref(&root1)).unwrap();
+        let (m2, h2) = build_session_meta_with_head(s2, std::slice::from_ref(&root2)).unwrap();
+        let st1 = FileStamp {
+            mtime_secs: 10,
+            mtime_nanos: 1,
+            size: 100,
+        };
+        let st2 = FileStamp {
+            mtime_secs: 20,
+            mtime_nanos: 2,
+            size: 200,
+        };
+
+        let mut snap = SessionIndex::default();
+        snap.entries
+            .insert(k1.clone(), IndexedSession::new(st1, h1, m1));
+        let mut bytes = serde_json::to_vec(&snap).unwrap();
+        // Pad >= 256 KiB so delta overlay path is active.
+        bytes.resize(usize::try_from(delta::MIN_SNAPSHOT_BYTES).unwrap(), b' ');
+        std::fs::write(dir.path().join(INDEX_FILE_NAME), &bytes).unwrap();
+
+        let mut cache = IndexCache::default();
+        let LoadedIndex::Cached(view1) = load_cached_index(dir.path(), &mut cache) else {
+            panic!("expected cached index");
+        };
+        assert_eq!(view1.total_keys(), 1);
+        let snap_ptr = Arc::as_ptr(&view1.snapshot);
+
+        // Publish a delta for s2 without touching index.json: snapshot Arc must be reused.
+        let mut delta_updates = HashMap::new();
+        delta_updates.insert(k2.clone(), IndexedSession::new(st2, h2, m2));
+        delta::publish(dir.path(), delta_updates).unwrap();
+
+        let LoadedIndex::Cached(view2) = load_cached_index(dir.path(), &mut cache) else {
+            panic!("expected cached index with delta");
+        };
+        assert_eq!(
+            Arc::as_ptr(&view2.snapshot),
+            snap_ptr,
+            "delta update must reuse cached snapshot without re-parsing index.json"
+        );
+        assert_eq!(view2.total_keys(), 2);
+        assert!(view2.lookup_slot(&k1).is_some());
+        assert!(view2.lookup_slot(&k2).is_some());
+
+        // Corrupting index.json invalidates cache immediately.
+        std::fs::write(dir.path().join(INDEX_FILE_NAME), b"{corrupt").unwrap();
+        assert!(matches!(
+            load_cached_index(dir.path(), &mut cache),
+            LoadedIndex::Uncached(_, IndexLoadState::Corrupted)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_stamp_from_unix_stat_matches_std_metadata() {
+        use rustix::fs::{AtFlags, Mode, OFlags, open, statat};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sample.jsonl");
+        std::fs::write(&path, b"hello\n").unwrap();
+        let std_stamp = FileStamp::from_metadata(&std::fs::metadata(&path).unwrap());
+        let dir_fd = open(
+            dir.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let st = statat(&dir_fd, "sample.jsonl", AtFlags::empty()).unwrap();
+        assert_eq!(FileStamp::from_unix_stat(&st), std_stamp);
     }
 
     #[test]

@@ -6,12 +6,15 @@
 //! - 上下文压缩不是删除历史，而是追加一条 [`EntryPayload::CompactionCheckpoint`]；
 //! - 会话分叉（Fork）只需把后续节点的 `parent_id` 指向任意历史 [`EntryId`]。
 
+use std::fmt;
+
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::PROTOCOL_SCHEMA_VERSION;
 use crate::id::{EntryId, SessionId, ToolCallId, TurnId};
-use crate::message::{ContentBlock, StopReason, TokenUsage};
-use crate::policy::{ApprovalDecision, PolicyMode};
+use crate::message::{ContentBlock, StopReason, TokenUsage, tagged};
+use crate::policy::{ApprovalDecision, PolicyMode, ReviewAudit};
 use crate::thinking::{ReasoningEffort, ThinkingConfig};
 
 /// 结构化任务项的执行状态（用于 `todo_write` 与会话进度跟踪）。
@@ -70,7 +73,7 @@ impl SessionEntry {
 
 /// 持久化到会话日志中的全部事件载荷枚举。
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EntryPayload {
     /// 会话初始化根节点，固化默认模型、Provider、基础系统提示词、初始思考/策略模式与工作区路径。
@@ -215,6 +218,758 @@ pub enum EntryPayload {
         /// 备注文本。
         note: String,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EntryPayloadTag {
+    SessionCreated,
+    UserMessage,
+    AssistantMessage,
+    ToolResults,
+    TodoListUpdated,
+    ApprovalRecorded,
+    CompactionCheckpoint,
+    ToolResultsPruned,
+    ThinkingChanged,
+    BranchSwitched,
+    PolicyModeChanged,
+    SessionRenamed,
+    ModelChanged,
+    ModelAndPolicyChanged,
+    SystemNote,
+}
+
+impl EntryPayload {
+    fn de_session_created<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            Model,
+            Provider,
+            SystemPrompt,
+            WorkspaceRoot,
+            Thinking,
+            PolicyMode,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut model: Option<String> = None;
+        let mut provider: Option<Option<String>> = None;
+        let mut system_prompt: Option<String> = None;
+        let mut workspace_root: Option<Option<String>> = None;
+        let mut thinking: Option<Option<ThinkingConfig>> = None;
+        let mut policy_mode: Option<Option<PolicyMode>> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::Model => {
+                    if model.is_some() {
+                        return Err(de::Error::duplicate_field("model"));
+                    }
+                    model = Some(map.next_value()?);
+                }
+                Field::Provider => {
+                    if provider.is_some() {
+                        return Err(de::Error::duplicate_field("provider"));
+                    }
+                    provider = Some(map.next_value()?);
+                }
+                Field::SystemPrompt => {
+                    if system_prompt.is_some() {
+                        return Err(de::Error::duplicate_field("system_prompt"));
+                    }
+                    system_prompt = Some(map.next_value()?);
+                }
+                Field::WorkspaceRoot => {
+                    if workspace_root.is_some() {
+                        return Err(de::Error::duplicate_field("workspace_root"));
+                    }
+                    workspace_root = Some(map.next_value()?);
+                }
+                Field::Thinking => {
+                    if thinking.is_some() {
+                        return Err(de::Error::duplicate_field("thinking"));
+                    }
+                    thinking = Some(map.next_value()?);
+                }
+                Field::PolicyMode => {
+                    if policy_mode.is_some() {
+                        return Err(de::Error::duplicate_field("policy_mode"));
+                    }
+                    policy_mode = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::SessionCreated {
+            model: model.ok_or_else(|| de::Error::missing_field("model"))?,
+            provider: provider.flatten(),
+            system_prompt: system_prompt
+                .ok_or_else(|| de::Error::missing_field("system_prompt"))?,
+            workspace_root: workspace_root.flatten(),
+            thinking: thinking.flatten(),
+            policy_mode: policy_mode.flatten(),
+        })
+    }
+
+    fn de_user_message<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            Content,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut content: Option<Vec<ContentBlock>> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::Content => {
+                    if content.is_some() {
+                        return Err(de::Error::duplicate_field("content"));
+                    }
+                    content = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::UserMessage {
+            content: content.ok_or_else(|| de::Error::missing_field("content"))?,
+        })
+    }
+
+    fn de_assistant_message<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            TurnId,
+            Content,
+            Usage,
+            StopReason,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut turn_id: Option<TurnId> = None;
+        let mut content: Option<Vec<ContentBlock>> = None;
+        let mut usage: Option<TokenUsage> = None;
+        let mut stop_reason: Option<StopReason> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::TurnId => {
+                    if turn_id.is_some() {
+                        return Err(de::Error::duplicate_field("turn_id"));
+                    }
+                    turn_id = Some(map.next_value()?);
+                }
+                Field::Content => {
+                    if content.is_some() {
+                        return Err(de::Error::duplicate_field("content"));
+                    }
+                    content = Some(map.next_value()?);
+                }
+                Field::Usage => {
+                    if usage.is_some() {
+                        return Err(de::Error::duplicate_field("usage"));
+                    }
+                    usage = Some(map.next_value()?);
+                }
+                Field::StopReason => {
+                    if stop_reason.is_some() {
+                        return Err(de::Error::duplicate_field("stop_reason"));
+                    }
+                    stop_reason = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::AssistantMessage {
+            turn_id: turn_id.ok_or_else(|| de::Error::missing_field("turn_id"))?,
+            content: content.ok_or_else(|| de::Error::missing_field("content"))?,
+            usage: usage.ok_or_else(|| de::Error::missing_field("usage"))?,
+            stop_reason: stop_reason.ok_or_else(|| de::Error::missing_field("stop_reason"))?,
+        })
+    }
+
+    fn de_tool_results<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            TurnId,
+            Results,
+            DelegatedUsage,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut turn_id: Option<TurnId> = None;
+        let mut results: Option<Vec<ContentBlock>> = None;
+        let mut delegated_usage: Option<TokenUsage> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::TurnId => {
+                    if turn_id.is_some() {
+                        return Err(de::Error::duplicate_field("turn_id"));
+                    }
+                    turn_id = Some(map.next_value()?);
+                }
+                Field::Results => {
+                    if results.is_some() {
+                        return Err(de::Error::duplicate_field("results"));
+                    }
+                    results = Some(map.next_value()?);
+                }
+                Field::DelegatedUsage => {
+                    if delegated_usage.is_some() {
+                        return Err(de::Error::duplicate_field("delegated_usage"));
+                    }
+                    delegated_usage = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::ToolResults {
+            turn_id: turn_id.ok_or_else(|| de::Error::missing_field("turn_id"))?,
+            results: results.ok_or_else(|| de::Error::missing_field("results"))?,
+            delegated_usage: delegated_usage.unwrap_or_default(),
+        })
+    }
+
+    fn de_todo_list_updated<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            Items,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut items: Option<Vec<TodoItem>> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::Items => {
+                    if items.is_some() {
+                        return Err(de::Error::duplicate_field("items"));
+                    }
+                    items = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::TodoListUpdated {
+            items: items.ok_or_else(|| de::Error::missing_field("items"))?,
+        })
+    }
+
+    fn de_approval_recorded<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            TurnId,
+            CallId,
+            ToolName,
+            Decision,
+            Review,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut turn_id: Option<TurnId> = None;
+        let mut call_id: Option<ToolCallId> = None;
+        let mut tool_name: Option<String> = None;
+        let mut decision: Option<ApprovalDecision> = None;
+        let mut review: Option<Option<Box<ReviewAudit>>> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::TurnId => {
+                    if turn_id.is_some() {
+                        return Err(de::Error::duplicate_field("turn_id"));
+                    }
+                    turn_id = Some(map.next_value()?);
+                }
+                Field::CallId => {
+                    if call_id.is_some() {
+                        return Err(de::Error::duplicate_field("call_id"));
+                    }
+                    call_id = Some(map.next_value()?);
+                }
+                Field::ToolName => {
+                    if tool_name.is_some() {
+                        return Err(de::Error::duplicate_field("tool_name"));
+                    }
+                    tool_name = Some(map.next_value()?);
+                }
+                Field::Decision => {
+                    if decision.is_some() {
+                        return Err(de::Error::duplicate_field("decision"));
+                    }
+                    decision = Some(map.next_value()?);
+                }
+                Field::Review => {
+                    if review.is_some() {
+                        return Err(de::Error::duplicate_field("review"));
+                    }
+                    review = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::ApprovalRecorded {
+            turn_id: turn_id.ok_or_else(|| de::Error::missing_field("turn_id"))?,
+            call_id: call_id.ok_or_else(|| de::Error::missing_field("call_id"))?,
+            tool_name: tool_name.ok_or_else(|| de::Error::missing_field("tool_name"))?,
+            decision: decision.ok_or_else(|| de::Error::missing_field("decision"))?,
+            review: review.flatten(),
+        })
+    }
+
+    fn de_compaction_checkpoint<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            Summary,
+            CoversUpTo,
+            OriginalEntryCount,
+            EstimatedTokens,
+            Usage,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut summary: Option<String> = None;
+        let mut covers_up_to: Option<EntryId> = None;
+        let mut original_entry_count: Option<usize> = None;
+        let mut estimated_tokens: Option<u64> = None;
+        let mut usage: Option<TokenUsage> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::Summary => {
+                    if summary.is_some() {
+                        return Err(de::Error::duplicate_field("summary"));
+                    }
+                    summary = Some(map.next_value()?);
+                }
+                Field::CoversUpTo => {
+                    if covers_up_to.is_some() {
+                        return Err(de::Error::duplicate_field("covers_up_to"));
+                    }
+                    covers_up_to = Some(map.next_value()?);
+                }
+                Field::OriginalEntryCount => {
+                    if original_entry_count.is_some() {
+                        return Err(de::Error::duplicate_field("original_entry_count"));
+                    }
+                    original_entry_count = Some(map.next_value()?);
+                }
+                Field::EstimatedTokens => {
+                    if estimated_tokens.is_some() {
+                        return Err(de::Error::duplicate_field("estimated_tokens"));
+                    }
+                    estimated_tokens = Some(map.next_value()?);
+                }
+                Field::Usage => {
+                    if usage.is_some() {
+                        return Err(de::Error::duplicate_field("usage"));
+                    }
+                    usage = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::CompactionCheckpoint {
+            summary: summary.ok_or_else(|| de::Error::missing_field("summary"))?,
+            covers_up_to: covers_up_to.ok_or_else(|| de::Error::missing_field("covers_up_to"))?,
+            original_entry_count: original_entry_count
+                .ok_or_else(|| de::Error::missing_field("original_entry_count"))?,
+            estimated_tokens: estimated_tokens
+                .ok_or_else(|| de::Error::missing_field("estimated_tokens"))?,
+            usage: usage.unwrap_or_default(),
+        })
+    }
+
+    fn de_tool_results_pruned<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            CoversUpTo,
+            PrunedCount,
+            SavedBytes,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut covers_up_to: Option<EntryId> = None;
+        let mut pruned_count: Option<usize> = None;
+        let mut saved_bytes: Option<usize> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::CoversUpTo => {
+                    if covers_up_to.is_some() {
+                        return Err(de::Error::duplicate_field("covers_up_to"));
+                    }
+                    covers_up_to = Some(map.next_value()?);
+                }
+                Field::PrunedCount => {
+                    if pruned_count.is_some() {
+                        return Err(de::Error::duplicate_field("pruned_count"));
+                    }
+                    pruned_count = Some(map.next_value()?);
+                }
+                Field::SavedBytes => {
+                    if saved_bytes.is_some() {
+                        return Err(de::Error::duplicate_field("saved_bytes"));
+                    }
+                    saved_bytes = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::ToolResultsPruned {
+            covers_up_to: covers_up_to.ok_or_else(|| de::Error::missing_field("covers_up_to"))?,
+            pruned_count: pruned_count.ok_or_else(|| de::Error::missing_field("pruned_count"))?,
+            saved_bytes: saved_bytes.ok_or_else(|| de::Error::missing_field("saved_bytes"))?,
+        })
+    }
+
+    fn de_thinking_changed<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            Thinking,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut thinking: Option<ThinkingConfig> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::Thinking => {
+                    if thinking.is_some() {
+                        return Err(de::Error::duplicate_field("thinking"));
+                    }
+                    thinking = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::ThinkingChanged {
+            thinking: thinking.ok_or_else(|| de::Error::missing_field("thinking"))?,
+        })
+    }
+
+    fn de_branch_switched<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            TargetEntryId,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut target_entry_id: Option<EntryId> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::TargetEntryId => {
+                    if target_entry_id.is_some() {
+                        return Err(de::Error::duplicate_field("target_entry_id"));
+                    }
+                    target_entry_id = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::BranchSwitched {
+            target_entry_id: target_entry_id
+                .ok_or_else(|| de::Error::missing_field("target_entry_id"))?,
+        })
+    }
+
+    fn de_policy_mode_changed<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            Previous,
+            Current,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut previous: Option<PolicyMode> = None;
+        let mut current: Option<PolicyMode> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::Previous => {
+                    if previous.is_some() {
+                        return Err(de::Error::duplicate_field("previous"));
+                    }
+                    previous = Some(map.next_value()?);
+                }
+                Field::Current => {
+                    if current.is_some() {
+                        return Err(de::Error::duplicate_field("current"));
+                    }
+                    current = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::PolicyModeChanged {
+            previous: previous.ok_or_else(|| de::Error::missing_field("previous"))?,
+            current: current.ok_or_else(|| de::Error::missing_field("current"))?,
+        })
+    }
+
+    fn de_session_renamed<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            Title,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut title: Option<String> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::Title => {
+                    if title.is_some() {
+                        return Err(de::Error::duplicate_field("title"));
+                    }
+                    title = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::SessionRenamed {
+            title: title.ok_or_else(|| de::Error::missing_field("title"))?,
+        })
+    }
+
+    fn de_model_changed<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            Previous,
+            Current,
+            Provider,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut previous: Option<String> = None;
+        let mut current: Option<String> = None;
+        let mut provider: Option<Option<String>> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::Previous => {
+                    if previous.is_some() {
+                        return Err(de::Error::duplicate_field("previous"));
+                    }
+                    previous = Some(map.next_value()?);
+                }
+                Field::Current => {
+                    if current.is_some() {
+                        return Err(de::Error::duplicate_field("current"));
+                    }
+                    current = Some(map.next_value()?);
+                }
+                Field::Provider => {
+                    if provider.is_some() {
+                        return Err(de::Error::duplicate_field("provider"));
+                    }
+                    provider = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::ModelChanged {
+            previous: previous.ok_or_else(|| de::Error::missing_field("previous"))?,
+            current: current.ok_or_else(|| de::Error::missing_field("current"))?,
+            provider: provider.flatten(),
+        })
+    }
+
+    fn de_model_and_policy_changed<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            Previous,
+            Current,
+            Provider,
+            PreviousMode,
+            CurrentMode,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut previous: Option<String> = None;
+        let mut current: Option<String> = None;
+        let mut provider: Option<Option<String>> = None;
+        let mut previous_mode: Option<PolicyMode> = None;
+        let mut current_mode: Option<PolicyMode> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::Previous => {
+                    if previous.is_some() {
+                        return Err(de::Error::duplicate_field("previous"));
+                    }
+                    previous = Some(map.next_value()?);
+                }
+                Field::Current => {
+                    if current.is_some() {
+                        return Err(de::Error::duplicate_field("current"));
+                    }
+                    current = Some(map.next_value()?);
+                }
+                Field::Provider => {
+                    if provider.is_some() {
+                        return Err(de::Error::duplicate_field("provider"));
+                    }
+                    provider = Some(map.next_value()?);
+                }
+                Field::PreviousMode => {
+                    if previous_mode.is_some() {
+                        return Err(de::Error::duplicate_field("previous_mode"));
+                    }
+                    previous_mode = Some(map.next_value()?);
+                }
+                Field::CurrentMode => {
+                    if current_mode.is_some() {
+                        return Err(de::Error::duplicate_field("current_mode"));
+                    }
+                    current_mode = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::ModelAndPolicyChanged {
+            previous: previous.ok_or_else(|| de::Error::missing_field("previous"))?,
+            current: current.ok_or_else(|| de::Error::missing_field("current"))?,
+            provider: provider.flatten(),
+            previous_mode: previous_mode
+                .ok_or_else(|| de::Error::missing_field("previous_mode"))?,
+            current_mode: current_mode.ok_or_else(|| de::Error::missing_field("current_mode"))?,
+        })
+    }
+
+    fn de_system_note<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Self, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Kind,
+            Note,
+            #[serde(other)]
+            Ignore,
+        }
+        let mut note: Option<String> = None;
+        while let Some(field) = map.next_key::<Field>()? {
+            match field {
+                Field::Kind => return Err(de::Error::duplicate_field("kind")),
+                Field::Note => {
+                    if note.is_some() {
+                        return Err(de::Error::duplicate_field("note"));
+                    }
+                    note = Some(map.next_value()?);
+                }
+                Field::Ignore => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Self::SystemNote {
+            note: note.ok_or_else(|| de::Error::missing_field("note"))?,
+        })
+    }
+}
+
+impl<'de> tagged::TaggedVariant<'de> for EntryPayload {
+    type Tag = EntryPayloadTag;
+
+    fn deserialize_variant<A: MapAccess<'de>>(
+        tag: Self::Tag,
+        map: &mut A,
+    ) -> Result<Self, A::Error> {
+        match tag {
+            EntryPayloadTag::SessionCreated => Self::de_session_created(map),
+            EntryPayloadTag::UserMessage => Self::de_user_message(map),
+            EntryPayloadTag::AssistantMessage => Self::de_assistant_message(map),
+            EntryPayloadTag::ToolResults => Self::de_tool_results(map),
+            EntryPayloadTag::TodoListUpdated => Self::de_todo_list_updated(map),
+            EntryPayloadTag::ApprovalRecorded => Self::de_approval_recorded(map),
+            EntryPayloadTag::CompactionCheckpoint => Self::de_compaction_checkpoint(map),
+            EntryPayloadTag::ToolResultsPruned => Self::de_tool_results_pruned(map),
+            EntryPayloadTag::ThinkingChanged => Self::de_thinking_changed(map),
+            EntryPayloadTag::BranchSwitched => Self::de_branch_switched(map),
+            EntryPayloadTag::PolicyModeChanged => Self::de_policy_mode_changed(map),
+            EntryPayloadTag::SessionRenamed => Self::de_session_renamed(map),
+            EntryPayloadTag::ModelChanged => Self::de_model_changed(map),
+            EntryPayloadTag::ModelAndPolicyChanged => Self::de_model_and_policy_changed(map),
+            EntryPayloadTag::SystemNote => Self::de_system_note(map),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EntryPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EntryPayloadVisitor;
+
+        impl<'de> Visitor<'de> for EntryPayloadVisitor {
+            type Value = EntryPayload;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a tagged EntryPayload object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                tagged::deserialize_tagged_map(map, "kind")
+            }
+        }
+
+        deserializer.deserialize_map(EntryPayloadVisitor)
+    }
 }
 
 /// 列出历史会话时返回的轻量摘要元数据。
@@ -473,5 +1228,348 @@ mod tests {
             decoded_legacy_tr.payload,
             EntryPayload::ToolResults { delegated_usage, .. } if delegated_usage.is_empty()
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn entry_payload_all_variants_out_of_order_and_malformed_cases() {
+        use crate::id::ApprovalId;
+        use crate::policy::{ApprovalDecision, ApprovalKind, ReviewAudit, ReviewOutcome};
+
+        let root_id = EntryId::new();
+        let turn_id = TurnId::new();
+        let call_id = ToolCallId::new("call_all").unwrap();
+
+        let all_variants = vec![
+            EntryPayload::SessionCreated {
+                model: "m1".to_owned(),
+                provider: Some("p1".to_owned()),
+                system_prompt: "sys".to_owned(),
+                workspace_root: Some("/ws".to_owned()),
+                thinking: Some(ThinkingConfig::adaptive(ReasoningEffort::High)),
+                policy_mode: Some(PolicyMode::Standard),
+            },
+            EntryPayload::UserMessage {
+                content: vec![ContentBlock::text("hi")],
+            },
+            EntryPayload::AssistantMessage {
+                turn_id,
+                content: vec![ContentBlock::text("hello")],
+                usage: TokenUsage {
+                    input_tokens: 1,
+                    output_tokens: 2,
+                    cache_read_tokens: 3,
+                    cache_write_tokens: 4,
+                },
+                stop_reason: StopReason::EndTurn,
+            },
+            EntryPayload::ToolResults {
+                turn_id,
+                results: vec![ContentBlock::tool_result_text(call_id.clone(), "ok", false)],
+                delegated_usage: TokenUsage::default(),
+            },
+            EntryPayload::TodoListUpdated {
+                items: vec![TodoItem {
+                    id: "1".to_owned(),
+                    content: "ship".to_owned(),
+                    status: TodoStatus::Completed,
+                }],
+            },
+            EntryPayload::ApprovalRecorded {
+                turn_id,
+                call_id,
+                tool_name: "shell_exec".to_owned(),
+                decision: ApprovalDecision::ApproveOnce,
+                review: Some(Box::new(ReviewAudit {
+                    approval_id: ApprovalId::new(),
+                    reviewer: "auto".to_owned(),
+                    kind: ApprovalKind::ToolCall,
+                    outcome: ReviewOutcome::ApproveOnce,
+                    reason: "safe".to_owned(),
+                    latency_ms: 5,
+                    usage: TokenUsage::default(),
+                })),
+            },
+            EntryPayload::CompactionCheckpoint {
+                summary: "sum".to_owned(),
+                covers_up_to: root_id,
+                original_entry_count: 5,
+                estimated_tokens: 100,
+                usage: TokenUsage::default(),
+            },
+            EntryPayload::ToolResultsPruned {
+                covers_up_to: root_id,
+                pruned_count: 2,
+                saved_bytes: 1024,
+            },
+            EntryPayload::ThinkingChanged {
+                thinking: ThinkingConfig::budget(2048),
+            },
+            EntryPayload::BranchSwitched {
+                target_entry_id: root_id,
+            },
+            EntryPayload::PolicyModeChanged {
+                previous: PolicyMode::Standard,
+                current: PolicyMode::Yolo,
+            },
+            EntryPayload::SessionRenamed {
+                title: "t".to_owned(),
+            },
+            EntryPayload::ModelChanged {
+                previous: "a".to_owned(),
+                current: "b".to_owned(),
+                provider: None,
+            },
+            EntryPayload::ModelAndPolicyChanged {
+                previous: "a".to_owned(),
+                current: "b".to_owned(),
+                provider: Some("p".to_owned()),
+                previous_mode: PolicyMode::Standard,
+                current_mode: PolicyMode::AutoEdit,
+            },
+            EntryPayload::SystemNote {
+                note: "debug".to_owned(),
+            },
+        ];
+
+        for payload in all_variants {
+            let entry = SessionEntry::new(Some(root_id), 42, payload.clone());
+            let json = serde_json::to_string(&entry).unwrap();
+            let decoded: SessionEntry = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, entry);
+
+            // Reorder payload JSON keys so "kind" comes last and include an unknown field.
+            let mut val = serde_json::to_value(&payload).unwrap();
+            let obj = val.as_object_mut().unwrap();
+            let kind = obj.remove("kind").unwrap();
+            let mut reordered = serde_json::Map::new();
+            reordered.insert("unknown_extra_field".to_owned(), serde_json::json!([1, 2]));
+            for (k, v) in std::mem::take(obj) {
+                reordered.insert(k, v);
+            }
+            reordered.insert("kind".to_owned(), kind);
+            let raw = serde_json::to_string(&serde_json::Value::Object(reordered)).unwrap();
+            let decoded_reordered: EntryPayload = serde_json::from_str(&raw).unwrap();
+            assert_eq!(decoded_reordered, payload);
+        }
+
+        // Legacy PolicyMode alias + explicit null optionals + malformed cases
+        let legacy_policy: EntryPayload = serde_json::from_str(
+            r#"{"previous":"standard","current":"dangerously_bypass_all","kind":"policy_mode_changed"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_policy,
+            EntryPayload::PolicyModeChanged {
+                previous: PolicyMode::Standard,
+                current: PolicyMode::Yolo,
+            }
+        );
+
+        let null_optionals: EntryPayload = serde_json::from_str(
+            r#"{"kind":"session_created","model":"m","system_prompt":"s","provider":null,"workspace_root":null,"thinking":null,"policy_mode":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            null_optionals,
+            EntryPayload::SessionCreated {
+                provider: None,
+                workspace_root: None,
+                thinking: None,
+                policy_mode: None,
+                ..
+            }
+        ));
+
+        for bad in [
+            "{}",
+            r#"{"title":"missing kind"}"#,
+            r#"{"kind":"future_event_v99"}"#,
+            r#"{"kind":"session_renamed"}"#,
+            r#"{"kind":"session_renamed","title":"a","title":"b"}"#,
+            r#"{"kind":"session_renamed","title":"a","kind":"system_note"}"#,
+            r#"{"title":"a","kind":"session_renamed","kind":"system_note"}"#,
+            r#"{"kind":"tool_results","turn_id":"01900000-0000-7000-8000-000000000001","results":[],"delegated_usage":null}"#,
+            "42",
+        ] {
+            assert!(
+                serde_json::from_str::<EntryPayload>(bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        let eof_err = serde_json::from_str::<SessionEntry>(
+            r#"{"schema_version":1,"id":"01900000-0000-7000-8000-000000000001","timestamp_ms":1,"payload":{"kind":"user_message","content":[{"type":"text","text":"cut"#,
+        )
+        .unwrap_err();
+        assert!(eof_err.is_eof());
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with --release -- --ignored --nocapture"]
+    #[allow(clippy::too_many_lines)]
+    fn bench_mixed_session_entry_deserialize_and_tool_call_id_ser() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        use crate::message::{MediaSource, ToolOutputBlock};
+
+        let mut lines = Vec::with_capacity(4_000);
+        let root = SessionEntry::new(
+            None,
+            1_700_000_000_000,
+            EntryPayload::SessionCreated {
+                model: "claude-sonnet-5-6".to_owned(),
+                provider: Some("anthropic".to_owned()),
+                system_prompt: "You are a coding assistant.\n".repeat(400),
+                workspace_root: Some("/repo/medal".to_owned()),
+                thinking: Some(ThinkingConfig::adaptive(ReasoningEffort::High)),
+                policy_mode: Some(PolicyMode::Standard),
+            },
+        );
+        lines.push(serde_json::to_vec(&root).unwrap());
+        let mut head = root.id;
+        let escaped_code = "fn example(x: &str) -> Result<String, Error> {\n    println!(\"line: {x}\\t\\\\ok\");\n    Ok(x.to_owned())\n}\n".repeat(30);
+
+        for i in 1..1_000_i64 {
+            let turn = TurnId::new();
+            let call_id = ToolCallId::new(format!("toolu_01BENCH_{i:06}")).unwrap();
+            let user = SessionEntry::new(
+                Some(head),
+                1_700_000_000_000 + i * 10,
+                EntryPayload::UserMessage {
+                    content: vec![
+                        ContentBlock::text(format!(
+                            "Inspect module {i} and fix the parser\nwith \"quotes\""
+                        )),
+                        ContentBlock::Image {
+                            media_type: "image/png".to_owned(),
+                            source: MediaSource::BlobRef {
+                                blob_id: "a".repeat(64),
+                                byte_len: 131_072,
+                                path: Some("/tmp/blobs/aa/aaaa.png".to_owned()),
+                            },
+                            detail: Some("high".to_owned()),
+                        },
+                    ],
+                },
+            );
+            let assistant = SessionEntry::new(
+                Some(user.id),
+                1_700_000_000_000 + i * 10 + 1,
+                EntryPayload::AssistantMessage {
+                    turn_id: turn,
+                    content: vec![
+                        ContentBlock::Thinking {
+                            text: "Analyzing call graph and checking edge cases.\n".repeat(8),
+                            signature: Some("sig_opaque_token_1234567890".to_owned()),
+                            redacted: false,
+                        },
+                        ContentBlock::ToolUse {
+                            id: call_id.clone(),
+                            name: "edit_file".to_owned(),
+                            input: serde_json::json!({
+                                "path": format!("crates/medal-store/src/mod_{i}.rs"),
+                                "old_string": "let a = 1;\nlet b = 2;",
+                                "new_string": "let a = 10;\nlet b = 20;",
+                                "options": {"replace_all": false, "verify": true}
+                            }),
+                        },
+                    ],
+                    usage: TokenUsage {
+                        input_tokens: 12_000,
+                        output_tokens: 450,
+                        cache_read_tokens: 80_000,
+                        cache_write_tokens: 1_200,
+                    },
+                    stop_reason: StopReason::ToolUse,
+                },
+            );
+            let tool_res = SessionEntry::new(
+                Some(assistant.id),
+                1_700_000_000_000 + i * 10 + 2,
+                EntryPayload::ToolResults {
+                    turn_id: turn,
+                    results: vec![ContentBlock::ToolResult {
+                        tool_use_id: call_id,
+                        content: vec![
+                            ToolOutputBlock::Text {
+                                text: escaped_code.clone(),
+                            },
+                            ToolOutputBlock::TruncatedNotice {
+                                original_bytes: 65_536,
+                                kept_bytes: 16_384,
+                                spill_path: Some("/tmp/spill/out.txt".to_owned()),
+                            },
+                        ],
+                        is_error: false,
+                    }],
+                    delegated_usage: TokenUsage::default(),
+                },
+            );
+            let todo = SessionEntry::new(
+                Some(tool_res.id),
+                1_700_000_000_000 + i * 10 + 3,
+                EntryPayload::TodoListUpdated {
+                    items: vec![TodoItem {
+                        id: "1".to_owned(),
+                        content: "Optimize parser".to_owned(),
+                        status: TodoStatus::InProgress,
+                    }],
+                },
+            );
+            lines.push(serde_json::to_vec(&user).unwrap());
+            lines.push(serde_json::to_vec(&assistant).unwrap());
+            lines.push(serde_json::to_vec(&tool_res).unwrap());
+            lines.push(serde_json::to_vec(&todo).unwrap());
+            head = todo.id;
+        }
+
+        let total_bytes: usize = lines.iter().map(Vec::len).sum();
+        let mut times = Vec::new();
+        for run in 0..16 {
+            let start = Instant::now();
+            let mut decoded = Vec::with_capacity(lines.len());
+            for line in &lines {
+                decoded.push(serde_json::from_slice::<SessionEntry>(line).unwrap());
+            }
+            let elapsed = start.elapsed();
+            black_box(&decoded);
+            if run > 0 {
+                times.push(elapsed);
+            }
+        }
+        times.sort_unstable();
+        println!(
+            "mixed_entry_deserialize: entries={} bytes={} p50_us={} p95_us={}",
+            lines.len(),
+            total_bytes,
+            times[times.len() / 2].as_micros(),
+            times[(times.len() * 95) / 100].as_micros(),
+        );
+
+        let ids: Vec<ToolCallId> = (0..10_000)
+            .map(|i| ToolCallId::new(format!("toolu_01SERBENCH_{i:06}")).unwrap())
+            .collect();
+        let mut ser_times = Vec::new();
+        let mut buf = Vec::with_capacity(64);
+        for run in 0..21 {
+            let start = Instant::now();
+            for id in &ids {
+                buf.clear();
+                serde_json::to_writer(&mut buf, id).unwrap();
+                black_box(&buf);
+            }
+            let elapsed = start.elapsed();
+            if run > 0 {
+                ser_times.push(elapsed);
+            }
+        }
+        ser_times.sort_unstable();
+        println!(
+            "tool_call_id_serialize: count={} p50_us={}",
+            ids.len(),
+            ser_times[ser_times.len() / 2].as_micros(),
+        );
     }
 }

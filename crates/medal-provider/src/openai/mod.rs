@@ -25,12 +25,12 @@ use medal_core::{
     ProviderError,
 };
 
-pub(crate) use self::request::build_request_body;
+pub(crate) use self::request::{build_request_body, encode_request_body};
 pub(crate) use self::stream::OpenAiSseParser;
 use crate::http::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_SSE_IDLE_TIMEOUT, HttpClientConfig, MAX_ERROR_BODY_BYTES,
     apply_safe_extra_headers, build_http_client_for_url_with_config, classify_http_error,
-    drive_sse_stream_with_options, map_reqwest_error, read_bounded_text_lossy,
+    drive_sse_stream_with_options_into, map_reqwest_error, read_bounded_text_lossy,
     redact_headers_for_debug, redact_url_for_debug,
 };
 
@@ -418,7 +418,8 @@ impl ModelProvider for OpenAiProvider {
         let url = crate::gateway::endpoint(&self.config.base_url, "chat/completions")?;
         let config = self.config.clone();
         let body =
-            crate::http::encode_request(move || build_request_body(&request, &config)).await?;
+            crate::http::encode_request_bytes(move || encode_request_body(&request, &config))
+                .await?;
 
         let mut req_builder = self
             .client
@@ -451,11 +452,11 @@ impl ModelProvider for OpenAiProvider {
             return Err(classify_http_error(status, &headers, &err_body));
         }
 
-        Ok(drive_sse_stream_with_options(
+        Ok(drive_sse_stream_with_options_into(
             response,
             OpenAiSseParser::default(),
             self.config.idle_timeout,
-            |parser, _evt, data| parser.feed(data),
+            |parser, _evt, data, out| parser.feed_into(data, out),
             OpenAiSseParser::finish_on_eof,
         ))
     }

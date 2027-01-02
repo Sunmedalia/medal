@@ -745,22 +745,39 @@ impl ShellProgressForwarder {
 
 /// 从增量输出中提取所有清洗后的非空进度行（以及末尾 `\r` 覆盖型进度条），
 /// 返回 `(cleaned_line, is_cr_overwrite)` 列表。
+///
+/// 仅逆序扫描末尾至多 `PROGRESS_PREVIEW_LINES + 1` 条非空行，将高频刷屏块的清洗开销从 O(lines) 降为 O(1)。
 fn extract_progress_updates(buf: &mut String, chunk: &str) -> Vec<(String, bool)> {
     buf.push_str(chunk);
-    let mut updates = Vec::new();
+    let max_keep = PROGRESS_PREVIEW_LINES + 1;
+    let mut updates = Vec::with_capacity(max_keep);
 
-    // 一次 drain 所有已完结换行，避免高频小行下的 O(N²) memmove
     if let Some(last_nl) = buf.rfind('\n') {
-        for raw_line in buf[..last_nl].split('\n') {
+        let after_nl = &buf[last_nl + 1..];
+        let (cr_tail, drain_to) = if let Some(cr_pos) = after_nl.rfind('\r') {
+            (
+                sanitize_progress_line(&after_nl[..cr_pos]),
+                last_nl + 1 + cr_pos,
+            )
+        } else {
+            (None, last_nl)
+        };
+
+        let need = max_keep.saturating_sub(usize::from(cr_tail.is_some()));
+        for raw_line in buf[..last_nl].rsplit('\n') {
+            if updates.len() >= need {
+                break;
+            }
             if let Some(cleaned) = sanitize_progress_line(raw_line) {
                 updates.push((cleaned, false));
             }
         }
-        buf.drain(..=last_nl);
-    }
-
-    // 无论本块是否包含 `\n`，继续检查尾部未换行的 `\r` 覆盖型进度条（如 cargo/curl）
-    if let Some(cr_pos) = buf.rfind('\r') {
+        updates.reverse();
+        if let Some(cleaned_cr) = cr_tail {
+            updates.push((cleaned_cr, true));
+        }
+        buf.drain(..=drain_to);
+    } else if let Some(cr_pos) = buf.rfind('\r') {
         if let Some(cleaned) = sanitize_progress_line(&buf[..cr_pos]) {
             updates.push((cleaned, true));
         }
@@ -773,12 +790,6 @@ fn extract_progress_updates(buf: &mut String, chunk: &str) -> Vec<(String, bool)
             cut += 1;
         }
         buf.drain(..cut);
-    }
-
-    // 避免单次巨量刷屏块分配过多中间行，仅保留末尾滚动窗口所需行数
-    if updates.len() > PROGRESS_PREVIEW_LINES + 1 {
-        let drain_end = updates.len() - (PROGRESS_PREVIEW_LINES + 1);
-        updates.drain(..drain_end);
     }
 
     updates
@@ -1114,5 +1125,92 @@ mod tests {
         )
         .unwrap();
         assert!(git_hooks_diag.retry_proposal.is_none());
+    }
+
+    #[test]
+    fn extract_progress_updates_reverse_scan_matches_forward_reference() {
+        fn reference_extract(buf: &mut String, chunk: &str) -> Vec<(String, bool)> {
+            buf.push_str(chunk);
+            let mut updates = Vec::new();
+            if let Some(last_nl) = buf.rfind('\n') {
+                for raw_line in buf[..last_nl].split('\n') {
+                    if let Some(cleaned) = sanitize_progress_line(raw_line) {
+                        updates.push((cleaned, false));
+                    }
+                }
+                buf.drain(..=last_nl);
+            }
+            if let Some(cr_pos) = buf.rfind('\r') {
+                if let Some(cleaned) = sanitize_progress_line(&buf[..cr_pos]) {
+                    updates.push((cleaned, true));
+                }
+                buf.drain(..=cr_pos);
+            }
+            if buf.len() > MAX_PARTIAL_BUF_BYTES {
+                let mut cut = buf.len().saturating_sub(MAX_PARTIAL_BUF_BYTES);
+                while cut < buf.len() && !buf.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                buf.drain(..cut);
+            }
+            if updates.len() > PROGRESS_PREVIEW_LINES + 1 {
+                let drain_end = updates.len() - (PROGRESS_PREVIEW_LINES + 1);
+                updates.drain(..drain_end);
+            }
+            updates
+        }
+
+        let chunks = [
+            "l1\nl2\n\n\x1b[32ml3\x1b[0m\nl4\nl5\nl6\nl7\nprogress 50%\r",
+            "progress 90%\r\x1b[K",
+            "done\n   \n\t\nonly_partial",
+            "\nnext1\nnext2\r\x1b[K\r",
+            "tail_cr\rrest",
+        ];
+        let mut buf_fast = String::new();
+        let mut buf_ref = String::new();
+        for chunk in chunks {
+            let fast = extract_progress_updates(&mut buf_fast, chunk);
+            let expected = reference_extract(&mut buf_ref, chunk);
+            assert_eq!(fast, expected, "chunk={chunk:?}");
+            assert_eq!(buf_fast, buf_ref, "remainder for chunk={chunk:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark for shell progress preview extraction"]
+    fn bench_extract_progress_updates() {
+        let mut payload = String::with_capacity(600_000);
+        for i in 0..10_000 {
+            let _ = writeln!(
+                payload,
+                "\x1b[32mCompiling\x1b[0m crate_example_{i:05} v0.1.0 (/workspace/crates/example_{i:05})"
+            );
+        }
+        let chunks: Vec<&str> = payload
+            .as_bytes()
+            .chunks(8192)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+
+        let mut samples = Vec::new();
+        for _ in 0..15 {
+            let t = Instant::now();
+            let mut last_count = 0usize;
+            for _ in 0..5 {
+                let mut buf = String::new();
+                for ch in &chunks {
+                    let updates = extract_progress_updates(&mut buf, ch);
+                    last_count = last_count.wrapping_add(updates.len());
+                }
+            }
+            std::hint::black_box(last_count);
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "BENCH_SHELL_PROGRESS extract_50k_lines_ms={:.3}",
+            samples[samples.len() / 2]
+        );
     }
 }

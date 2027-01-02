@@ -14,6 +14,8 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(any(target_os = "macos", test))]
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use medal_core::{
@@ -127,11 +129,28 @@ impl Default for SeatbeltConfig {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+struct CachedSeatbeltProfile {
+    spec: SeatbeltProfileSpec,
+    #[cfg(target_os = "macos")]
+    param_args: Vec<String>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default)]
+struct SeatbeltProfileCache {
+    no_network: OnceLock<CachedSeatbeltProfile>,
+    allow_network: OnceLock<CachedSeatbeltProfile>,
+}
+
 /// 基于 macOS Seatbelt 的进程沙箱（非 macOS 平台调用 `exec` 将明确返回 `Unsupported`）。
 #[derive(Debug, Clone)]
 pub struct SeatbeltSandbox {
     guard: WorkspacePathGuard,
     config: SeatbeltConfig,
+    #[cfg(any(target_os = "macos", test))]
+    profile_cache: Arc<SeatbeltProfileCache>,
 }
 
 impl SeatbeltSandbox {
@@ -358,7 +377,12 @@ impl SeatbeltSandbox {
             ensure_utf8_path(path)?;
         }
 
-        Ok(Self { guard, config })
+        Ok(Self {
+            guard,
+            config,
+            #[cfg(any(target_os = "macos", test))]
+            profile_cache: Arc::new(SeatbeltProfileCache::default()),
+        })
     }
 
     /// 返回绑定到当前沙箱的配置只读引用。
@@ -582,20 +606,70 @@ impl ExecutionSandbox for SeatbeltSandbox {
 }
 
 #[cfg(any(target_os = "macos", test))]
+enum EffectiveSeatbeltProfile<'a> {
+    Cached(&'a CachedSeatbeltProfile),
+    Dynamic(SeatbeltProfileSpec),
+}
+
+#[cfg(any(target_os = "macos", test))]
 impl SeatbeltSandbox {
-    /// 将单次 `CommandSpec.sandbox_overrides` 与会话基线安全合并并编译为参数化 [`SeatbeltProfileSpec`]。
-    #[allow(clippy::too_many_lines)]
-    pub(crate) fn build_effective_profile_spec(
+    fn get_or_build_default_profile(
+        &self,
+        allow_network: bool,
+    ) -> Result<&CachedSeatbeltProfile, SandboxError> {
+        let slot = if allow_network {
+            &self.profile_cache.allow_network
+        } else {
+            &self.profile_cache.no_network
+        };
+        if let Some(cached) = slot.get() {
+            return Ok(cached);
+        }
+        let spec = try_build_seatbelt_profile_spec(
+            self.guard.canonical_root(),
+            &self.config.extra_writable_paths,
+            &self.config.protected_read_only_subpaths,
+            &self.config.protected_no_unlink_paths,
+            &self.config.denied_read_paths,
+            &self.config.allow_read_paths,
+            &self.config.allow_unix_sockets,
+            allow_network,
+            self.config.allow_loopback,
+            None,
+            self.config.read_only_workspace,
+        )?;
+        #[cfg(target_os = "macos")]
+        let param_args = spec
+            .params
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let _ = slot.set(CachedSeatbeltProfile {
+            spec,
+            #[cfg(target_os = "macos")]
+            param_args,
+        });
+        slot.get().ok_or_else(|| SandboxError::ExecutionFailed {
+            message: "failed to initialize Seatbelt profile cache".to_owned(),
+        })
+    }
+
+    fn resolve_effective_profile(
         &self,
         spec: &CommandSpec,
         allow_network: bool,
-    ) -> Result<SeatbeltProfileSpec, SandboxError> {
+    ) -> Result<EffectiveSeatbeltProfile<'_>, SandboxError> {
         let overrides = &spec.sandbox_overrides;
         if overrides.has_user_overrides() && self.config.read_only_workspace {
             return Err(SandboxError::ExecutionFailed {
                 message: "per-command sandbox overrides are disabled in read-only workspace mode"
                     .to_owned(),
             });
+        }
+        if !overrides.has_user_overrides() && overrides.local_proxy_port.is_none() {
+            return Ok(EffectiveSeatbeltProfile::Cached(
+                self.get_or_build_default_profile(allow_network)?,
+            ));
         }
 
         let canon_ws = self.guard.canonical_root();
@@ -673,7 +747,7 @@ impl SeatbeltSandbox {
             }
         }
 
-        try_build_seatbelt_profile_spec(
+        let dynamic = try_build_seatbelt_profile_spec(
             canon_ws,
             &extra_writable,
             &protected_ro,
@@ -685,7 +759,21 @@ impl SeatbeltSandbox {
             self.config.allow_loopback,
             overrides.local_proxy_port,
             self.config.read_only_workspace,
-        )
+        )?;
+        Ok(EffectiveSeatbeltProfile::Dynamic(dynamic))
+    }
+
+    /// 将单次 `CommandSpec.sandbox_overrides` 与会话基线安全合并并编译为参数化 [`SeatbeltProfileSpec`]。
+    #[cfg(test)]
+    pub(crate) fn build_effective_profile_spec(
+        &self,
+        spec: &CommandSpec,
+        allow_network: bool,
+    ) -> Result<SeatbeltProfileSpec, SandboxError> {
+        match self.resolve_effective_profile(spec, allow_network)? {
+            EffectiveSeatbeltProfile::Cached(cached) => Ok(cached.spec.clone()),
+            EffectiveSeatbeltProfile::Dynamic(dynamic) => Ok(dynamic),
+        }
     }
 }
 
@@ -717,15 +805,24 @@ impl SeatbeltSandbox {
             .config
             .allow_network_override
             .unwrap_or(spec.allow_network);
-        let profile_spec = self.build_effective_profile_spec(spec, allow_network)?;
+        let profile_ref = self.resolve_effective_profile(spec, allow_network)?;
 
         let mut cmd = tokio::process::Command::new(SEATBELT_BINARY_PATH);
-        for (key, value) in &profile_spec.params {
-            cmd.arg("-D").arg(format!("{key}={value}"));
+        match &profile_ref {
+            EffectiveSeatbeltProfile::Cached(cached) => {
+                for kv in &cached.param_args {
+                    cmd.arg("-D").arg(kv);
+                }
+                cmd.arg("-p").arg(&cached.spec.profile);
+            }
+            EffectiveSeatbeltProfile::Dynamic(dynamic) => {
+                for (key, value) in &dynamic.params {
+                    cmd.arg("-D").arg(format!("{key}={value}"));
+                }
+                cmd.arg("-p").arg(&dynamic.profile);
+            }
         }
-        cmd.arg("-p")
-            .arg(&profile_spec.profile)
-            .arg("--")
+        cmd.arg("--")
             .arg(&program)
             .args(&prog_args)
             .current_dir(safe_cwd);
@@ -736,5 +833,115 @@ impl SeatbeltSandbox {
             allow_network,
         );
         Ok(cmd)
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    use medal_core::{CommandSandboxOverrides, CommandSpec};
+
+    use super::*;
+
+    #[test]
+    fn cached_default_profile_matches_dynamic_and_overrides_bypass_cache() {
+        let ws = tempfile::tempdir().unwrap();
+        let sb = SeatbeltSandbox::new(ws.path(), SeatbeltConfig::default()).unwrap();
+        let mut spec = CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "true".to_owned()],
+            cwd: ws.path().to_path_buf(),
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(5),
+            allow_network: false,
+            bypass_sandbox: false,
+            sandbox_overrides: CommandSandboxOverrides::default(),
+        };
+
+        for allow_net in [false, true] {
+            let expected = try_build_seatbelt_profile_spec(
+                sb.guard.canonical_root(),
+                &sb.config.extra_writable_paths,
+                &sb.config.protected_read_only_subpaths,
+                &sb.config.protected_no_unlink_paths,
+                &sb.config.denied_read_paths,
+                &sb.config.allow_read_paths,
+                &sb.config.allow_unix_sockets,
+                allow_net,
+                sb.config.allow_loopback,
+                None,
+                sb.config.read_only_workspace,
+            )
+            .unwrap();
+            let first = sb.build_effective_profile_spec(&spec, allow_net).unwrap();
+            let second = sb.build_effective_profile_spec(&spec, allow_net).unwrap();
+            assert_eq!(first, expected);
+            assert_eq!(second, expected);
+        }
+
+        // local_proxy_port override must bypass the default cache
+        spec.sandbox_overrides.local_proxy_port = Some(18080);
+        let proxied = sb.build_effective_profile_spec(&spec, false).unwrap();
+        assert!(proxied.profile.contains("localhost:18080"));
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark for Seatbelt profile & command construction"]
+    fn bench_seatbelt_profile_build() {
+        let ws = tempfile::tempdir().unwrap();
+        let sb = SeatbeltSandbox::new(ws.path(), SeatbeltConfig::default()).unwrap();
+        let spec = CommandSpec {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "echo ok".to_owned()],
+            cwd: ws.path().to_path_buf(),
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(30),
+            allow_network: false,
+            bypass_sandbox: false,
+            sandbox_overrides: CommandSandboxOverrides::default(),
+        };
+
+        let mut profile_samples = Vec::new();
+        for _ in 0..9 {
+            let t = Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..1_000 {
+                let p = sb.build_effective_profile_spec(&spec, false).unwrap();
+                acc = acc.wrapping_add(p.profile.len() + p.params.len());
+            }
+            std::hint::black_box(acc);
+            profile_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        profile_samples.sort_by(f64::total_cmp);
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd_samples = Vec::new();
+            for _ in 0..9 {
+                let t = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..1_000 {
+                    let c = sb.build_seatbelt_command(&spec).unwrap();
+                    acc = acc.wrapping_add(c.as_std().get_args().len());
+                }
+                std::hint::black_box(acc);
+                cmd_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            cmd_samples.sort_by(f64::total_cmp);
+            println!(
+                "BENCH_SEATBELT profile_1000x_ms={:.3} build_cmd_1000x_ms={:.3}",
+                profile_samples[profile_samples.len() / 2],
+                cmd_samples[cmd_samples.len() / 2]
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            println!(
+                "BENCH_SEATBELT profile_1000x_ms={:.3}",
+                profile_samples[profile_samples.len() / 2]
+            );
+        }
     }
 }

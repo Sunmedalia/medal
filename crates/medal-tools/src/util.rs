@@ -40,7 +40,8 @@ pub(crate) fn map_sandbox_err(err: &SandboxError) -> ToolError {
 
 /// 嗅探前 8 KiB 是否包含 NUL 字节，用于拦截或跳过二进制文件。
 pub(crate) fn is_likely_binary(bytes: &[u8]) -> bool {
-    bytes.iter().take(8 * 1024).any(|&b| b == 0)
+    let prefix_len = bytes.len().min(8 * 1024);
+    bytes[..prefix_len].contains(&0)
 }
 
 /// 从已打开的 [`std::fs::File`] 上校验其为普通文件、未超过 `max_bytes` 并在上限内读取完整字节。
@@ -99,15 +100,36 @@ pub(crate) fn read_regular_file_bounded(
 /// 将绝对路径规范化为相对 `base` 的正斜杠（`/`）表示；若位于 `base` 之外（如只读 `spill_dir`），保留绝对路径前缀。
 pub(crate) fn normalize_rel_path(path: &Path, base: &Path) -> String {
     if let Ok(rel) = path.strip_prefix(base) {
-        rel.components()
-            .filter_map(|c| match c {
-                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("/")
+        if let Some(s) = rel.to_str()
+            && !s.contains('\\')
+            && !s.contains("//")
+            && s != "."
+            && !s.starts_with("./")
+            && !s.ends_with("/.")
+            && !s.contains("/./")
+            && !s.contains("..")
+            && !s.starts_with('/')
+            && !s.ends_with('/')
+        {
+            return s.to_owned();
+        }
+        let mut out = String::with_capacity(rel.as_os_str().len());
+        for comp in rel.components() {
+            if let std::path::Component::Normal(s) = comp {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(&s.to_string_lossy());
+            }
+        }
+        out
     } else {
-        path.to_string_lossy().replace('\\', "/")
+        let raw = path.to_string_lossy();
+        if raw.contains('\\') {
+            raw.replace('\\', "/")
+        } else {
+            raw.into_owned()
+        }
     }
 }
 
@@ -117,58 +139,54 @@ pub(crate) fn normalize_rel_path(path: &Path, base: &Path) -> String {
 /// `.ssh/*`、`.aws/*`、`.kube/config`、`.npmrc`、`.netrc`、`.pgpass`、`.git-credentials`、
 /// `*.pem`、`*.key`、`id_rsa`、`id_ed25519`、`id_ecdsa`、`id_dsa`。
 pub(crate) fn is_protected_credential_path(rel_path: &Path) -> bool {
-    let parts: Vec<String> = rel_path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-    if parts.is_empty() {
-        return false;
+    let mut prev_was_kube = false;
+    let mut last_normal: Option<&std::ffi::OsStr> = None;
+
+    for comp in rel_path.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            continue;
+        };
+        let name = seg.to_string_lossy();
+        if name.eq_ignore_ascii_case(".ssh") || name.eq_ignore_ascii_case(".aws") {
+            return true;
+        }
+        if prev_was_kube && name.eq_ignore_ascii_case("config") {
+            return true;
+        }
+        prev_was_kube = name.eq_ignore_ascii_case(".kube");
+        last_normal = Some(seg);
     }
 
-    if parts
-        .iter()
-        .any(|part| matches!(part.as_str(), ".ssh" | ".aws"))
-    {
-        return true;
-    }
-
-    if parts
-        .windows(2)
-        .any(|pair| pair[0] == ".kube" && pair[1] == "config")
-    {
-        return true;
-    }
-
-    let Some(file_name) = parts.last().map(String::as_str) else {
+    let Some(last_os) = last_normal else {
         return false;
     };
+    let file_name = last_os.to_string_lossy();
+    let file_str = file_name.as_ref();
 
-    if file_name == ".env" {
+    if file_str.eq_ignore_ascii_case(".env") {
         return true;
     }
-    if file_name.starts_with(".env.") {
-        return !matches!(file_name, ".env.example" | ".env.sample" | ".env.template");
+    if file_str.len() >= 5 && file_str.as_bytes()[..5].eq_ignore_ascii_case(b".env.") {
+        return !(file_str.eq_ignore_ascii_case(".env.example")
+            || file_str.eq_ignore_ascii_case(".env.sample")
+            || file_str.eq_ignore_ascii_case(".env.template"));
     }
-    if matches!(
-        file_name,
-        ".npmrc"
-            | ".netrc"
-            | ".pgpass"
-            | ".git-credentials"
-            | "id_rsa"
-            | "id_ed25519"
-            | "id_ecdsa"
-            | "id_dsa"
-    ) {
+    if file_str.eq_ignore_ascii_case(".npmrc")
+        || file_str.eq_ignore_ascii_case(".netrc")
+        || file_str.eq_ignore_ascii_case(".pgpass")
+        || file_str.eq_ignore_ascii_case(".git-credentials")
+        || file_str.eq_ignore_ascii_case("id_rsa")
+        || file_str.eq_ignore_ascii_case("id_ed25519")
+        || file_str.eq_ignore_ascii_case("id_ecdsa")
+        || file_str.eq_ignore_ascii_case("id_dsa")
+        || file_str.eq_ignore_ascii_case(".pem")
+        || file_str.eq_ignore_ascii_case(".key")
+    {
         return true;
     }
-    let is_key_ext = Path::new(file_name)
+    Path::new(file_str)
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("pem") || ext.eq_ignore_ascii_case("key"));
-    is_key_ext || matches!(file_name, ".pem" | ".key")
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pem") || ext.eq_ignore_ascii_case("key"))
 }
 
 /// 构造统一的安全并行目录遍历器：默认跳过 `.git` 与受保护凭据文件，并按配置处理 `.gitignore` 与深度。
@@ -295,6 +313,21 @@ impl CompiledGlob {
             self.set.is_match(rel_path)
         }
     }
+
+    /// 零分配判断目标路径相对 `base` 是否命中该预编译 Glob（在 Unix 上直接匹配 `&Path` / 文件名）。
+    pub(crate) fn is_match_path(&self, path: &Path, base: &Path) -> bool {
+        if self.match_filename_only {
+            return path
+                .file_name()
+                .is_some_and(|file_name| self.set.is_match(file_name));
+        }
+        #[cfg(unix)]
+        if let Ok(rel) = path.strip_prefix(base) {
+            return self.set.is_match(rel);
+        }
+        let normalized = normalize_rel_path(path, base);
+        self.set.is_match(&normalized)
+    }
 }
 
 #[cfg(test)]
@@ -334,7 +367,9 @@ mod tests {
     fn protected_credential_path_detection_blocks_secrets_and_allows_examples() {
         for blocked in [
             ".env",
+            ".env.",
             "sub/.env",
+            "sub/.env.",
             ".env.local",
             ".env.production",
             ".ENV",
@@ -377,5 +412,14 @@ mod tests {
                 "expected '{allowed}' to be allowed"
             );
         }
+
+        assert_eq!(
+            normalize_rel_path(Path::new("/ws/foo/"), Path::new("/ws")),
+            "foo"
+        );
+        assert_eq!(
+            normalize_rel_path(Path::new("/ws/foo/bar/"), Path::new("/ws")),
+            "foo/bar"
+        );
     }
 }

@@ -390,11 +390,11 @@ async fn drain_pipes_after_clean_exit_inner(
             () = quick_sleep => {
                 break;
             }
-            res = &mut stdout_reader.task, if stdout_done.is_none() => {
-                stdout_done = Some(res.unwrap_or_else(|_| stdout_reader.snapshot()));
+            _ = &mut stdout_reader.task, if stdout_done.is_none() => {
+                stdout_done = Some(stdout_reader.take_finalized());
             }
-            res = &mut stderr_reader.task, if stderr_done.is_none() => {
-                stderr_done = Some(res.unwrap_or_else(|_| stderr_reader.snapshot()));
+            _ = &mut stderr_reader.task, if stderr_done.is_none() => {
+                stderr_done = Some(stderr_reader.take_finalized());
             }
         }
     }
@@ -457,11 +457,11 @@ async fn drain_remaining_pipes_with_deadline(
                 let stderr = stderr_done.unwrap_or_else(|| stderr_reader.abort_and_snapshot());
                 return PipeDrainOutcome::TimedOut { stdout, stderr };
             }
-            res = &mut stdout_reader.task, if stdout_done.is_none() => {
-                stdout_done = Some(res.unwrap_or_else(|_| stdout_reader.snapshot()));
+            _ = &mut stdout_reader.task, if stdout_done.is_none() => {
+                stdout_done = Some(stdout_reader.take_finalized());
             }
-            res = &mut stderr_reader.task, if stderr_done.is_none() => {
-                stderr_done = Some(res.unwrap_or_else(|_| stderr_reader.snapshot()));
+            _ = &mut stderr_reader.task, if stderr_done.is_none() => {
+                stderr_done = Some(stderr_reader.take_finalized());
             }
         }
     }

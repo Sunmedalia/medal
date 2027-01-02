@@ -82,6 +82,12 @@ pub trait TokenEstimator: Send + Sync {
         false
     }
 
+    /// 内部快速路径标记：仅内置 [`HeuristicTokenEstimator`] 返回 `true`，允许投影与状态检视复用零拷贝启发式累加。
+    #[doc(hidden)]
+    fn is_builtin_heuristic(&self) -> bool {
+        false
+    }
+
     /// 估算整份 [`ModelRequest`]（含系统提示词、工具定义与全部消息）的输入 Token 数。
     fn estimate_request(&self, request: &ModelRequest) -> u64;
 
@@ -101,18 +107,28 @@ impl TokenEstimator for HeuristicTokenEstimator {
         true
     }
 
+    fn is_builtin_heuristic(&self) -> bool {
+        true
+    }
+
     fn estimate_text(&self, text: &str) -> u64 {
-        if text.is_ascii() {
-            return (text.len() as u64).div_ceil(4);
+        let bytes = text.as_bytes();
+        if bytes.is_ascii() {
+            return (bytes.len() as u64).div_ceil(4);
         }
         let mut ascii_chars: u64 = 0;
         let mut non_ascii_chars: u64 = 0;
-        for ch in text.chars() {
-            if ch.is_ascii() {
-                ascii_chars = ascii_chars.saturating_add(1);
-            } else {
-                non_ascii_chars = non_ascii_chars.saturating_add(1);
+        // 合法 UTF-8 中：ASCII 字节为 `b < 0x80`，多字节字符首字节为 `b >= 0xC0`，续字节为 `0x80..=0xBF`。
+        // 分 255 字节块做 `u8` 无分支累加可自动向量化且绝不溢出，结果与 `chars()` 逐位等价。
+        for chunk in bytes.chunks(255) {
+            let mut ascii_chunk = 0u8;
+            let mut non_ascii_chunk = 0u8;
+            for &b in chunk {
+                ascii_chunk += u8::from(b < 0x80);
+                non_ascii_chunk += u8::from(b >= 0xC0);
             }
+            ascii_chars = ascii_chars.saturating_add(u64::from(ascii_chunk));
+            non_ascii_chars = non_ascii_chars.saturating_add(u64::from(non_ascii_chunk));
         }
         // 向上取整估算：ceil(ascii / 4) + ceil(non_ascii * 2 / 3)
         let ascii_tokens = ascii_chars.saturating_add(3) / 4;
@@ -136,18 +152,14 @@ impl TokenEstimator for HeuristicTokenEstimator {
         messages: &[Message],
         _max_tokens: u32,
     ) -> u64 {
-        let mut total = self.estimate_text(system_prompt).saturating_add(16);
+        let mut total = Self::estimate_system_prompt_tokens(system_prompt);
 
         for tool in tools {
             total = total.saturating_add(self.estimate_tool_spec(tool));
         }
 
         for msg in messages {
-            // 每条消息角色/结构包装的固定 Token 开销
-            total = total.saturating_add(6);
-            for block in &msg.content {
-                total = total.saturating_add(self.estimate_block(block));
-            }
+            total = total.saturating_add(Self::estimate_blocks_message_tokens(&msg.content));
         }
 
         total
@@ -155,6 +167,26 @@ impl TokenEstimator for HeuristicTokenEstimator {
 }
 
 impl HeuristicTokenEstimator {
+    pub(crate) fn estimate_system_prompt_tokens(system_prompt: &str) -> u64 {
+        Self.estimate_text(system_prompt).saturating_add(16)
+    }
+
+    pub(crate) fn estimate_tool_spec_tokens(spec: &ToolSpec) -> u64 {
+        Self.estimate_tool_spec(spec)
+    }
+
+    pub(crate) fn estimate_block_tokens(block: &ContentBlock) -> u64 {
+        Self.estimate_block(block)
+    }
+
+    pub(crate) fn estimate_blocks_message_tokens(blocks: &[ContentBlock]) -> u64 {
+        // 每条消息角色/结构包装的固定 Token 开销
+        let mut total = 6u64;
+        for block in blocks {
+            total = total.saturating_add(Self.estimate_block(block));
+        }
+        total
+    }
     fn estimate_json_value(self, value: &serde_json::Value) -> u64 {
         match value {
             serde_json::Value::Null | serde_json::Value::Bool(_) => 1,
@@ -323,11 +355,70 @@ impl TokenEstimateSource {
     }
 }
 
+pub(super) fn calibrate_with_anchor(
+    prefix_tokens: u64,
+    delta_after_anchor: u64,
+    actual_anchor_input: u64,
+) -> (u64, TokenEstimateSource) {
+    let heuristic_total = prefix_tokens.saturating_add(delta_after_anchor);
+    // 防御异常兼容网关或测试桩返回缺失 cached_tokens 的极小数值（低于启发式一半时安全回退启发式）
+    if actual_anchor_input < prefix_tokens / 2 {
+        return (heuristic_total, TokenEstimateSource::Heuristic);
+    }
+    let calibrated = actual_anchor_input.saturating_add(delta_after_anchor);
+    (calibrated, TokenEstimateSource::AnchoredUsage)
+}
+
 pub(super) fn estimate_request_with_anchor(
     request: &ModelRequest,
+    cached_tools_tokens: Option<u64>,
     usage_anchor: Option<(usize, u64)>,
     estimator: &dyn TokenEstimator,
 ) -> (u64, TokenEstimateSource) {
+    if estimator.is_builtin_heuristic() {
+        let sys_tokens =
+            HeuristicTokenEstimator::estimate_system_prompt_tokens(&request.system_prompt);
+        let tools_tokens = cached_tools_tokens.unwrap_or_else(|| {
+            request.tools.iter().fold(0u64, |acc, spec| {
+                acc.saturating_add(HeuristicTokenEstimator::estimate_tool_spec_tokens(spec))
+            })
+        });
+        let base_prefix = sys_tokens.saturating_add(tools_tokens);
+        if let Some((anchor_msg_idx, actual_anchor_input)) = usage_anchor
+            && anchor_msg_idx <= request.messages.len()
+        {
+            let prefix_msgs = request.messages[..anchor_msg_idx]
+                .iter()
+                .fold(0u64, |acc, msg| {
+                    acc.saturating_add(HeuristicTokenEstimator::estimate_blocks_message_tokens(
+                        &msg.content,
+                    ))
+                });
+            let delta_after_anchor =
+                request.messages[anchor_msg_idx..]
+                    .iter()
+                    .fold(0u64, |acc, msg| {
+                        acc.saturating_add(HeuristicTokenEstimator::estimate_blocks_message_tokens(
+                            &msg.content,
+                        ))
+                    });
+            return calibrate_with_anchor(
+                base_prefix.saturating_add(prefix_msgs),
+                delta_after_anchor,
+                actual_anchor_input,
+            );
+        }
+        let all_msgs = request.messages.iter().fold(0u64, |acc, msg| {
+            acc.saturating_add(HeuristicTokenEstimator::estimate_blocks_message_tokens(
+                &msg.content,
+            ))
+        });
+        return (
+            base_prefix.saturating_add(all_msgs),
+            TokenEstimateSource::Heuristic,
+        );
+    }
+
     let heuristic_total = estimator.estimate_request(request);
     let Some((anchor_msg_idx, actual_anchor_input)) = usage_anchor else {
         return (heuristic_total, TokenEstimateSource::Heuristic);
@@ -345,13 +436,7 @@ pub(super) fn estimate_request_with_anchor(
     );
     let delta_after_anchor = suffix_est.saturating_sub(base_overhead);
     let heuristic_prefix = heuristic_total.saturating_sub(delta_after_anchor);
-    // 防御异常兼容网关或测试桩返回缺失 cached_tokens 的极小数值（低于启发式一半时安全回退启发式）
-    if actual_anchor_input < heuristic_prefix / 2 {
-        return (heuristic_total, TokenEstimateSource::Heuristic);
-    }
-
-    let calibrated = actual_anchor_input.saturating_add(delta_after_anchor);
-    (calibrated, TokenEstimateSource::AnchoredUsage)
+    calibrate_with_anchor(heuristic_prefix, delta_after_anchor, actual_anchor_input)
 }
 
 pub(super) fn estimate_prefix_breakdown(

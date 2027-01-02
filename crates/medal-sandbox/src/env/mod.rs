@@ -111,6 +111,58 @@ const PROXY_ENV_VARS: &[&str] = &[
     "SOCKS_PROXY",
 ];
 
+const PROXY_ENV_VARS_LOWER: &[&str] = &[
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "socks_proxy",
+];
+
+#[inline]
+fn contains_ignore_ascii_case(list: &[&str], key: &str) -> bool {
+    list.iter()
+        .any(|candidate| key.eq_ignore_ascii_case(candidate))
+}
+
+#[inline]
+fn ends_with_ignore_ascii_case(key: &str, suffix: &str) -> bool {
+    let key_bytes = key.as_bytes();
+    let suffix_bytes = suffix.as_bytes();
+    key_bytes.len() >= suffix_bytes.len()
+        && key_bytes[key_bytes.len() - suffix_bytes.len()..].eq_ignore_ascii_case(suffix_bytes)
+}
+
+fn should_scrub_non_explicit_env_var_for_network(
+    key: &str,
+    policy: &SandboxEnvPolicy,
+    allow_network: bool,
+) -> bool {
+    if !allow_network && contains_ignore_ascii_case(PROXY_ENV_VARS, key) {
+        return true;
+    }
+    if policy.pass_through.iter().any(|allowed| allowed == key) {
+        return false;
+    }
+    // 即使关闭 `scrub_secrets`，仍严格尊重用户/会话显式传入的 `extra_scrub`（如当前活跃的 `api_key_env`）
+    if policy
+        .extra_scrub
+        .iter()
+        .any(|extra| extra == key || extra.eq_ignore_ascii_case(key))
+    {
+        return true;
+    }
+    if !policy.scrub_secrets {
+        return false;
+    }
+    if contains_ignore_ascii_case(DEFAULT_SCRUBBED_ENV_VARS, key) {
+        return true;
+    }
+    DEFAULT_SCRUBBED_ENV_SUFFIXES
+        .iter()
+        .any(|suffix| ends_with_ignore_ascii_case(key, suffix))
+}
+
 /// 控制沙箱子进程环境变量脱敏行为的策略配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxEnvPolicy {
@@ -170,30 +222,7 @@ pub fn should_scrub_env_var_for_network(
     if explicit_env.contains_key(key) {
         return false;
     }
-    let upper = key.to_ascii_uppercase();
-    if !allow_network && PROXY_ENV_VARS.contains(&upper.as_str()) {
-        return true;
-    }
-    if policy.pass_through.iter().any(|allowed| allowed == key) {
-        return false;
-    }
-    // 即使关闭 `scrub_secrets`，仍严格尊重用户/会话显式传入的 `extra_scrub`（如当前活跃的 `api_key_env`）
-    if policy
-        .extra_scrub
-        .iter()
-        .any(|extra| extra == key || extra.eq_ignore_ascii_case(key))
-    {
-        return true;
-    }
-    if !policy.scrub_secrets {
-        return false;
-    }
-    if DEFAULT_SCRUBBED_ENV_VARS.contains(&upper.as_str()) {
-        return true;
-    }
-    DEFAULT_SCRUBBED_ENV_SUFFIXES
-        .iter()
-        .any(|suffix| upper.ends_with(suffix))
+    should_scrub_non_explicit_env_var_for_network(key, policy, allow_network)
 }
 
 /// 纯函数：从给定的环境变量名迭代器中筛选出应移除的变量列表（字典序去重）。
@@ -221,6 +250,38 @@ pub fn collect_scrubbed_env_keys_from_iter_for_network<'a>(
     removed.into_iter().collect()
 }
 
+fn append_defensive_scrubbed_env_keys(
+    removed: &mut BTreeSet<String>,
+    policy: &SandboxEnvPolicy,
+    explicit_env: &BTreeMap<String, String>,
+    allow_network: bool,
+) {
+    // 即使当前进程未设置某静态/额外/代理变量，也在 Command 上防御性移除。
+    if policy.scrub_secrets {
+        for &static_key in DEFAULT_SCRUBBED_ENV_VARS {
+            if !explicit_env.contains_key(static_key)
+                && should_scrub_non_explicit_env_var_for_network(static_key, policy, allow_network)
+            {
+                removed.insert(static_key.to_owned());
+            }
+        }
+    }
+    if !allow_network {
+        for &proxy_key in PROXY_ENV_VARS.iter().chain(PROXY_ENV_VARS_LOWER.iter()) {
+            if !explicit_env.contains_key(proxy_key) {
+                removed.insert(proxy_key.to_owned());
+            }
+        }
+    }
+    for extra in &policy.extra_scrub {
+        if !explicit_env.contains_key(extra.as_str())
+            && should_scrub_non_explicit_env_var_for_network(extra, policy, allow_network)
+        {
+            removed.insert(extra.clone());
+        }
+    }
+}
+
 /// 扫描当前进程环境，收集按 [`SandboxEnvPolicy`] 应从沙箱子进程移除的敏感变量名。
 pub fn collect_current_scrubbed_env_keys(
     policy: &SandboxEnvPolicy,
@@ -235,60 +296,65 @@ pub fn collect_current_scrubbed_env_keys_for_network(
     explicit_env: &BTreeMap<String, String>,
     allow_network: bool,
 ) -> Vec<String> {
-    let current_keys: Vec<String> = std::env::vars_os()
-        .filter_map(|(k, _)| k.into_string().ok())
-        .collect();
-    let key_refs: Vec<&str> = current_keys.iter().map(String::as_str).collect();
-    let mut removed: BTreeSet<String> = collect_scrubbed_env_keys_from_iter_for_network(
-        key_refs,
-        policy,
-        explicit_env,
-        allow_network,
-    )
-    .into_iter()
-    .collect();
-    // 即使当前进程未设置某静态/额外/代理变量，也在 Command 上防御性移除。
-    if policy.scrub_secrets {
-        for &static_key in DEFAULT_SCRUBBED_ENV_VARS {
-            if should_scrub_env_var_for_network(static_key, policy, explicit_env, allow_network) {
-                removed.insert(static_key.to_owned());
-            }
+    let mut removed = BTreeSet::new();
+    for (k, _) in std::env::vars_os() {
+        if let Some(key_str) = k.to_str()
+            && !explicit_env.contains_key(key_str)
+            && should_scrub_non_explicit_env_var_for_network(key_str, policy, allow_network)
+        {
+            removed.insert(key_str.to_owned());
         }
     }
-    if !allow_network {
-        for &proxy_key in PROXY_ENV_VARS {
-            if should_scrub_env_var_for_network(proxy_key, policy, explicit_env, false) {
-                removed.insert(proxy_key.to_owned());
-            }
-            let lower = proxy_key.to_ascii_lowercase();
-            if should_scrub_env_var_for_network(&lower, policy, explicit_env, false) {
-                removed.insert(lower);
-            }
-        }
-    }
-    for extra in &policy.extra_scrub {
-        if should_scrub_env_var_for_network(extra, policy, explicit_env, allow_network) {
-            removed.insert(extra.clone());
-        }
-    }
+    append_defensive_scrubbed_env_keys(&mut removed, policy, explicit_env, allow_network);
     removed.into_iter().collect()
+}
+
+/// 单次扫描当前进程环境，同时产出脱敏后的保留环境表与需要 `--unsetenv` 的键列表（供 Linux `bwrap` 复用）。
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn collect_scrubbed_env_and_unset_keys_for_network(
+    policy: &SandboxEnvPolicy,
+    explicit_env: &BTreeMap<String, String>,
+    allow_network: bool,
+) -> (Vec<(OsString, OsString)>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut removed = BTreeSet::new();
+    for (k, v) in std::env::vars_os() {
+        if let Some(key_str) = k.to_str() {
+            if explicit_env.contains_key(key_str) {
+                continue;
+            }
+            if should_scrub_non_explicit_env_var_for_network(key_str, policy, allow_network) {
+                removed.insert(key_str.to_owned());
+                continue;
+            }
+        }
+        kept.push((k, v));
+    }
+    for (k, v) in explicit_env {
+        kept.push((OsString::from(k), OsString::from(v)));
+    }
+    append_defensive_scrubbed_env_keys(&mut removed, policy, explicit_env, allow_network);
+    (kept, removed.into_iter().collect())
 }
 
 /// 纯函数：基于给定的宿主环境键值集合构造脱敏后的子进程环境表（供 `Command::env_clear().envs(...)` 使用，
 /// 避免把敏感环境值拼进 `bwrap --setenv` CLI 参数而泄露到 `/proc/<pid>/cmdline`）。
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn build_scrubbed_env_from_iter(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     policy: &SandboxEnvPolicy,
     explicit_env: &BTreeMap<String, String>,
     allow_network: bool,
 ) -> Vec<(OsString, OsString)> {
-    let mut out = Vec::new();
-    for (k, v) in inherited {
+    let iter = inherited.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out = Vec::with_capacity(lower.saturating_add(explicit_env.len()));
+    for (k, v) in iter {
         if let Some(key_str) = k.to_str() {
             if explicit_env.contains_key(key_str) {
                 continue;
             }
-            if should_scrub_env_var_for_network(key_str, policy, explicit_env, allow_network) {
+            if should_scrub_non_explicit_env_var_for_network(key_str, policy, allow_network) {
                 continue;
             }
         }
@@ -301,6 +367,7 @@ pub(crate) fn build_scrubbed_env_from_iter(
 }
 
 /// 清空 `cmd` 继承环境并仅注入经脱敏后的宿主环境与 `explicit_env`。
+#[cfg(target_os = "macos")]
 pub(crate) fn apply_scrubbed_env_clear_for_network(
     cmd: &mut tokio::process::Command,
     policy: &SandboxEnvPolicy,
@@ -326,14 +393,7 @@ pub fn apply_bypass_env_clear(
     cmd.envs(scrubbed);
 }
 
-pub(crate) fn should_scrub_env_var_on_bypass(
-    key: &str,
-    policy: &SandboxEnvPolicy,
-    explicit_env: &BTreeMap<String, String>,
-) -> bool {
-    if explicit_env.contains_key(key) {
-        return false;
-    }
+fn should_scrub_non_explicit_env_var_on_bypass(key: &str, policy: &SandboxEnvPolicy) -> bool {
     if policy.pass_through.iter().any(|allowed| allowed == key) {
         return false;
     }
@@ -347,8 +407,7 @@ pub(crate) fn should_scrub_env_var_on_bypass(
     if !policy.scrub_secrets {
         return false;
     }
-    let upper = key.to_ascii_uppercase();
-    DEFAULT_LLM_API_KEY_ENV_VARS.contains(&upper.as_str())
+    contains_ignore_ascii_case(DEFAULT_LLM_API_KEY_ENV_VARS, key)
 }
 
 pub(crate) fn build_bypass_env_from_iter(
@@ -356,13 +415,15 @@ pub(crate) fn build_bypass_env_from_iter(
     policy: &SandboxEnvPolicy,
     explicit_env: &BTreeMap<String, String>,
 ) -> Vec<(OsString, OsString)> {
-    let mut out = Vec::new();
-    for (k, v) in inherited {
+    let iter = inherited.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out = Vec::with_capacity(lower.saturating_add(explicit_env.len()));
+    for (k, v) in iter {
         if let Some(key_str) = k.to_str() {
             if explicit_env.contains_key(key_str) {
                 continue;
             }
-            if should_scrub_env_var_on_bypass(key_str, policy, explicit_env) {
+            if should_scrub_non_explicit_env_var_on_bypass(key_str, policy) {
                 continue;
             }
         }
@@ -395,4 +456,113 @@ pub fn apply_env_policy_for_network(
         cmd.env_remove(key);
     }
     cmd.envs(explicit_env);
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn single_pass_scrub_and_unset_matches_separate_passes() {
+        let policy = SandboxEnvPolicy::default();
+        let mut explicit = BTreeMap::new();
+        explicit.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
+
+        for allow_network in [false, true] {
+            let (kept_single, unset_single) =
+                collect_scrubbed_env_and_unset_keys_for_network(&policy, &explicit, allow_network);
+            let kept_separate = build_scrubbed_env_from_iter(
+                std::env::vars_os(),
+                &policy,
+                &explicit,
+                allow_network,
+            );
+            let unset_separate =
+                collect_current_scrubbed_env_keys_for_network(&policy, &explicit, allow_network);
+            assert_eq!(kept_single, kept_separate);
+            assert_eq!(unset_single, unset_separate);
+        }
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark for sandbox env scrubbing"]
+    fn bench_env_scrubbing() {
+        let mut inherited: Vec<(OsString, OsString)> = (0..80)
+            .map(|i| {
+                (
+                    OsString::from(format!("APP_CONFIG_VAR_{i:03}")),
+                    OsString::from(format!("value_{i:03}")),
+                )
+            })
+            .collect();
+        for key in [
+            "PATH",
+            "HOME",
+            "USER",
+            "SHELL",
+            "TERM",
+            "LANG",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GITHUB_TOKEN",
+            "MY_CUSTOM_API_KEY",
+            "SERVICE_SECRET",
+            "DB_PASSWORD",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "SSH_AUTH_SOCK",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "TMPDIR",
+            "CUSTOM_EXTRA_KEY",
+            "PASS_ME_THROUGH",
+        ] {
+            inherited.push((OsString::from(key), OsString::from("dummy")));
+        }
+
+        let policy = SandboxEnvPolicy {
+            scrub_secrets: true,
+            pass_through: vec!["PASS_ME_THROUGH".to_owned()],
+            extra_scrub: vec!["CUSTOM_EXTRA_KEY".to_owned()],
+        };
+        let mut explicit = BTreeMap::new();
+        explicit.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
+        explicit.insert("PAGER".to_owned(), "cat".to_owned());
+
+        let mut scrub_samples = Vec::new();
+        let mut keys_samples = Vec::new();
+        for _ in 0..9 {
+            let t = Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..10_000 {
+                let res = build_scrubbed_env_from_iter(
+                    inherited.iter().cloned(),
+                    &policy,
+                    &explicit,
+                    false,
+                );
+                acc = acc.wrapping_add(res.len());
+            }
+            std::hint::black_box(acc);
+            scrub_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+
+            let t = Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..5_000 {
+                let keys = collect_current_scrubbed_env_keys_for_network(&policy, &explicit, false);
+                acc = acc.wrapping_add(keys.len());
+            }
+            std::hint::black_box(acc);
+            keys_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        scrub_samples.sort_by(f64::total_cmp);
+        keys_samples.sort_by(f64::total_cmp);
+        println!(
+            "BENCH_ENV build_scrubbed_10kx_ms={:.3} collect_keys_5kx_ms={:.3}",
+            scrub_samples[scrub_samples.len() / 2],
+            keys_samples[keys_samples.len() / 2]
+        );
+    }
 }

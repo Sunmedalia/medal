@@ -27,15 +27,26 @@ pub(crate) use self::media::{
 pub(crate) use self::retry_after::parse_retry_after;
 #[allow(unused_imports)]
 pub(crate) use self::retry_after::parse_retry_after_raw;
-pub(crate) use self::sse_driver::drive_sse_stream_with_options;
+#[cfg(test)]
+pub(crate) use self::sse_driver::drive_sse_bytes_stream;
 #[allow(unused_imports)]
-pub(crate) use self::sse_driver::{drive_sse_bytes_stream, drive_sse_stream};
+pub(crate) use self::sse_driver::{drive_sse_bytes_stream_into, drive_sse_stream};
+pub(crate) use self::sse_driver::{
+    drive_sse_stream_with_options, drive_sse_stream_with_options_into,
+};
 
 /// 请求构造会读取并校验本地 Blob、编码媒体、序列化大段历史，统一交给阻塞线程池。
 pub(crate) async fn encode_request(
     build: impl FnOnce() -> Value + Send + 'static,
 ) -> Result<Vec<u8>, ProviderError> {
-    tokio::task::spawn_blocking(move || serde_json::to_vec(&build()))
+    encode_request_bytes(move || serde_json::to_vec(&build())).await
+}
+
+/// 直接在阻塞线程池中将借用线协议结构体流式序列化为 JSON 字节（跳过中间 `serde_json::Value` DOM 树）。
+pub(crate) async fn encode_request_bytes(
+    build: impl FnOnce() -> Result<Vec<u8>, serde_json::Error> + Send + 'static,
+) -> Result<Vec<u8>, ProviderError> {
+    tokio::task::spawn_blocking(build)
         .await
         .map_err(|err| ProviderError::InvalidRequest {
             message: format!("request preparation task failed: {err}"),
@@ -43,6 +54,498 @@ pub(crate) async fn encode_request(
         .map_err(|err| ProviderError::InvalidRequest {
             message: format!("failed to encode provider request: {err}"),
         })
+}
+
+/// 零 DOM 容错字符串字段反序列化（等价于 `Value::as_str()`：仅字符串返回 `Some`，其他类型零分配跳过）。
+pub(crate) fn deserialize_opt_string_lenient<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptStringVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptStringVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value (string extracted, others ignored)")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(OptStringVisitor)
+}
+
+/// 零分配借用字符串字段反序列化（等价于 `Value::as_str()`：无转义 JSON 字符串直接借用，非字符串跳过）。
+pub(crate) fn deserialize_opt_cow_str_lenient<'de, D>(
+    deserializer: D,
+) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptCowStrVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptCowStrVisitor {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value (string extracted, others ignored)")
+        }
+
+        fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_owned())))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v)))
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(OptCowStrVisitor)
+}
+
+/// 零分配借用字符串包装器（等价于 `Value::as_str()`：无转义 JSON 字符串直接借用，非字符串零分配跳过）。
+#[derive(Debug, Default)]
+pub(crate) struct LenientCowStr<'a>(pub(crate) Option<Cow<'a, str>>);
+
+impl LenientCowStr<'_> {
+    pub(crate) fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for LenientCowStr<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_opt_cow_str_lenient(deserializer).map(Self)
+    }
+}
+
+/// 零 DOM 容错非负整数字段反序列化（等价于 `Value::as_u64()`）。
+pub(crate) fn deserialize_opt_u64_lenient<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptU64Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptU64Visitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value (u64 extracted, others ignored)")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(OptU64Visitor)
+}
+
+/// 兼容字符串或数字 `error.code` 的零 DOM 枚举（网关可能返回 `"rate_limit"` 或 `429`）。
+#[derive(Debug)]
+pub(crate) enum LenientErrorCode<'a> {
+    Str(Cow<'a, str>),
+    Num(u64),
+    Other,
+}
+
+impl LenientErrorCode<'_> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_ref()),
+            Self::Num(_) | Self::Other => None,
+        }
+    }
+
+    pub(crate) const fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Num(n) => Some(*n),
+            Self::Str(_) | Self::Other => None,
+        }
+    }
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for LenientErrorCode<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CodeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CodeVisitor {
+            type Value = LenientErrorCode<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("string, integer, or any JSON value")
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(LenientErrorCode::Str(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientErrorCode::Str(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientErrorCode::Str(Cow::Owned(v)))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LenientErrorCode::Num(v))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(u64::try_from(v).map_or(LenientErrorCode::Other, LenientErrorCode::Num))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(LenientErrorCode::Other)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(LenientErrorCode::Other)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientErrorCode::Other)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientErrorCode::Other)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientErrorCode::Other)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientErrorCode::Other)
+            }
+        }
+
+        deserializer.deserialize_any(CodeVisitor)
+    }
+}
+
+/// 容错嵌套对象包装器：若字段为 JSON 对象则反序列化为 `Some(T)`，若为 `null`/数组/原始值则零分配跳过返回 `None`。
+#[derive(Debug)]
+pub(crate) struct LenientMap<T>(pub(crate) Option<T>);
+
+impl<T> Default for LenientMap<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for LenientMap<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MapOrIgnore<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for MapOrIgnore<T> {
+            type Value = LenientMap<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("JSON object or ignored non-object value")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(|val| LenientMap(Some(val)))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(LenientMap(None))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientMap(None))
+            }
+        }
+
+        deserializer.deserialize_any(MapOrIgnore(std::marker::PhantomData))
+    }
+}
+
+/// 容错数组包装器：若字段为 JSON 数组则反序列化为 `Some(Vec<T>)`，若为 `null`/对象/原始值则零分配跳过返回 `None`。
+#[derive(Debug)]
+pub(crate) struct LenientSeq<T>(pub(crate) Option<Vec<T>>);
+
+impl<T> Default for LenientSeq<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for LenientSeq<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SeqOrIgnore<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for SeqOrIgnore<T> {
+            type Value = LenientSeq<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("JSON array or ignored non-array value")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(16));
+                while let Some(elem) = seq.next_element::<T>()? {
+                    items.push(elem);
+                }
+                Ok(LenientSeq(Some(items)))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientSeq(None))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientSeq(None))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(LenientSeq(None))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(LenientSeq(None))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(LenientSeq(None))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(LenientSeq(None))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(LenientSeq(None))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientSeq(None))
+            }
+        }
+
+        deserializer.deserialize_any(SeqOrIgnore(std::marker::PhantomData))
+    }
 }
 
 /// 默认 HTTP 建立连接超时。
@@ -341,6 +844,182 @@ pub(crate) fn normalize_tool_use_input(input: &Value) -> Cow<'_, Value> {
         Cow::Borrowed(input)
     } else {
         Cow::Owned(json!({ "_invalid_input": input }))
+    }
+}
+
+/// 零克隆规范化 `ToolUse::input` 序列化包装器：合法 JSON 对象直接借用原引用，
+/// 非法值流式写成 `{ "_invalid_input": ... }`。
+pub(crate) struct NormalizedToolInput<'a>(&'a Value);
+
+impl<'a> NormalizedToolInput<'a> {
+    pub(crate) const fn new(input: &'a Value) -> Self {
+        Self(input)
+    }
+}
+
+impl serde::Serialize for NormalizedToolInput<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.is_object() {
+            self.0.serialize(serializer)
+        } else {
+            use serde::ser::SerializeMap;
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry("_invalid_input", self.0)?;
+            map.end()
+        }
+    }
+}
+
+/// 粗略估算请求 JSON 序列化字节容量，预分配缓冲区以消除 `Vec` 几何倍增重分配。
+pub(crate) fn estimate_request_json_capacity(request: &medal_core::ModelRequest) -> usize {
+    let mut cap = 512usize.saturating_add(request.system_prompt.len());
+    cap = cap.saturating_add(request.tools.len().saturating_mul(256));
+    for msg in &request.messages {
+        cap = cap.saturating_add(64);
+        for block in &msg.content {
+            match block {
+                medal_protocol::ContentBlock::Text { text } => {
+                    cap = cap.saturating_add(text.len().saturating_add(32));
+                }
+                medal_protocol::ContentBlock::Thinking {
+                    text, signature, ..
+                } => {
+                    let sig_len = signature.as_ref().map_or(0, String::len);
+                    cap = cap.saturating_add(text.len().saturating_add(sig_len).saturating_add(64));
+                }
+                medal_protocol::ContentBlock::ToolUse { name, .. } => {
+                    cap = cap.saturating_add(name.len().saturating_add(192));
+                }
+                medal_protocol::ContentBlock::ToolResult { content, .. } => {
+                    cap = cap.saturating_add(96);
+                    for item in content {
+                        if let medal_protocol::ToolOutputBlock::Text { text } = item {
+                            cap = cap.saturating_add(text.len());
+                        }
+                    }
+                }
+                medal_protocol::ContentBlock::Image { source, .. }
+                | medal_protocol::ContentBlock::Document { source, .. } => {
+                    let b64_est = source.approx_byte_len().saturating_mul(4) / 3;
+                    cap = cap.saturating_add(b64_est.saturating_add(128));
+                }
+                _ => {
+                    cap = cap.saturating_add(64);
+                }
+            }
+        }
+    }
+    cap.saturating_add(cap / 8).min(32 * 1024 * 1024)
+}
+
+/// 预分配容量并流式序列化为紧凑 JSON 字节（跳过中间 `serde_json::Value` DOM 树）。
+pub(crate) fn serialize_json_with_capacity<T: serde::Serialize>(
+    cap: usize,
+    value: &T,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut buf = Vec::with_capacity(cap);
+    serde_json::to_writer(&mut buf, value)?;
+    Ok(buf)
+}
+
+/// 借用优先的 `join_text_blocks`：单文本块零分配借用，多块回退拼接。
+pub(crate) fn join_text_blocks_cow(blocks: &[medal_protocol::ContentBlock]) -> Cow<'_, str> {
+    let mut first: Option<&str> = None;
+    for block in blocks {
+        if let medal_protocol::ContentBlock::Text { text } = block {
+            if first.is_some() {
+                return Cow::Owned(join_text_blocks(blocks));
+            }
+            if !text.is_empty() {
+                first = Some(text.as_str());
+            }
+        }
+    }
+    Cow::Borrowed(first.unwrap_or(""))
+}
+
+/// 借用优先的 `join_thinking_blocks`：单非空思考块零分配借用，多块回退拼接。
+pub(crate) fn join_thinking_blocks_cow(blocks: &[medal_protocol::ContentBlock]) -> Cow<'_, str> {
+    let mut first: Option<&str> = None;
+    for block in blocks {
+        if let medal_protocol::ContentBlock::Thinking {
+            text,
+            redacted: false,
+            ..
+        } = block
+            && !text.is_empty()
+        {
+            if first.is_some() {
+                return Cow::Owned(join_thinking_blocks(blocks));
+            }
+            first = Some(text.as_str());
+        }
+    }
+    Cow::Borrowed(first.unwrap_or(""))
+}
+
+/// 借用优先的 `render_tool_output_text`：单纯文本输出块零分配借用。
+pub(crate) fn render_tool_output_text_cow(
+    blocks: &[medal_protocol::ToolOutputBlock],
+) -> Cow<'_, str> {
+    match blocks {
+        [] => Cow::Borrowed(""),
+        [medal_protocol::ToolOutputBlock::Text { text }] => Cow::Borrowed(text.as_str()),
+        _ => Cow::Owned(render_tool_output_text(blocks)),
+    }
+}
+
+/// 借用优先的 `render_tool_output_with_status`：非错误单文本输出零分配借用。
+pub(crate) fn render_tool_output_with_status_cow(
+    blocks: &[medal_protocol::ToolOutputBlock],
+    is_error: bool,
+) -> Cow<'_, str> {
+    let text = render_tool_output_text_cow(blocks);
+    if !is_error {
+        return text;
+    }
+    if text.is_empty() {
+        Cow::Borrowed("[ERROR]")
+    } else if text.starts_with("[ERROR]") {
+        text
+    } else {
+        Cow::Owned(format!("[ERROR]\n{text}"))
+    }
+}
+
+/// 借用优先的 `resolve_media_to_base64`：内联 Base64 零克隆借用。
+pub(crate) fn resolve_media_to_base64_cow(
+    source: &medal_protocol::MediaSource,
+) -> Option<Cow<'_, str>> {
+    match source {
+        medal_protocol::MediaSource::Base64 { data } => Some(Cow::Borrowed(data.as_str())),
+        other => resolve_media_to_base64(other).map(Cow::Owned),
+    }
+}
+
+/// 借用优先的 `resolve_media_to_data_url`：远端 URL 零克隆借用，内联 Base64 单次预分配构造。
+pub(crate) fn resolve_media_to_data_url_cow<'a>(
+    media_type: &str,
+    source: &'a medal_protocol::MediaSource,
+) -> Option<Cow<'a, str>> {
+    match source {
+        medal_protocol::MediaSource::Url { url } => Some(Cow::Borrowed(url.as_str())),
+        medal_protocol::MediaSource::Base64 { data } => {
+            let mut out = String::with_capacity(13 + media_type.len() + data.len());
+            out.push_str("data:");
+            out.push_str(media_type);
+            out.push_str(";base64,");
+            out.push_str(data);
+            Some(Cow::Owned(out))
+        }
+        other => resolve_media_to_base64(other).map(|b64| {
+            let mut out = String::with_capacity(13 + media_type.len() + b64.len());
+            out.push_str("data:");
+            out.push_str(media_type);
+            out.push_str(";base64,");
+            out.push_str(&b64);
+            Cow::Owned(out)
+        }),
     }
 }
 

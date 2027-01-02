@@ -7,7 +7,7 @@ use futures::{Stream, StreamExt, stream};
 use medal_core::{BoxStream, ModelStreamEvent, ProviderError};
 
 use super::{DEFAULT_SSE_IDLE_TIMEOUT, map_reqwest_error};
-use crate::sse::{DEFAULT_MAX_SSE_BUFFER_BYTES, SseDecoder, SseFrame};
+use crate::sse::{DEFAULT_MAX_SSE_BUFFER_BYTES, SseDecoder};
 
 /// 驱动任意 SSE 字节流，按事件调用 `parse_fn` 产出一一对应的 [`ModelStreamEvent`] 流。
 #[allow(dead_code)]
@@ -36,7 +36,7 @@ pub(crate) fn drive_sse_stream_with_options<S, F, E>(
     response: reqwest::Response,
     state: S,
     idle_timeout: Duration,
-    parse_fn: F,
+    mut parse_fn: F,
     on_eof: E,
 ) -> BoxStream<'static, Result<ModelStreamEvent, ProviderError>>
 where
@@ -44,10 +44,38 @@ where
     F: FnMut(&mut S, &str, &str) -> Result<Vec<ModelStreamEvent>, ProviderError> + Send + 'static,
     E: FnOnce(&mut S) -> Vec<ModelStreamEvent> + Send + 'static,
 {
+    drive_sse_stream_with_options_into(
+        response,
+        state,
+        idle_timeout,
+        move |st, evt, data, out| {
+            let evts = parse_fn(st, evt, data)?;
+            out.extend(evts);
+            Ok(())
+        },
+        on_eof,
+    )
+}
+
+/// 零中间 `Vec<ModelStreamEvent>` 分配的 SSE 流驱动入口：直接将解析出的事件追加到复用输出缓冲。
+pub(crate) fn drive_sse_stream_with_options_into<S, F, E>(
+    response: reqwest::Response,
+    state: S,
+    idle_timeout: Duration,
+    parse_fn: F,
+    on_eof: E,
+) -> BoxStream<'static, Result<ModelStreamEvent, ProviderError>>
+where
+    S: Send + 'static,
+    F: FnMut(&mut S, &str, &str, &mut Vec<ModelStreamEvent>) -> Result<(), ProviderError>
+        + Send
+        + 'static,
+    E: FnOnce(&mut S) -> Vec<ModelStreamEvent> + Send + 'static,
+{
     let raw_bytes = response
         .bytes_stream()
         .map(|res| res.map_err(map_reqwest_error));
-    drive_sse_bytes_stream(raw_bytes, state, idle_timeout, parse_fn, on_eof)
+    drive_sse_bytes_stream_into(raw_bytes, state, idle_timeout, parse_fn, on_eof)
 }
 
 fn format_timeout_duration(dur: Duration) -> String {
@@ -79,6 +107,7 @@ struct SseDriverState<S, F, E> {
     parser_state: S,
     parse_fn: F,
     on_eof: Option<E>,
+    parse_buf: Vec<ModelStreamEvent>,
     queue: VecDeque<Result<ModelStreamEvent, ProviderError>>,
     emitted_any_content: bool,
     saw_done: bool,
@@ -87,9 +116,10 @@ struct SseDriverState<S, F, E> {
 
 impl<S, F, E> SseDriverState<S, F, E>
 where
-    F: FnMut(&mut S, &str, &str) -> Result<Vec<ModelStreamEvent>, ProviderError>,
+    F: FnMut(&mut S, &str, &str, &mut Vec<ModelStreamEvent>) -> Result<(), ProviderError>,
+    E: FnOnce(&mut S) -> Vec<ModelStreamEvent>,
 {
-    fn record_events(&mut self, events: Vec<ModelStreamEvent>) {
+    fn record_events(&mut self, events: impl IntoIterator<Item = ModelStreamEvent>) {
         for ev in events {
             if is_content_event(&ev) {
                 self.emitted_any_content = true;
@@ -101,29 +131,127 @@ where
         }
     }
 
-    fn process_frames(&mut self, frames: Vec<SseFrame>) -> bool {
-        for frame in frames {
-            match frame {
-                // 注释保活帧不重置实质数据截止时间，防止远端无限发 `: ping` 导致永久挂起。
-                SseFrame::Comment(_) => {}
-                SseFrame::Event(evt) => {
-                    self.data_deadline = tokio::time::Instant::now() + self.idle_timeout;
-                    match (self.parse_fn)(&mut self.parser_state, &evt.event, &evt.data) {
-                        Ok(events) => self.record_events(events),
-                        Err(err) => {
-                            self.done = true;
-                            self.queue.push_back(Err(err));
-                            return false;
-                        }
-                    }
+    fn feed_chunk(&mut self, chunk: &[u8]) {
+        let mut saw_event = false;
+        let Self {
+            decoder,
+            parser_state,
+            parse_fn,
+            parse_buf,
+            queue,
+            emitted_any_content,
+            saw_done,
+            done,
+            ..
+        } = self;
+
+        let res = decoder.feed_events(chunk, |event, data| {
+            saw_event = true;
+            parse_buf.clear();
+            parse_fn(parser_state, event, data, parse_buf)?;
+            for ev in parse_buf.drain(..) {
+                if is_content_event(&ev) {
+                    *emitted_any_content = true;
                 }
+                if matches!(ev, ModelStreamEvent::Done { .. }) {
+                    *saw_done = true;
+                }
+                queue.push_back(Ok(ev));
+            }
+            Ok(())
+        });
+
+        if saw_event {
+            // 仅在收到实质 SSE 数据事件的分片上重置空闲截止时间（每分片一次时钟读取）
+            self.data_deadline = tokio::time::Instant::now() + self.idle_timeout;
+        }
+        if let Err(err) = res {
+            *done = true;
+            queue.push_back(Err(err));
+        }
+    }
+
+    fn finish_eof(&mut self) {
+        self.done = true;
+        let mut had_error = false;
+        {
+            let Self {
+                decoder,
+                parser_state,
+                parse_fn,
+                parse_buf,
+                queue,
+                emitted_any_content,
+                saw_done,
+                ..
+            } = self;
+            if let Err(err) = decoder.finish_events(|event, data| {
+                parse_buf.clear();
+                parse_fn(parser_state, event, data, parse_buf)?;
+                for ev in parse_buf.drain(..) {
+                    if is_content_event(&ev) {
+                        *emitted_any_content = true;
+                    }
+                    if matches!(ev, ModelStreamEvent::Done { .. }) {
+                        *saw_done = true;
+                    }
+                    queue.push_back(Ok(ev));
+                }
+                Ok(())
+            }) {
+                had_error = true;
+                queue.push_back(Err(err));
             }
         }
-        true
+
+        if !had_error && let Some(cb) = self.on_eof.take() {
+            let eof_events = cb(&mut self.parser_state);
+            self.record_events(eof_events);
+        }
+
+        if !had_error && !self.saw_done {
+            if self.emitted_any_content {
+                self.queue.push_back(Err(ProviderError::StreamInterrupted {
+                    message: "SSE stream ended prematurely before Done".to_owned(),
+                }));
+            } else {
+                self.queue.push_back(Err(ProviderError::Transient {
+                    status: None,
+                    message: "SSE stream disconnected before receiving any content".to_owned(),
+                }));
+            }
+        }
     }
 }
 
+#[cfg(test)]
 pub(crate) fn drive_sse_bytes_stream<St, S, F, E>(
+    byte_stream: St,
+    state: S,
+    idle_timeout: Duration,
+    mut parse_fn: F,
+    on_eof: E,
+) -> BoxStream<'static, Result<ModelStreamEvent, ProviderError>>
+where
+    St: Stream<Item = Result<Bytes, ProviderError>> + Send + 'static,
+    S: Send + 'static,
+    F: FnMut(&mut S, &str, &str) -> Result<Vec<ModelStreamEvent>, ProviderError> + Send + 'static,
+    E: FnOnce(&mut S) -> Vec<ModelStreamEvent> + Send + 'static,
+{
+    drive_sse_bytes_stream_into(
+        byte_stream,
+        state,
+        idle_timeout,
+        move |st, evt, data, out| {
+            let evts = parse_fn(st, evt, data)?;
+            out.extend(evts);
+            Ok(())
+        },
+        on_eof,
+    )
+}
+
+pub(crate) fn drive_sse_bytes_stream_into<St, S, F, E>(
     byte_stream: St,
     state: S,
     idle_timeout: Duration,
@@ -133,7 +261,9 @@ pub(crate) fn drive_sse_bytes_stream<St, S, F, E>(
 where
     St: Stream<Item = Result<Bytes, ProviderError>> + Send + 'static,
     S: Send + 'static,
-    F: FnMut(&mut S, &str, &str) -> Result<Vec<ModelStreamEvent>, ProviderError> + Send + 'static,
+    F: FnMut(&mut S, &str, &str, &mut Vec<ModelStreamEvent>) -> Result<(), ProviderError>
+        + Send
+        + 'static,
     E: FnOnce(&mut S) -> Vec<ModelStreamEvent> + Send + 'static,
 {
     let driver = SseDriverState {
@@ -144,7 +274,8 @@ where
         parser_state: state,
         parse_fn,
         on_eof: Some(on_eof),
-        queue: VecDeque::new(),
+        parse_buf: Vec::with_capacity(4),
+        queue: VecDeque::with_capacity(16),
         emitted_any_content: false,
         saw_done: false,
         done: false,
@@ -170,15 +301,7 @@ where
                         ),
                     }));
                 }
-                Ok(Some(Ok(chunk))) => match drv.decoder.feed(&chunk) {
-                    Ok(frames) => {
-                        let _ = drv.process_frames(frames);
-                    }
-                    Err(err) => {
-                        drv.done = true;
-                        drv.queue.push_back(Err(err));
-                    }
-                },
+                Ok(Some(Ok(chunk))) => drv.feed_chunk(&chunk),
                 Ok(Some(Err(transport_err))) => {
                     drv.done = true;
                     let mapped = match transport_err {
@@ -197,39 +320,7 @@ where
                     drv.queue.push_back(Err(mapped));
                 }
                 Ok(None) => {
-                    drv.done = true;
-                    let mut had_error = false;
-                    match drv.decoder.finish() {
-                        Ok(frames) => {
-                            if !drv.process_frames(frames) {
-                                had_error = true;
-                            }
-                        }
-                        Err(err) => {
-                            had_error = true;
-                            drv.queue.push_back(Err(err));
-                        }
-                    }
-
-                    if !had_error && let Some(cb) = drv.on_eof.take() {
-                        let eof_events = cb(&mut drv.parser_state);
-                        drv.record_events(eof_events);
-                    }
-
-                    if !had_error && !drv.saw_done {
-                        if drv.emitted_any_content {
-                            drv.queue.push_back(Err(ProviderError::StreamInterrupted {
-                                message: "SSE stream ended prematurely before Done".to_owned(),
-                            }));
-                        } else {
-                            drv.queue.push_back(Err(ProviderError::Transient {
-                                status: None,
-                                message: "SSE stream disconnected before receiving any content"
-                                    .to_owned(),
-                            }));
-                        }
-                    }
-
+                    drv.finish_eof();
                     if drv.queue.is_empty() {
                         return None;
                     }

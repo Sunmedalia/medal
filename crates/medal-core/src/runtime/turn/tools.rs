@@ -18,10 +18,15 @@ impl TurnRunner {
             .max_turn_duration
             .map(|limit| limit.saturating_sub(started.elapsed()));
         let tool_cancel = self.cancel.child_token();
+        let observed_calls: Vec<crate::runtime::guardrails::ObservedToolCall> = step
+            .tool_calls
+            .iter()
+            .map(crate::runtime::guardrails::ObservedToolCall::from_call)
+            .collect();
         let (outcomes, failure, timed_out) = self
             .execute_batches_bounded(
                 turn_id,
-                step.tool_calls.clone(),
+                step.tool_calls,
                 &step.malformed_inputs,
                 &tool_cancel,
                 remaining,
@@ -29,10 +34,10 @@ impl TurnRunner {
             .await;
         if self.pipeline.approvals.router.is_some() {
             let recent = &mut self.pipeline.recent_tools;
-            recent.extend(step.tool_calls.iter().map(|call| call.name.clone()));
+            recent.extend(observed_calls.iter().map(|call| call.name.clone()));
             recent.drain(..recent.len().saturating_sub(8));
         }
-        let verdict = detector.observe_step(&step.tool_calls, &outcomes);
+        let verdict = detector.observe_prepared_step(&observed_calls, &outcomes);
 
         // Even an interrupted batch must close every ToolUse before a new user message.
         let delegated = match self.persist_tool_outcomes(turn_id, outcomes).await {

@@ -79,15 +79,47 @@ impl EventStreamDecoder {
     }
 }
 
-/// 纯安全 Rust IEEE 802.3 CRC32 计算（用于 AWS EventStream prelude/message 帧校验）。
-pub(super) fn ieee_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
+/// 4 路查表法（Slice-by-4）IEEE 802.3 CRC32 常量查找表（零 `unsafe`、编译期生成）。
+const CRC32_TABLES: [[u32; 256]; 4] = {
+    let mut tables = [[0u32; 256]; 4];
+    let mut i = 0u32;
+    while i < 256 {
+        let mut crc = i;
+        let mut bit = 0;
+        while bit < 8 {
             let mask = (crc & 1).wrapping_neg();
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
         }
+        tables[0][i as usize] = crc;
+        i += 1;
+    }
+    let mut t = 1usize;
+    while t < 4 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
+/// 纯安全 Rust IEEE 802.3 CRC32 计算（Slice-by-4 查表加速，用于 AWS EventStream prelude/message 帧校验）。
+pub(super) fn ieee_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    let (chunks, remainder) = data.as_chunks::<4>();
+    for &chunk in chunks {
+        let word = crc ^ u32::from_le_bytes(chunk);
+        crc = CRC32_TABLES[3][(word & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((word >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((word >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(word >> 24) as usize];
+    }
+    for &byte in remainder {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize];
     }
     !crc
 }
@@ -328,4 +360,32 @@ where
             }
         },
     ))
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use std::time::Instant;
+
+    use super::ieee_crc32;
+
+    #[test]
+    #[ignore = "micro-benchmark for Bedrock EventStream IEEE CRC32"]
+    fn bench_bedrock_ieee_crc32() {
+        let payload: Vec<u8> = (0..16 * 1024 * 1024)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        let mut samples = Vec::new();
+        let mut last = 0u32;
+        for _ in 0..9 {
+            let t = Instant::now();
+            last ^= ieee_crc32(&payload);
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        std::hint::black_box(last);
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "BENCH_BEDROCK crc32_16mib_ms={:.3} checksum={last:#010x}",
+            samples[samples.len() / 2]
+        );
+    }
 }
