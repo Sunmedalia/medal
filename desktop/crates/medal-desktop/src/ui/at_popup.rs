@@ -10,6 +10,7 @@ use gpui::{
 use crate::runtime::workspace_index::WorkspaceIndexHandle;
 use crate::state::types::WorkspaceFileMatch;
 use crate::theme::MedalTheme;
+use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{BadgeTone, chrome, utf16};
 
 /// Maximum number of fuzzy-matched workspace entries displayed in [`AtPopupView`].
@@ -211,7 +212,10 @@ pub fn format_at_replacement(relative_path: &str, is_dir: bool) -> String {
         trimmed.to_owned()
     };
 
-    if normalized.chars().any(char::is_whitespace) {
+    if normalized
+        .chars()
+        .any(|c| c.is_whitespace() || is_bare_at_terminator(c))
+    {
         format!("@\"{normalized}\" ")
     } else {
         format!("@{normalized} ")
@@ -257,38 +261,53 @@ impl AtPopupView {
         span: Option<AtMentionSpan>,
         index: Option<&WorkspaceIndexHandle>,
     ) {
+        let _ = self.update_from_span_changed(span, index);
+    }
+
+    /// Refresh candidate matches and return `true` only when visible popup state changed.
+    pub fn update_from_span_changed(
+        &mut self,
+        span: Option<AtMentionSpan>,
+        index: Option<&WorkspaceIndexHandle>,
+    ) -> bool {
         let Some(span) = span else {
-            self.dismiss();
-            return;
+            return self.dismiss_changed();
         };
 
         let Some(handle) = index else {
-            self.dismiss();
-            return;
+            return self.dismiss_changed();
         };
 
         let matches = handle.search(&span.query, MAX_AT_POPUP_ITEMS);
         let indexing = !handle.is_ready();
-        self.set_matches(Some(span), matches, indexing);
+        self.set_matches_changed(Some(span), matches, indexing)
     }
 
     /// Directly set the popup span and candidate list (useful for unit tests and custom providers).
     pub fn set_matches(
         &mut self,
         span: Option<AtMentionSpan>,
-        mut matches: Vec<WorkspaceFileMatch>,
+        matches: Vec<WorkspaceFileMatch>,
         indexing: bool,
     ) {
+        let _ = self.set_matches_changed(span, matches, indexing);
+    }
+
+    /// Update the popup span and candidate list, returning `true` iff any rendered field changed.
+    pub fn set_matches_changed(
+        &mut self,
+        span: Option<AtMentionSpan>,
+        mut matches: Vec<WorkspaceFileMatch>,
+        indexing: bool,
+    ) -> bool {
         let Some(span) = span else {
-            self.dismiss();
-            return;
+            return self.dismiss_changed();
         };
 
         matches.truncate(MAX_AT_POPUP_ITEMS);
 
         if matches.is_empty() && !indexing {
-            self.dismiss();
-            return;
+            return self.dismiss_changed();
         }
 
         let prev_selected_path = self
@@ -296,21 +315,28 @@ impl AtPopupView {
             .get(self.selected_index)
             .map(|m| m.relative_path.clone());
 
-        self.span = Some(span);
-        self.matches = matches;
-        self.indexing = indexing;
-
-        if self.matches.is_empty() {
-            self.selected_index = 0;
+        let next_selected_index = if matches.is_empty() {
+            0
         } else if let Some(prev) = prev_selected_path
-            && let Some(pos) = self.matches.iter().position(|m| m.relative_path == prev)
+            && let Some(pos) = matches.iter().position(|m| m.relative_path == prev)
         {
-            self.selected_index = pos;
+            pos
         } else {
-            self.selected_index = self
-                .selected_index
-                .min(self.matches.len().saturating_sub(1));
+            self.selected_index.min(matches.len().saturating_sub(1))
+        };
+
+        let changed = self.span.as_ref() != Some(&span)
+            || self.matches != matches
+            || self.selected_index != next_selected_index
+            || self.indexing != indexing;
+
+        if changed {
+            self.span = Some(span);
+            self.matches = matches;
+            self.selected_index = next_selected_index;
+            self.indexing = indexing;
         }
+        changed
     }
 
     /// Whether the popup should be rendered above the composer.
@@ -379,10 +405,22 @@ impl AtPopupView {
 
     /// Close the popup and clear its active mention state.
     pub fn dismiss(&mut self) {
-        self.span = None;
-        self.matches.clear();
-        self.selected_index = 0;
-        self.indexing = false;
+        let _ = self.dismiss_changed();
+    }
+
+    /// Close the popup and return `true` if it previously held open mention state.
+    pub fn dismiss_changed(&mut self) -> bool {
+        let had_state = self.span.is_some()
+            || !self.matches.is_empty()
+            || self.selected_index != 0
+            || self.indexing;
+        if had_state {
+            self.span = None;
+            self.matches.clear();
+            self.selected_index = 0;
+            self.indexing = false;
+        }
+        had_state
     }
 
     fn render_row(
@@ -390,9 +428,9 @@ impl AtPopupView {
         item: &WorkspaceFileMatch,
         is_selected: bool,
         theme: &MedalTheme,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
-        let (badge_label, badge_tone) = entry_kind_badge(&item.relative_path, item.is_dir);
+        let (icon_name, icon_color) = entry_kind_icon(&item.relative_path, item.is_dir, theme);
         let (file_name, parent_dir) = split_display_path(&item.relative_path, item.is_dir);
         let row_bg = if is_selected {
             theme.bg_surface_active
@@ -441,7 +479,7 @@ impl AtPopupView {
                     .flex()
                     .items_center()
                     .gap(MedalTheme::space_2())
-                    .child(chrome::badge(badge_label, badge_tone, theme))
+                    .child(icons::icon_sm(icon_name, icon_color))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -505,9 +543,8 @@ impl Render for AtPopupView {
                     .child("Indexing workspace files..."),
             );
         } else {
-            let items = self.matches.clone();
             let selected = self.selected_index;
-            for (idx, item) in items.iter().enumerate() {
+            for (idx, item) in self.matches.iter().enumerate() {
                 list = list.child(Self::render_row(idx, item, idx == selected, &theme, cx));
             }
         }
@@ -532,7 +569,8 @@ impl Render for AtPopupView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(MedalTheme::space_2())
+                            .gap(px(6.0))
+                            .child(icons::icon_xs(IconName::Search, theme.text_muted))
                             .child(
                                 div()
                                     .text_size(MedalTheme::text_xs())
@@ -547,24 +585,30 @@ impl Render for AtPopupView {
     }
 }
 
-fn entry_kind_badge(relative_path: &str, is_dir: bool) -> (&'static str, BadgeTone) {
+fn entry_kind_icon(
+    relative_path: &str,
+    is_dir: bool,
+    theme: &MedalTheme,
+) -> (IconName, gpui::Hsla) {
     if is_dir {
-        return ("DIR", BadgeTone::Info);
+        return (IconName::Folder, theme.info);
     }
     let ext = std::path::Path::new(relative_path)
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
-        Some("rs") => ("RS", BadgeTone::Accent),
-        Some("ts" | "tsx" | "js" | "jsx") => ("JS", BadgeTone::Warning),
-        Some("py") => ("PY", BadgeTone::Info),
-        Some("toml" | "json" | "yaml" | "yml") => ("CFG", BadgeTone::Neutral),
-        Some("md" | "txt") => ("DOC", BadgeTone::Neutral),
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp") => ("IMG", BadgeTone::Success),
-        Some("pdf") => ("PDF", BadgeTone::Warning),
-        Some("ipynb") => ("NB", BadgeTone::Info),
-        _ => ("FILE", BadgeTone::Neutral),
+        Some("rs") => (IconName::FileCode, theme.accent),
+        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") => (IconName::FileCode, theme.warning),
+        Some(
+            "py" | "go" | "c" | "cpp" | "h" | "hpp" | "java" | "kt" | "rb" | "swift" | "sh" | "zsh",
+        ) => (IconName::FileCode, theme.info),
+        Some("toml" | "json" | "yaml" | "yml" | "xml" | "html" | "css" | "sql" | "ipynb") => {
+            (IconName::FileCode, theme.text_secondary)
+        }
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") => (IconName::Image, theme.success),
+        Some("md" | "txt" | "pdf") => (IconName::FileText, theme.text_secondary),
+        _ => (IconName::File, theme.text_muted),
     }
 }
 

@@ -18,9 +18,20 @@ use serde_json::Value;
 use crate::runtime::protocol::AttachmentDraft;
 use crate::state::types::{DesktopTranscriptItem, ToolCardState, ToolStatus, UserAttachmentChip};
 
-/// Maximum decoded byte length accepted when decoding inline Base64 image previews during
-/// hydration (16 MiB cap guards against corrupted or adversarial session logs).
-const MAX_INLINE_IMAGE_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum decoded byte length accepted for a single inline Base64 image preview during hydration.
+const MAX_INLINE_IMAGE_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
+
+/// Rolling session-wide RAM budget across all retained inline `UserAttachmentChip::preview_bytes`.
+/// Older messages drop their decoded preview bytes first while preserving metadata chips.
+pub const MAX_SESSION_IMAGE_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum UTF-8 byte length retained per JSON string leaf inside a settled non-diff tool card's
+/// `input` (prevents 200 KiB `write_file` payloads from staying resident forever in transcript RAM).
+pub const MAX_SETTLED_INPUT_STRING_BYTES: usize = 4 * 1024;
+
+/// Maximum UTF-8 byte length retained per JSON string leaf inside a settled diff-bearing tool card
+/// (the diff itself is already rendered; short metadata like `path` is preserved).
+const MAX_SETTLED_DIFF_INPUT_STRING_BYTES: usize = 256;
 
 /// Maximum character width for single-line output previews stored on collapsed tool cards.
 const MAX_OUTPUT_PREVIEW_CHARS: usize = 160;
@@ -50,6 +61,7 @@ pub fn hydrate_entries(
 
 /// Reconstruct [`DesktopTranscriptItem`] rows starting item IDs from `*next_id` and advancing it
 /// monotonically so subsequent live streaming items never collide with hydrated IDs.
+#[allow(clippy::too_many_lines)]
 pub fn hydrate_entries_with_id_start(
     entries: &[SessionEntry],
     pricing: Option<ModelPricing>,
@@ -58,10 +70,52 @@ pub fn hydrate_entries_with_id_start(
     let mut out = Vec::new();
     let mut pending_tools: HashMap<ToolCallId, PendingHydratedTool> = HashMap::new();
     let mut turn_usage: HashMap<TurnId, TokenUsage> = HashMap::new();
+    let mut open_turn: Option<(TurnId, StopReason)> = None;
 
-    for entry in entries {
+    let flush_open_turn = |open_turn: &mut Option<(TurnId, StopReason)>,
+                           turn_usage: &mut HashMap<TurnId, TokenUsage>,
+                           out: &mut Vec<DesktopTranscriptItem>,
+                           next_id: &mut u64| {
+        if let Some((turn_id, stop_reason)) = open_turn.take() {
+            let total_usage = turn_usage.remove(&turn_id).unwrap_or_default();
+            let estimated_cost_usd = pricing.map(|p| p.estimate_cost_usd(total_usage));
+            let resolved_stop = if stop_reason == StopReason::ToolUse {
+                StopReason::Cancelled
+            } else {
+                stop_reason
+            };
+            out.push(DesktopTranscriptItem::TurnFooter {
+                id: alloc_id(next_id),
+                turn_id,
+                usage: total_usage,
+                stop_reason: resolved_stop,
+                duration_ms: None,
+                estimated_cost_usd,
+            });
+        }
+    };
+
+    for (idx, entry) in entries.iter().enumerate() {
         match &entry.payload {
             EntryPayload::UserMessage { content } => {
+                // Keep `open_turn` open only for an intra-turn steer whose next assistant message
+                // continues the same `TurnId`; otherwise flush so cancelled `ToolUse` turns never
+                // leak their footer below a subsequent turn's user bubble.
+                let continues_same_turn = open_turn.is_some_and(|(open_id, _)| {
+                    entries[idx + 1..]
+                        .iter()
+                        .take_while(|e| {
+                            !matches!(e.payload, EntryPayload::CompactionCheckpoint { .. })
+                        })
+                        .find_map(|e| match e.payload {
+                            EntryPayload::AssistantMessage { turn_id, .. } => Some(turn_id),
+                            _ => None,
+                        })
+                        == Some(open_id)
+                });
+                if !continues_same_turn {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 hydrate_user_message(&mut out, entry, content, next_id);
             }
             EntryPayload::AssistantMessage {
@@ -70,6 +124,9 @@ pub fn hydrate_entries_with_id_start(
                 usage,
                 stop_reason,
             } => {
+                if open_turn.is_some_and(|(prev_turn, _)| prev_turn != *turn_id) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 hydrate_assistant_message(
                     &mut out,
                     &mut pending_tools,
@@ -77,14 +134,20 @@ pub fn hydrate_entries_with_id_start(
                     *turn_id,
                     content,
                     *usage,
-                    *stop_reason,
-                    pricing,
                     next_id,
                 );
+                open_turn = Some((*turn_id, *stop_reason));
             }
             EntryPayload::ToolResults {
-                turn_id, results, ..
+                turn_id,
+                results,
+                delegated_usage,
+                ..
             } => {
+                turn_usage
+                    .entry(*turn_id)
+                    .or_default()
+                    .accumulate(delegated_usage);
                 hydrate_tool_results(&mut out, &mut pending_tools, *turn_id, results, next_id);
             }
             EntryPayload::CompactionCheckpoint {
@@ -92,6 +155,7 @@ pub fn hydrate_entries_with_id_start(
                 estimated_tokens,
                 ..
             } => {
+                flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
                 let preview = collapse_whitespace_preview(summary, MAX_COMPACTION_PREVIEW_CHARS);
                 out.push(DesktopTranscriptItem::CompactionDivider {
                     id: alloc_id(next_id),
@@ -118,6 +182,9 @@ pub fn hydrate_entries_with_id_start(
                 current,
                 provider,
             } => {
+                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 hydrate_model_change(&mut out, previous, current, provider.as_deref(), next_id);
             }
             EntryPayload::ModelAndPolicyChanged {
@@ -127,6 +194,9 @@ pub fn hydrate_entries_with_id_start(
                 previous_mode,
                 current_mode,
             } => {
+                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 hydrate_model_change(&mut out, previous, current, provider.as_deref(), next_id);
                 push_notice(
                     &mut out,
@@ -136,10 +206,16 @@ pub fn hydrate_entries_with_id_start(
                 );
             }
             EntryPayload::ThinkingChanged { thinking } => {
+                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 let desc = format_thinking_label(thinking);
                 push_notice(&mut out, format!("thinking effort: {desc}"), false, next_id);
             }
             EntryPayload::PolicyModeChanged { previous, current } => {
+                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 push_notice(
                     &mut out,
                     format!("policy mode: {previous:?} -> {current:?}"),
@@ -148,13 +224,75 @@ pub fn hydrate_entries_with_id_start(
                 );
             }
             EntryPayload::SessionRenamed { title } => {
+                if open_turn.is_some_and(|(_, sr)| sr != StopReason::ToolUse) {
+                    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+                }
                 push_notice(&mut out, format!("session title: {title}"), false, next_id);
             }
             _ => {}
         }
     }
 
+    flush_open_turn(&mut open_turn, &mut turn_usage, &mut out, next_id);
+    enforce_image_preview_budget(&mut out, MAX_SESSION_IMAGE_PREVIEW_BYTES);
     out
+}
+
+/// Enforce a rolling byte cap across all `UserAttachmentChip::preview_bytes` in `items`,
+/// retaining previews for the newest messages and evicting the oldest once `max_bytes` is reached.
+pub(crate) fn enforce_image_preview_budget(items: &mut [DesktopTranscriptItem], max_bytes: usize) {
+    let mut used = 0usize;
+    for item in items.iter_mut().rev() {
+        let DesktopTranscriptItem::UserMessage { attachments, .. } = item else {
+            continue;
+        };
+        for chip in attachments.iter_mut().rev() {
+            let Some(bytes) = chip.preview_bytes.as_ref() else {
+                continue;
+            };
+            let len = bytes.len();
+            if len > max_bytes || used.saturating_add(len) > max_bytes {
+                chip.preview_bytes = None;
+            } else {
+                used = used.saturating_add(len);
+            }
+        }
+    }
+}
+
+/// Trim oversized string blobs from a settled tool call's `input` JSON while preserving keys and
+/// concise metadata (`path`, `command`, `pattern`, line ranges, etc.).
+pub(crate) fn trim_settled_tool_input(input: Option<Value>, has_diff: bool) -> Option<Value> {
+    let mut val = input?;
+    let max_str_bytes = if has_diff {
+        MAX_SETTLED_DIFF_INPUT_STRING_BYTES
+    } else {
+        MAX_SETTLED_INPUT_STRING_BYTES
+    };
+    trim_json_value_strings(&mut val, max_str_bytes);
+    Some(val)
+}
+
+fn trim_json_value_strings(val: &mut Value, max_str_bytes: usize) {
+    match val {
+        Value::String(s) if s.len() > max_str_bytes => {
+            let original = s.len();
+            let (prefix, _) = medal_protocol::truncate_utf8_prefix(s, max_str_bytes);
+            let trimmed = format!("{prefix}… [trimmed {original} bytes]");
+            *s = trimmed;
+        }
+        Value::Array(items) => {
+            for item in items {
+                trim_json_value_strings(item, max_str_bytes);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                trim_json_value_strings(v, max_str_bytes);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Format a concise human-readable label for a [`ThinkingConfig`].
@@ -315,7 +453,14 @@ pub fn extract_unified_diff(text: &str) -> Option<(String, usize, usize)> {
         return None;
     }
 
-    let diff_slice = text[start..].trim_end_matches(['\r', '\n']);
+    let raw_slice = text[start..].trim_end_matches(['\r', '\n']);
+    if raw_slice.is_empty() {
+        return None;
+    }
+    // Strip trailing non-diff truncation marker appended by tool output collection.
+    let diff_slice = raw_slice.rfind("\n[truncated:").map_or(raw_slice, |pos| {
+        raw_slice[..pos].trim_end_matches(['\r', '\n'])
+    });
     if diff_slice.is_empty() {
         return None;
     }
@@ -335,7 +480,11 @@ pub fn count_unified_diff_stats(diff: &str) -> (usize, usize) {
     let mut new_rem = 0usize;
 
     for line in diff.lines() {
-        if line.starts_with("diff --git ") {
+        if line.starts_with("diff --git ")
+            || (old_rem == 0
+                && new_rem == 0
+                && (line.starts_with("--- ") || line.starts_with("+++ ")))
+        {
             in_hunk = false;
             old_rem = 0;
             new_rem = 0;
@@ -405,7 +554,7 @@ pub fn attachment_draft_to_chip(draft: &AttachmentDraft) -> UserAttachmentChip {
 pub(crate) fn parse_hunk_header(header: &str) -> Option<(usize, usize, usize, usize)> {
     let rest = header.strip_prefix("@@ -")?;
     let (old_part, after_old) = rest.split_once(' ')?;
-    let new_part = after_old.strip_prefix('+')?.split_whitespace().next()?;
+    let (new_part, _) = after_old.strip_prefix('+')?.split_once(" @@")?;
     let (old_start, old_count) = match old_part.split_once(',') {
         Some((s, c)) => (s.parse().ok()?, c.parse().ok()?),
         None => (old_part.parse().ok()?, 1),
@@ -591,7 +740,6 @@ fn infer_mime_type(path: &Path, is_image: bool) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn hydrate_assistant_message(
     out: &mut Vec<DesktopTranscriptItem>,
     pending_tools: &mut HashMap<ToolCallId, PendingHydratedTool>,
@@ -599,8 +747,6 @@ fn hydrate_assistant_message(
     turn_id: TurnId,
     content: &[ContentBlock],
     usage: TokenUsage,
-    stop_reason: StopReason,
-    pricing: Option<ModelPricing>,
     next_id: &mut u64,
 ) {
     turn_usage.entry(turn_id).or_default().accumulate(&usage);
@@ -645,19 +791,6 @@ fn hydrate_assistant_message(
             }
             _ => {}
         }
-    }
-
-    if stop_reason != StopReason::ToolUse {
-        let total_usage = turn_usage.remove(&turn_id).unwrap_or(usage);
-        let estimated_cost_usd = pricing.map(|p| p.estimate_cost_usd(total_usage));
-        out.push(DesktopTranscriptItem::TurnFooter {
-            id: alloc_id(next_id),
-            turn_id,
-            usage: total_usage,
-            stop_reason,
-            duration_ms: None,
-            estimated_cost_usd,
-        });
     }
 }
 
@@ -773,6 +906,10 @@ fn hydrate_tool_results(
             .map_or((None, 0, 0), |(diff, added, removed)| {
                 (Some(diff), added, removed)
             });
+        let has_diff = diff_text.is_some();
+        // Avoid storing two full owned copies of a unified diff in both `output` and `diff_text`.
+        let output = (!has_diff && !full.trim().is_empty()).then_some(full);
+        let trimmed_input = trim_settled_tool_input(input, has_diff);
 
         let card = ToolCardState {
             item_id: alloc_id(next_id),
@@ -784,12 +921,12 @@ fn hydrate_tool_results(
             } else {
                 ToolStatus::Succeeded
             },
-            input,
+            input: trimmed_input,
             raw_args: String::new(),
             summary_target,
             progress_message: None,
             output_preview,
-            output: (!full.trim().is_empty()).then_some(full),
+            output,
             diff_text,
             added_lines,
             removed_lines,
@@ -980,7 +1117,7 @@ applied 1 edit(s) to 'src/main.rs':
             DesktopTranscriptItem::UserMessage {
                 text, attachments, ..
             } => {
-                assert!(text.is_empty());
+                assert_eq!(text, "");
                 assert_eq!(attachments.len(), 1);
                 assert_eq!(attachments[0].label, "fail.jpg");
                 assert!(attachments[0].is_image);
@@ -1297,5 +1434,212 @@ applied 1 edit(s) to 'src/main.rs':
         assert!(!file_chip.is_image);
         assert_eq!(file_chip.media_type, "application/pdf");
         assert_eq!(file_chip.byte_len, 2048);
+    }
+
+    #[test]
+    fn enforces_rolling_image_preview_budget_and_deduplicates_diff_and_trims_input() {
+        let mut items = vec![
+            DesktopTranscriptItem::UserMessage {
+                id: 1,
+                entry_id: None,
+                text: "old screenshot".to_owned(),
+                attachments: vec![UserAttachmentChip {
+                    label: "old.png".to_owned(),
+                    media_type: "image/png".to_owned(),
+                    byte_len: 100,
+                    is_image: true,
+                    preview_bytes: Some(Arc::new(vec![1u8; 100])),
+                }],
+                timestamp_ms: 1,
+            },
+            DesktopTranscriptItem::UserMessage {
+                id: 2,
+                entry_id: None,
+                text: "new screenshot".to_owned(),
+                attachments: vec![UserAttachmentChip {
+                    label: "new.png".to_owned(),
+                    media_type: "image/png".to_owned(),
+                    byte_len: 100,
+                    is_image: true,
+                    preview_bytes: Some(Arc::new(vec![2u8; 100])),
+                }],
+                timestamp_ms: 2,
+            },
+        ];
+
+        enforce_image_preview_budget(&mut items, 120);
+        if let DesktopTranscriptItem::UserMessage { attachments, .. } = &items[0] {
+            assert!(attachments[0].preview_bytes.is_none());
+            assert_eq!(attachments[0].byte_len, 100);
+        }
+        if let DesktopTranscriptItem::UserMessage { attachments, .. } = &items[1] {
+            assert!(attachments[0].preview_bytes.is_some());
+        }
+
+        let big_input = json!({
+            "path": "src/big.rs",
+            "content": "x".repeat(MAX_SETTLED_INPUT_STRING_BYTES + 2048),
+        });
+        let trimmed = trim_settled_tool_input(Some(big_input), true).expect("trimmed");
+        assert_eq!(trimmed["path"], "src/big.rs");
+        assert!(trimmed["content"].as_str().unwrap().contains("[trimmed"));
+        assert!(trimmed["content"].as_str().unwrap().len() < 400);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hydrates_intra_turn_steer_with_single_footer_and_flushes_cancelled_tool_turn() {
+        let t_steered = TurnId::new();
+        let t_cancelled = TurnId::new();
+        let t_next = TurnId::new();
+        let c1 = ToolCallId::new("c1").unwrap();
+        let c2 = ToolCallId::new("c2").unwrap();
+
+        let entries = vec![
+            // Turn 1: Assistant ToolUse -> ToolResults -> intra-turn steer UserMessage -> same turn EndTurn
+            SessionEntry::new(
+                None,
+                10,
+                EntryPayload::UserMessage {
+                    content: vec![ContentBlock::text("initial prompt")],
+                },
+            ),
+            SessionEntry::new(
+                None,
+                20,
+                EntryPayload::AssistantMessage {
+                    turn_id: t_steered,
+                    content: vec![ContentBlock::ToolUse {
+                        id: c1.clone(),
+                        name: "read_file".to_owned(),
+                        input: json!({"path": "a.rs"}),
+                    }],
+                    usage: TokenUsage {
+                        input_tokens: 100,
+                        output_tokens: 20,
+                        ..TokenUsage::default()
+                    },
+                    stop_reason: StopReason::ToolUse,
+                },
+            ),
+            SessionEntry::new(
+                None,
+                30,
+                EntryPayload::ToolResults {
+                    turn_id: t_steered,
+                    results: vec![ContentBlock::tool_result_text(c1, "ok", false)],
+                    delegated_usage: TokenUsage::default(),
+                },
+            ),
+            SessionEntry::new(
+                None,
+                40,
+                EntryPayload::UserMessage {
+                    content: vec![ContentBlock::text("steer mid-turn")],
+                },
+            ),
+            SessionEntry::new(
+                None,
+                50,
+                EntryPayload::AssistantMessage {
+                    turn_id: t_steered,
+                    content: vec![ContentBlock::text("steered reply")],
+                    usage: TokenUsage {
+                        input_tokens: 150,
+                        output_tokens: 30,
+                        ..TokenUsage::default()
+                    },
+                    stop_reason: StopReason::EndTurn,
+                },
+            ),
+            // Turn 2: Cancelled after ToolUse + ToolResults, followed by Turn 3 UserMessage
+            SessionEntry::new(
+                None,
+                60,
+                EntryPayload::UserMessage {
+                    content: vec![ContentBlock::text("will cancel")],
+                },
+            ),
+            SessionEntry::new(
+                None,
+                70,
+                EntryPayload::AssistantMessage {
+                    turn_id: t_cancelled,
+                    content: vec![ContentBlock::ToolUse {
+                        id: c2.clone(),
+                        name: "read_file".to_owned(),
+                        input: json!({"path": "b.rs"}),
+                    }],
+                    usage: TokenUsage {
+                        input_tokens: 80,
+                        output_tokens: 10,
+                        ..TokenUsage::default()
+                    },
+                    stop_reason: StopReason::ToolUse,
+                },
+            ),
+            SessionEntry::new(
+                None,
+                80,
+                EntryPayload::ToolResults {
+                    turn_id: t_cancelled,
+                    results: vec![ContentBlock::tool_result_text(c2, "ok", false)],
+                    delegated_usage: TokenUsage::default(),
+                },
+            ),
+            // Turn 3
+            SessionEntry::new(
+                None,
+                90,
+                EntryPayload::UserMessage {
+                    content: vec![ContentBlock::text("next turn")],
+                },
+            ),
+            SessionEntry::new(
+                None,
+                100,
+                EntryPayload::AssistantMessage {
+                    turn_id: t_next,
+                    content: vec![ContentBlock::text("done")],
+                    usage: TokenUsage {
+                        input_tokens: 50,
+                        output_tokens: 5,
+                        ..TokenUsage::default()
+                    },
+                    stop_reason: StopReason::EndTurn,
+                },
+            ),
+        ];
+
+        let items = hydrate_entries(&entries, None);
+        let footers: Vec<(usize, TurnId, StopReason, u64)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, item)| match item {
+                DesktopTranscriptItem::TurnFooter {
+                    turn_id,
+                    stop_reason,
+                    usage,
+                    ..
+                } => Some((ix, *turn_id, *stop_reason, usage.input_tokens)),
+                _ => None,
+            })
+            .collect();
+
+        // Steered turn produces exactly ONE footer with merged input_tokens (250).
+        assert_eq!(footers.len(), 3, "unexpected footers: {footers:?}");
+        assert_eq!(footers[0].1, t_steered);
+        assert_eq!(footers[0].2, StopReason::EndTurn);
+        assert_eq!(footers[0].3, 250);
+
+        // Cancelled ToolUse turn flushes BEFORE Turn 3's UserMessage.
+        let next_user_ix = items
+            .iter()
+            .position(|item| matches!(item, DesktopTranscriptItem::UserMessage { text, .. } if text == "next turn"))
+            .expect("next turn user bubble");
+        assert_eq!(footers[1].1, t_cancelled);
+        assert_eq!(footers[1].2, StopReason::Cancelled);
+        assert!(footers[1].0 < next_user_ix);
+        assert_eq!(footers[2].1, t_next);
     }
 }

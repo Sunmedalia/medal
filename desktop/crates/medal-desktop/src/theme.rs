@@ -165,9 +165,9 @@ pub struct MedalTheme {
     pub success: Hsla,
     /// Subtle emerald background tint.
     pub success_subtle: Hsla,
-    /// Caution / waiting / warning neutral accent.
+    /// Caution / waiting / warning amber accent.
     pub warning: Hsla,
-    /// Subtle warning background tint.
+    /// Subtle amber warning background tint.
     pub warning_subtle: Hsla,
     /// Destructive / error / denied coral-red accent.
     pub danger: Hsla,
@@ -247,8 +247,8 @@ impl MedalTheme {
 
             success: rgb(0x10B981).into(),
             success_subtle: rgba(0x10B9_8124).into(),
-            warning: rgb(0xDCDCDC).into(),
-            warning_subtle: rgba(0xFFFF_FF24).into(),
+            warning: rgb(0xF59E0B).into(),
+            warning_subtle: rgba(0xF59E_0B24).into(),
             danger: rgb(0xF87171).into(),
             danger_subtle: rgba(0xEF44_4428).into(),
             info: rgb(0x38BDF8).into(),
@@ -302,8 +302,8 @@ impl MedalTheme {
 
             success: rgb(0x059669).into(),
             success_subtle: rgba(0x0596_691A).into(),
-            warning: rgb(0x484848).into(),
-            warning_subtle: rgba(0x0000_000E).into(),
+            warning: rgb(0xB45309).into(),
+            warning_subtle: rgba(0xD977_061A).into(),
             danger: rgb(0xDC2626).into(),
             danger_subtle: rgba(0xDC26_261A).into(),
             info: rgb(0x0284C7).into(),
@@ -494,5 +494,50 @@ mod tests {
         assert!(!MedalTheme::resolve(ThemePreference::Light, WindowAppearance::Dark).is_dark);
         assert!(MedalTheme::resolve(ThemePreference::System, WindowAppearance::Dark).is_dark);
         assert!(!MedalTheme::resolve(ThemePreference::System, WindowAppearance::Light).is_dark);
+    }
+
+    fn relative_luminance(color: Hsla) -> f32 {
+        let rgba: gpui::Rgba = color.into();
+        let linear = |c: f32| {
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgba.r) + 0.7152 * linear(rgba.g) + 0.0722 * linear(rgba.b)
+    }
+
+    fn contrast_ratio(fg: Hsla, bg: Hsla) -> f32 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn warning_tokens_are_distinct_amber_with_wcag_aa_contrast() {
+        for theme in [MedalTheme::dark(), MedalTheme::light()] {
+            // Warning must be saturated amber rather than flat neutral gray.
+            assert!(
+                theme.warning.s > 0.7,
+                "warning color should be saturated amber, got {:?}",
+                theme.warning
+            );
+            assert_ne!(theme.warning, theme.accent);
+            assert_ne!(theme.warning_subtle, theme.accent_subtle);
+
+            // Warning foreground must achieve WCAG AA (>= 4.5:1) against canvas and elevated cards.
+            assert!(
+                contrast_ratio(theme.warning, theme.bg_canvas) >= 4.5,
+                "warning contrast on bg_canvas too low for is_dark={}",
+                theme.is_dark
+            );
+            assert!(
+                contrast_ratio(theme.warning, theme.bg_elevated) >= 4.5,
+                "warning contrast on bg_elevated too low for is_dark={}",
+                theme.is_dark
+            );
+        }
     }
 }

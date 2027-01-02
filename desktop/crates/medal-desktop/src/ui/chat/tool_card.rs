@@ -9,21 +9,23 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::Path;
-use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Div, ElementId, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledText, TextRun, Window, div, font,
-    pulsating_between, px, relative,
+    AnyElement, App, Div, ElementId, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
+    TextRun, Window, div, font, px, relative,
 };
 use medal_protocol::{collapse_whitespace_preview, floor_char_boundary};
 
 use crate::state::transcript::format_tool_target;
 use crate::state::types::{ToolCardState, ToolStatus};
 use crate::theme::MedalTheme;
-use crate::ui::primitives::diff_view::{looks_like_unified_diff, render_unified_diff};
-use crate::ui::primitives::markdown::copy_text_button;
+use crate::ui::primitives::diff_view::{
+    DiffExpandHandler, looks_like_unified_diff, render_unified_diff_with_limit,
+};
+use crate::ui::primitives::icons::{self, IconName};
+use crate::ui::primitives::markdown::SelectableText;
+use crate::ui::primitives::pulse::PulseDot;
 use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, chrome};
 
 /// Maximum number of raw text output lines rendered inline inside an expanded tool card.
@@ -77,6 +79,8 @@ pub struct ToolCardActions {
     pub on_load_spill: Option<ToolCardCallback>,
     /// Invoked when the user clicks the `+N -M` diff stats pill or `Open Changes` button.
     pub on_open_changes: Option<ToolCardCallback>,
+    /// Invoked when the user clicks `Show all N lines` on a truncated unified diff.
+    pub on_expand_diff: Option<DiffExpandHandler>,
 }
 
 impl fmt::Debug for ToolCardActions {
@@ -85,6 +89,7 @@ impl fmt::Debug for ToolCardActions {
             .field("has_toggle", &self.on_toggle.is_some())
             .field("has_load_spill", &self.on_load_spill.is_some())
             .field("has_open_changes", &self.on_open_changes.is_some())
+            .field("has_expand_diff", &self.on_expand_diff.is_some())
             .finish()
     }
 }
@@ -100,22 +105,49 @@ pub struct ToolCardRenderContext<'a> {
     pub progress_lines: Option<&'a VecDeque<String>>,
     /// Optional lazy-loaded spill file preview state.
     pub spill_state: Option<&'a SpillOutputState>,
+    /// Optional cached pretty-printed arguments string (avoids per-frame JSON serialization).
+    pub cached_args_json: Option<&'a str>,
+    /// Isolated [`PulseDot`] entity used for active/pending status without notifying `ChatView`.
+    pub pulse_dot: Option<Entity<PulseDot>>,
+    /// Whether an inline unified diff preview has been expanded past [`MAX_DIFF_PREVIEW_LINES`].
+    pub diff_expanded: bool,
     /// Active Medal theme palette.
     pub theme: &'a MedalTheme,
 }
 
-/// Return a crisp monochrome typographic icon matched to a Medal tool name.
-pub fn tool_icon(tool_name: &str) -> &'static str {
+/// Return the semantic Lucide [`IconName`] matched to a Medal tool name.
+pub fn tool_icon(tool_name: &str) -> IconName {
     match tool_name {
-        "read_file" => "▤",
-        "edit_file" | "multi_edit" | "write_file" => "✎",
-        "shell_exec" | "shell_bg_start" | "shell_bg_poll" | "shell_bg_stop" => "❯",
-        "glob" | "list_dir" => "⊞",
-        "grep" => "⌕",
-        "todo_write" => "☑",
-        "ask_user" => "?",
-        "spawn_subagent" => "◈",
-        _ => "⚙",
+        "read_file" => IconName::FileText,
+        "edit_file" | "multi_edit" | "write_file" => IconName::Pencil,
+        "shell_exec" | "shell_bg_start" | "shell_bg_poll" | "shell_bg_stop" => IconName::Terminal,
+        "glob" | "list_dir" => IconName::Folder,
+        "grep" => IconName::Search,
+        "todo_write" => IconName::ListChecks,
+        "ask_user" => IconName::HelpCircle,
+        "spawn_subagent" => IconName::Cpu,
+        "web_fetch" | "web_search" => IconName::Globe,
+        _ => IconName::Wrench,
+    }
+}
+
+/// Format structured or raw tool arguments into a display-ready string for caching.
+///
+/// Returns `None` when the tool has no meaningful arguments (empty JSON object or blank string)
+/// or when completed diff cards omit redundant argument echoes.
+pub fn format_tool_args_pretty(card: &ToolCardState) -> Option<String> {
+    if card.has_diff() && matches!(card.status, ToolStatus::Succeeded | ToolStatus::Failed) {
+        return None;
+    }
+    if let Some(val) = &card.input {
+        if val.as_object().is_some_and(serde_json::Map::is_empty) {
+            return None;
+        }
+        serde_json::to_string_pretty(val).ok()
+    } else if !card.raw_args.trim().is_empty() {
+        Some(card.raw_args.clone())
+    } else {
+        None
     }
 }
 
@@ -240,6 +272,7 @@ pub fn truncate_output_for_display(
 pub fn render_tool_card(
     ctx: &ToolCardRenderContext<'_>,
     mut actions: ToolCardActions,
+    cx: &App,
 ) -> AnyElement {
     let card = ctx.card;
     let theme = ctx.theme;
@@ -276,13 +309,19 @@ pub fn render_tool_card(
             header_id,
             card,
             ctx.duration_ms,
+            ctx.pulse_dot.as_ref(),
             theme,
             actions.on_toggle.take(),
             actions.on_open_changes.take(),
         ));
 
     if card.expanded {
-        container = container.child(render_expanded_body(ctx, actions.on_load_spill.take()));
+        container = container.child(render_expanded_body(
+            ctx,
+            actions.on_load_spill.take(),
+            actions.on_expand_diff.take(),
+            cx,
+        ));
     } else if card.status == ToolStatus::Running {
         let tail = collect_progress_tail(card, ctx.progress_lines, MAX_VISIBLE_PROGRESS_LINES);
         if !tail.is_empty() {
@@ -312,6 +351,7 @@ fn render_header(
     id: ElementId,
     card: &ToolCardState,
     duration_ms: Option<u64>,
+    pulse_dot: Option<&Entity<PulseDot>>,
     theme: &MedalTheme,
     on_toggle: Option<ToolCardCallback>,
     on_open_changes: Option<ToolCardCallback>,
@@ -332,7 +372,7 @@ fn render_header(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(active_bg))
-        .child(render_header_left(card, theme))
+        .child(render_header_left(card, pulse_dot, theme))
         .child(render_header_right(
             card,
             duration_ms,
@@ -349,7 +389,11 @@ fn render_header(
     row.into_any_element()
 }
 
-fn render_header_left(card: &ToolCardState, theme: &MedalTheme) -> Div {
+fn render_header_left(
+    card: &ToolCardState,
+    pulse_dot: Option<&Entity<PulseDot>>,
+    theme: &MedalTheme,
+) -> Div {
     let display_name = if card.tool_name.trim().is_empty() {
         "tool"
     } else {
@@ -361,6 +405,13 @@ fn render_header_left(card: &ToolCardState, theme: &MedalTheme) -> Div {
         .or_else(|| format_tool_target(display_name, card.input.as_ref()))
         .or_else(|| (card.status == ToolStatus::StreamingArgs).then(|| "preparing…".to_owned()));
 
+    let icon_color = match card.status {
+        ToolStatus::Running | ToolStatus::StreamingArgs => theme.accent,
+        ToolStatus::PendingApproval => theme.warning,
+        ToolStatus::Failed => theme.danger,
+        ToolStatus::Succeeded | ToolStatus::Dropped => theme.text_muted,
+    };
+
     let mut left = div()
         .flex_1()
         .min_w_0()
@@ -368,18 +419,8 @@ fn render_header_left(card: &ToolCardState, theme: &MedalTheme) -> Div {
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .child(render_status_indicator(card.item_id, card.status, theme))
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(MedalTheme::text_xs())
-                .text_color(match card.status {
-                    ToolStatus::Running | ToolStatus::StreamingArgs => theme.accent,
-                    ToolStatus::Failed => theme.danger,
-                    _ => theme.text_muted,
-                })
-                .child(tool_icon(display_name)),
-        )
+        .child(render_status_indicator(card.status, pulse_dot, theme))
+        .child(icons::icon_sm(tool_icon(display_name), icon_color))
         .child(
             div()
                 .flex_shrink_0()
@@ -459,54 +500,39 @@ fn render_header_right(
         );
     }
 
-    let chevron = if card.expanded { "▾" } else { "▸" };
-    right.child(
-        div()
-            .flex_shrink_0()
-            .w(px(12.0))
-            .text_size(MedalTheme::text_xs())
-            .text_color(theme.text_muted)
-            .child(chevron),
-    )
+    let chevron_icon = if card.expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    right.child(icons::icon_xs(chevron_icon, theme.text_muted))
 }
 
-fn render_status_indicator(item_id: u64, status: ToolStatus, theme: &MedalTheme) -> AnyElement {
+fn render_status_indicator(
+    status: ToolStatus,
+    pulse_dot: Option<&Entity<PulseDot>>,
+    theme: &MedalTheme,
+) -> AnyElement {
     match status {
         ToolStatus::Running | ToolStatus::StreamingArgs => {
-            let color = theme.accent;
-            div()
-                .size(px(7.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(color)
-                .with_animation(
-                    ("tool-status-pulse", item_id),
-                    Animation::new(Duration::from_millis(1200))
-                        .repeat()
-                        .with_easing(pulsating_between(0.28, 1.0)),
-                    move |el, delta| el.bg(color.opacity(delta)),
-                )
-                .into_any_element()
+            if let Some(dot) = pulse_dot {
+                dot.clone().into_any_element()
+            } else {
+                chrome::status_dot(BadgeTone::Accent, theme).into_any_element()
+            }
         }
         ToolStatus::PendingApproval => {
-            let color = theme.warning;
-            div()
-                .size(px(7.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(color)
-                .with_animation(
-                    ("tool-approval-pulse", item_id),
-                    Animation::new(Duration::from_millis(1500))
-                        .repeat()
-                        .with_easing(pulsating_between(0.35, 1.0)),
-                    move |el, delta| el.bg(color.opacity(delta)),
-                )
-                .into_any_element()
+            if let Some(dot) = pulse_dot {
+                dot.clone().into_any_element()
+            } else {
+                chrome::status_dot(BadgeTone::Warning, theme).into_any_element()
+            }
         }
-        ToolStatus::Succeeded => chrome::status_dot(BadgeTone::Success, theme).into_any_element(),
-        ToolStatus::Failed => chrome::status_dot(BadgeTone::Danger, theme).into_any_element(),
-        ToolStatus::Dropped => chrome::status_dot(BadgeTone::Neutral, theme).into_any_element(),
+        ToolStatus::Succeeded => {
+            icons::icon_xs(IconName::CheckCircle, theme.success).into_any_element()
+        }
+        ToolStatus::Failed => icons::icon_xs(IconName::XCircle, theme.danger).into_any_element(),
+        ToolStatus::Dropped => icons::icon_xs(IconName::Ban, theme.text_muted).into_any_element(),
     }
 }
 
@@ -667,6 +693,8 @@ fn render_inline_caption(text: &str, is_error: bool, theme: &MedalTheme) -> Div 
 fn render_expanded_body(
     ctx: &ToolCardRenderContext<'_>,
     on_load_spill: Option<ToolCardCallback>,
+    on_expand_diff: Option<DiffExpandHandler>,
+    cx: &App,
 ) -> Div {
     let card = ctx.card;
     let theme = ctx.theme;
@@ -682,7 +710,7 @@ fn render_expanded_body(
         .border_t_1()
         .border_color(theme.border_subtle);
 
-    if let Some(args_el) = render_args_section(card, theme) {
+    if let Some(args_el) = render_args_section(card, ctx.cached_args_json, theme, cx) {
         body = body.child(args_el);
     }
 
@@ -691,7 +719,7 @@ fn render_expanded_body(
         let progress = collect_progress_tail(card, ctx.progress_lines, 20);
         if !progress.is_empty() {
             has_progress = true;
-            body = body.child(render_expanded_progress_box(&progress, theme));
+            body = body.child(render_expanded_progress_box(card.item_id, &progress, theme));
         }
     }
 
@@ -699,9 +727,7 @@ fn render_expanded_body(
         Some(SpillOutputState::Loaded { content, .. }) => Some(content.as_str()),
         _ => None,
     };
-    let primary_output = loaded_spill_text
-        .or(card.output.as_deref())
-        .or(card.output_preview.as_deref());
+    let primary_output = loaded_spill_text.or_else(|| card.effective_output());
 
     let diff_payload =
         if let Some(loaded) = loaded_spill_text.filter(|s| looks_like_unified_diff(s)) {
@@ -713,9 +739,22 @@ fn render_expanded_body(
         };
 
     if let Some(diff_src) = diff_payload {
-        body = body.child(render_diff_section(card, diff_src, theme));
+        body = body.child(render_diff_section(
+            card,
+            diff_src,
+            ctx.diff_expanded,
+            on_expand_diff,
+            theme,
+            cx,
+        ));
     } else if let Some(out_text) = primary_output.filter(|s| !s.trim().is_empty()) {
-        body = body.child(render_output_section(card, out_text, theme));
+        body = body.child(render_output_section(
+            card,
+            out_text,
+            loaded_spill_text.is_some(),
+            theme,
+            cx,
+        ));
     } else if let Some(empty_caption) = match card.status {
         ToolStatus::Succeeded => Some("(no output)"),
         ToolStatus::Running if !has_progress => Some("Running…"),
@@ -747,25 +786,21 @@ fn render_expanded_body(
     body
 }
 
-fn render_args_section(card: &ToolCardState, theme: &MedalTheme) -> Option<AnyElement> {
-    let raw = if let Some(val) = &card.input {
-        if val.as_object().is_some_and(serde_json::Map::is_empty) {
-            return None;
-        }
-        serde_json::to_string_pretty(val).ok()?
-    } else if !card.raw_args.trim().is_empty() {
-        card.raw_args.clone()
+fn render_args_section(
+    card: &ToolCardState,
+    cached_args_json: Option<&str>,
+    theme: &MedalTheme,
+    cx: &App,
+) -> Option<AnyElement> {
+    let owned_fallback;
+    let raw = if let Some(cached) = cached_args_json {
+        cached
     } else {
-        return None;
+        owned_fallback = format_tool_args_pretty(card)?;
+        owned_fallback.as_str()
     };
 
-    // Only show input args prominently while running/pending/streaming, or when there is no diff
-    // so edit_file cards stay centered on their unified diff without repeating large old/new blobs.
-    if card.has_diff() && matches!(card.status, ToolStatus::Succeeded | ToolStatus::Failed) {
-        return None;
-    }
-
-    let (bounded, omitted) = truncate_output_for_display(&raw, 14, MAX_ARGS_PREVIEW_BYTES);
+    let (bounded, omitted) = truncate_output_for_display(raw, 14, MAX_ARGS_PREVIEW_BYTES);
     let label = if omitted > 0 {
         format!("Arguments (+{omitted} lines)")
     } else {
@@ -791,11 +826,12 @@ fn render_args_section(card: &ToolCardState, theme: &MedalTheme) -> Option<AnyEl
                             .text_color(theme.text_muted)
                             .child(SharedString::from(label)),
                     )
-                    .child(copy_text_button(
+                    .child(chrome::copy_button_with_feedback(
                         ("tool-copy-args", card.item_id),
                         "Copy",
-                        raw,
+                        raw.to_owned(),
                         theme,
+                        cx,
                     )),
             )
             .child(render_mono_code_box(
@@ -808,7 +844,7 @@ fn render_args_section(card: &ToolCardState, theme: &MedalTheme) -> Option<AnyEl
     )
 }
 
-fn render_expanded_progress_box(lines: &[String], theme: &MedalTheme) -> AnyElement {
+fn render_expanded_progress_box(item_id: u64, lines: &[String], theme: &MedalTheme) -> AnyElement {
     let joined = lines.join("\n");
     div()
         .w_full()
@@ -823,7 +859,7 @@ fn render_expanded_progress_box(lines: &[String], theme: &MedalTheme) -> AnyElem
                 .child("Live progress"),
         )
         .child(render_mono_code_box(
-            "tool-progress-expanded",
+            ("tool-progress-expanded", item_id),
             &joined,
             false,
             theme,
@@ -831,7 +867,15 @@ fn render_expanded_progress_box(lines: &[String], theme: &MedalTheme) -> AnyElem
         .into_any_element()
 }
 
-fn render_diff_section(card: &ToolCardState, diff_src: &str, theme: &MedalTheme) -> AnyElement {
+fn render_diff_section(
+    card: &ToolCardState,
+    diff_src: &str,
+    diff_expanded: bool,
+    on_expand_diff: Option<DiffExpandHandler>,
+    theme: &MedalTheme,
+    cx: &App,
+) -> AnyElement {
+    let max_lines = (!diff_expanded).then_some(MAX_DIFF_PREVIEW_LINES);
     div()
         .w_full()
         .flex()
@@ -845,30 +889,49 @@ fn render_diff_section(card: &ToolCardState, diff_src: &str, theme: &MedalTheme)
                 .justify_between()
                 .child(
                     div()
-                        .text_size(MedalTheme::text_xs())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_secondary)
-                        .child("Diff"),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icons::icon_xs(IconName::FileDiff, theme.text_secondary))
+                        .child(
+                            div()
+                                .text_size(MedalTheme::text_xs())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_secondary)
+                                .child("Diff"),
+                        ),
                 )
-                .child(copy_text_button(
+                .child(chrome::copy_button_with_feedback(
                     ("tool-copy-diff", card.item_id),
                     "Copy",
                     diff_src.to_owned(),
                     theme,
+                    cx,
                 )),
         )
-        .child(render_unified_diff(
+        .child(render_unified_diff_with_limit(
             ("tool-diff-view", card.item_id),
             diff_src,
-            Some(MAX_DIFF_PREVIEW_LINES),
+            max_lines,
             theme,
+            on_expand_diff,
         ))
         .into_any_element()
 }
 
-fn render_output_section(card: &ToolCardState, output: &str, theme: &MedalTheme) -> AnyElement {
-    let (bounded, omitted) =
-        truncate_output_for_display(output, MAX_INLINE_OUTPUT_LINES, MAX_INLINE_OUTPUT_BYTES);
+fn render_output_section(
+    card: &ToolCardState,
+    output: &str,
+    full_spill_loaded: bool,
+    theme: &MedalTheme,
+    cx: &App,
+) -> AnyElement {
+    let (max_lines, max_bytes) = if full_spill_loaded {
+        (2_000, MAX_SPILL_PREVIEW_BYTES)
+    } else {
+        (MAX_INLINE_OUTPUT_LINES, MAX_INLINE_OUTPUT_BYTES)
+    };
+    let (bounded, omitted) = truncate_output_for_display(output, max_lines, max_bytes);
     let line_count = output.lines().count().max(1);
     let title = if card.is_error {
         "Error Output"
@@ -916,11 +979,12 @@ fn render_output_section(card: &ToolCardState, output: &str, theme: &MedalTheme)
                                 .child(SharedString::from(meta)),
                         ),
                 )
-                .child(copy_text_button(
+                .child(chrome::copy_button_with_feedback(
                     ("tool-copy-out", card.item_id),
                     "Copy",
                     output.to_owned(),
                     theme,
+                    cx,
                 )),
         )
         .child(render_mono_code_box(
@@ -951,6 +1015,7 @@ fn render_mono_code_box(
     is_error: bool,
     theme: &MedalTheme,
 ) -> AnyElement {
+    let root_id: ElementId = id.into();
     let mono_font = font(MedalTheme::mono_font());
     let fg = if is_error {
         theme.danger
@@ -964,7 +1029,7 @@ fn render_mono_code_box(
     };
 
     let mut content = div()
-        .id(id)
+        .id(root_id.clone())
         .w_full()
         .overflow_x_scroll()
         .px(MedalTheme::space_3())
@@ -980,31 +1045,44 @@ fn render_mono_code_box(
         .line_height(relative(1.45))
         .text_color(fg);
 
-    for raw_line in text.split('\n') {
-        let clean = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let display = if clean.is_empty() {
-            " ".to_owned()
-        } else if clean.contains('\t') {
-            clean.replace('\t', "    ")
-        } else {
-            clean.to_owned()
-        };
-        let run = TextRun {
-            len: display.len(),
-            font: mono_font.clone(),
-            color: fg,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        content = content.child(
-            div()
-                .w_full()
-                .child(StyledText::new(SharedString::from(display)).with_runs(vec![run])),
-        );
+    if text.is_empty() {
+        return content.child(div().child(" ")).into_any_element();
     }
 
+    let normalized = normalize_mono_display(text);
+    let run = TextRun {
+        len: normalized.len(),
+        font: mono_font,
+        color: fg,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let sel_id = ElementId::NamedChild(Box::new(root_id), SharedString::new_static("sel"));
+    content = content.child(SelectableText::new(
+        sel_id,
+        SharedString::from(normalized),
+        vec![run],
+        theme.selection_bg,
+    ));
+
     content.into_any_element()
+}
+
+fn normalize_mono_display(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (idx, raw_line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let clean = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if clean.contains('\t') {
+            out.push_str(&clean.replace('\t', "    "));
+        } else {
+            out.push_str(clean);
+        }
+    }
+    out
 }
 
 fn spill_banner_parts(
@@ -1220,10 +1298,15 @@ mod tests {
 
     #[test]
     fn maps_known_and_unknown_tool_icons() {
-        assert_eq!(tool_icon("read_file"), "▤");
-        assert_eq!(tool_icon("edit_file"), "✎");
-        assert_eq!(tool_icon("shell_exec"), "❯");
-        assert_eq!(tool_icon("grep"), "⌕");
-        assert_eq!(tool_icon("custom_mcp_tool"), "⚙");
+        assert_eq!(tool_icon("read_file"), IconName::FileText);
+        assert_eq!(tool_icon("edit_file"), IconName::Pencil);
+        assert_eq!(tool_icon("shell_exec"), IconName::Terminal);
+        assert_eq!(tool_icon("glob"), IconName::Folder);
+        assert_eq!(tool_icon("grep"), IconName::Search);
+        assert_eq!(tool_icon("todo_write"), IconName::ListChecks);
+        assert_eq!(tool_icon("ask_user"), IconName::HelpCircle);
+        assert_eq!(tool_icon("spawn_subagent"), IconName::Cpu);
+        assert_eq!(tool_icon("web_search"), IconName::Globe);
+        assert_eq!(tool_icon("custom_mcp_tool"), IconName::Wrench);
     }
 }

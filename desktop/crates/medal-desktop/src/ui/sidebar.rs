@@ -5,25 +5,30 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UniformListScrollHandle, Window,
+    div, px, uniform_list,
 };
 use medal_protocol::SessionId;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 
 use crate::runtime::protocol::SessionListItem;
+use crate::state::SessionViewModel;
 use crate::state::app_state::AppState;
 use crate::state::types::{SettingsSection, TabId};
 use crate::theme::{MedalTheme, metrics};
+use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome,
 };
-use crate::ui::titlebar::{render_folder_glyph, truncate_label};
+use crate::ui::titlebar::truncate_label;
 
 /// Maximum resizable width of the left sidebar (`200–380px`).
 pub const SIDEBAR_RESIZE_MAX_WIDTH: f32 = 380.0;
@@ -114,21 +119,27 @@ impl SessionRecencyGroup {
     }
 }
 
-/// Rendering context passed to [`SidebarView::render_session_list`].
-struct SessionListRenderArgs<'a> {
-    collapsed_workspaces: &'a [PathBuf],
-    is_searching: bool,
-    active_session_id: Option<SessionId>,
-    now_ms: i64,
-}
+/// Fixed height (logical pixels) shared by every virtualized row inside `uniform_list`.
+const SIDEBAR_ROW_HEIGHT: f32 = 32.0;
 
-/// Rendering context passed to [`SidebarView::render_session_row`].
-struct SessionRowRenderArgs<'a> {
-    group_workspace: Option<&'a Path>,
-    group_idx: usize,
-    row_idx: usize,
-    is_active: bool,
-    now_ms: i64,
+/// Flattened visible row rendered lazily inside the sidebar's [`gpui::uniform_list`].
+#[derive(Debug, Clone)]
+enum SidebarFlatRow {
+    ProjectHeader {
+        group_idx: usize,
+        workspace_root: Option<PathBuf>,
+        label: String,
+        is_active_workspace: bool,
+        session_count: usize,
+        is_collapsed: bool,
+    },
+    EmptyGroupPlaceholder,
+    Session {
+        group_idx: usize,
+        row_idx: usize,
+        group_workspace: Option<PathBuf>,
+        item: SessionListItem,
+    },
 }
 
 /// Active inline rename session state hosted directly on a sidebar row.
@@ -136,6 +147,74 @@ struct InlineRenameState {
     session_id: SessionId,
     editor: Entity<TextEditor>,
     _subscription: Subscription,
+}
+
+/// Compact fingerprint of active-session fields observed by [`SidebarView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SidebarSessionSnapshot {
+    sidebar_rev: u64,
+    provider_ready: bool,
+    has_busy_error: bool,
+}
+
+impl Default for SidebarSessionSnapshot {
+    fn default() -> Self {
+        Self {
+            sidebar_rev: 0,
+            provider_ready: true,
+            has_busy_error: false,
+        }
+    }
+}
+
+impl SidebarSessionSnapshot {
+    fn capture(vm: &SessionViewModel) -> Self {
+        Self {
+            sidebar_rev: vm.revisions().sidebar_meta,
+            provider_ready: vm.model.provider_ready,
+            has_busy_error: vm.model.session_busy_error.is_some(),
+        }
+    }
+}
+
+/// Compact fingerprint of [`AppState`] fields affecting [`SidebarView`] rows and layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SidebarAppSnapshot {
+    rows_hash: u64,
+    sidebar_width_bits: u32,
+    inspector_open: bool,
+    active_tab: Option<TabId>,
+    active_session_id: Option<SessionId>,
+}
+
+impl SidebarAppSnapshot {
+    fn capture(state: &AppState) -> Self {
+        use std::hash::{Hash as _, Hasher as _};
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        state.session_search.hash(&mut hasher);
+        state
+            .active_tab_entry()
+            .map(|t| t.workspace_root.as_path())
+            .hash(&mut hasher);
+        state.preferences.collapsed_workspaces.hash(&mut hasher);
+        state.preferences.recent_workspaces.hash(&mut hasher);
+        state.sessions.len().hash(&mut hasher);
+        for item in &state.sessions {
+            item.id.hash(&mut hasher);
+            item.updated_at_ms.hash(&mut hasher);
+            item.title.hash(&mut hasher);
+            item.workspace_root.hash(&mut hasher);
+        }
+
+        Self {
+            rows_hash: hasher.finish(),
+            sidebar_width_bits: state.preferences.sidebar_width.to_bits(),
+            inspector_open: state.inspector_open,
+            active_tab: state.active_tab,
+            active_session_id: state.active_tab_entry().and_then(|t| t.session_id),
+        }
+    }
 }
 
 /// Collapsible `248px` (resizable `200–380px`) macOS thread and workspace sidebar view.
@@ -146,6 +225,11 @@ pub struct SidebarView {
     session_busy_banner: Option<(SessionId, String)>,
     other_group_collapsed: bool,
     observed_session_tab: Option<TabId>,
+    observed_session_snapshot: SidebarSessionSnapshot,
+    observed_app_snapshot: SidebarAppSnapshot,
+    cached_rows: Vec<SidebarFlatRow>,
+    rows_dirty: bool,
+    list_scroll_handle: UniformListScrollHandle,
     _app_subscription: Subscription,
     session_subscription: Option<Subscription>,
     _search_subscription: Subscription,
@@ -161,6 +245,11 @@ impl fmt::Debug for SidebarView {
             .field("has_busy_banner", &self.session_busy_banner.is_some())
             .field("other_group_collapsed", &self.other_group_collapsed)
             .field("observed_session_tab", &self.observed_session_tab)
+            .field(
+                "observed_sidebar_rev",
+                &self.observed_session_snapshot.sidebar_rev,
+            )
+            .field("cached_rows", &self.cached_rows.len())
             .finish_non_exhaustive()
     }
 }
@@ -171,7 +260,8 @@ impl SidebarView {
     /// Create a [`SidebarView`] with an embedded single-line [`TextEditor`] wired live to
     /// [`AppState::session_search`].
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let search_editor = cx.new(|cx| TextEditor::single_line("Search threads...", cx));
+        let search_editor =
+            cx.new(|cx| TextEditor::single_line("Search threads...", cx).with_borderless(true));
 
         let search_subscription = cx.subscribe(
             &search_editor,
@@ -187,17 +277,26 @@ impl SidebarView {
                         editor.update(cx, TextEditor::clear);
                     }
                 }
+                TextEditorEvent::Focus | TextEditorEvent::Blur => cx.notify(),
                 TextEditorEvent::Submit
                 | TextEditorEvent::PasteImage(_)
-                | TextEditorEvent::Focus
-                | TextEditorEvent::Blur
                 | TextEditorEvent::CursorMoved { .. } => {}
             },
         );
 
-        let app_subscription = cx.observe(&app_state, |this, _state, cx| {
-            this.sync_active_session_observer(cx);
-            cx.notify();
+        let initial_app_snapshot = SidebarAppSnapshot::capture(app_state.read(cx));
+        let app_subscription = cx.observe(&app_state, |this, state, cx| {
+            let rebound = this.sync_active_session_observer(cx);
+            let next = SidebarAppSnapshot::capture(state.read(cx));
+            let rows_changed = next.rows_hash != this.observed_app_snapshot.rows_hash;
+            let layout_changed = next != this.observed_app_snapshot;
+            if rows_changed {
+                this.rows_dirty = true;
+            }
+            if rebound || layout_changed {
+                this.observed_app_snapshot = next;
+                cx.notify();
+            }
         });
 
         let mut view = Self {
@@ -207,11 +306,16 @@ impl SidebarView {
             session_busy_banner: None,
             other_group_collapsed: false,
             observed_session_tab: None,
+            observed_session_snapshot: SidebarSessionSnapshot::default(),
+            observed_app_snapshot: initial_app_snapshot,
+            cached_rows: Vec::new(),
+            rows_dirty: true,
+            list_scroll_handle: UniformListScrollHandle::new(),
             _app_subscription: app_subscription,
             session_subscription: None,
             _search_subscription: search_subscription,
         };
-        view.sync_active_session_observer(cx);
+        let _ = view.sync_active_session_observer(cx);
         view
     }
 
@@ -232,6 +336,24 @@ impl SidebarView {
             .update(cx, |state, cx| state.set_session_search(String::new(), cx));
     }
 
+    /// Whether any editor inside the sidebar (search or inline rename) has active IME preedit.
+    pub fn has_composing_editor(&self, cx: &App) -> bool {
+        self.search_editor.read(cx).is_composing()
+            || self
+                .renaming
+                .as_ref()
+                .is_some_and(|r| r.editor.read(cx).is_composing())
+    }
+
+    /// Whether any editor inside the sidebar currently holds window focus.
+    pub fn has_focused_editor(&self, window: &Window, cx: &App) -> bool {
+        self.search_editor.read(cx).is_focused(window)
+            || self
+                .renaming
+                .as_ref()
+                .is_some_and(|r| r.editor.read(cx).is_focused(window))
+    }
+
     /// Enter inline rename mode for `session_id`, prefilling and focusing a single-line
     /// [`TextEditor`] directly on the target row.
     pub fn begin_rename(
@@ -241,26 +363,34 @@ impl SidebarView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let original_for_blur = current_title.trim().to_owned();
         let initial = current_title.to_owned();
         let editor = cx.new(|cx| {
-            let mut ed = TextEditor::single_line("Thread title...", cx);
+            let mut ed = TextEditor::single_line("Thread title...", cx).with_borderless(true);
             ed.set_text(initial, cx);
             ed
         });
 
         let subscription = cx.subscribe(
             &editor,
-            move |this, _editor, event: &TextEditorEvent, cx| match event {
+            move |this, editor, event: &TextEditorEvent, cx| match event {
                 TextEditorEvent::Submit => {
                     this.commit_rename(cx);
                 }
                 TextEditorEvent::Cancel => {
                     this.cancel_rename(cx);
                 }
+                TextEditorEvent::Blur => {
+                    let trimmed = editor.read(cx).text().trim().to_owned();
+                    if !trimmed.is_empty() && trimmed != original_for_blur {
+                        this.commit_rename(cx);
+                    } else {
+                        this.cancel_rename(cx);
+                    }
+                }
                 TextEditorEvent::Change(_)
                 | TextEditorEvent::PasteImage(_)
                 | TextEditorEvent::Focus
-                | TextEditorEvent::Blur
                 | TextEditorEvent::CursorMoved { .. } => {}
             },
         );
@@ -309,7 +439,7 @@ impl SidebarView {
         }
     }
 
-    fn sync_active_session_observer(&mut self, cx: &mut Context<Self>) {
+    fn sync_active_session_observer(&mut self, cx: &mut Context<Self>) -> bool {
         let (active_tab_id, active_session) = {
             let state = self.app_state.read(cx);
             (state.active_tab, state.active_session())
@@ -318,44 +448,110 @@ impl SidebarView {
         if self.observed_session_tab == active_tab_id
             && (active_session.is_some() == self.session_subscription.is_some())
         {
-            return;
+            return false;
         }
 
         self.observed_session_tab = active_tab_id;
-        self.session_subscription =
-            active_session.map(|session| cx.observe(&session, |_this, _session, cx| cx.notify()));
+        self.observed_session_snapshot = active_session
+            .as_ref()
+            .map_or_else(SidebarSessionSnapshot::default, |session| {
+                SidebarSessionSnapshot::capture(session.read(cx))
+            });
+
+        self.session_subscription = active_session.map(|session| {
+            cx.observe(&session, |this, session, cx| {
+                let next = SidebarSessionSnapshot::capture(session.read(cx));
+                if next != this.observed_session_snapshot {
+                    this.observed_session_snapshot = next;
+                    cx.notify();
+                }
+            })
+        });
+        true
+    }
+
+    fn ensure_rows_synced(&mut self, cx: &Context<Self>) {
+        if !self.rows_dirty {
+            return;
+        }
+        self.rows_dirty = false;
+
+        let state = self.app_state.read(cx);
+        let active_workspace = state.active_tab_entry().map(|t| t.workspace_root.as_path());
+        let is_searching = !state.session_search.trim().is_empty();
+        let filtered = state.filtered_sessions();
+        let groups = group_sessions_by_project(
+            &filtered,
+            active_workspace,
+            &state.preferences.recent_workspaces,
+            is_searching,
+        );
+
+        let mut flat = Vec::with_capacity(filtered.len() + groups.len());
+        for (group_idx, group) in groups.iter().enumerate() {
+            let is_collapsed = is_project_group_collapsed(
+                group,
+                &state.preferences.collapsed_workspaces,
+                self.other_group_collapsed,
+                is_searching,
+            );
+            flat.push(SidebarFlatRow::ProjectHeader {
+                group_idx,
+                workspace_root: group.workspace_root.clone(),
+                label: group.label.clone(),
+                is_active_workspace: group.is_active_workspace,
+                session_count: group.sessions.len(),
+                is_collapsed,
+            });
+            if !is_collapsed {
+                if group.sessions.is_empty() {
+                    flat.push(SidebarFlatRow::EmptyGroupPlaceholder);
+                } else {
+                    for (row_idx, &item) in group.sessions.iter().enumerate() {
+                        flat.push(SidebarFlatRow::Session {
+                            group_idx,
+                            row_idx,
+                            group_workspace: group.workspace_root.clone(),
+                            item: item.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        self.cached_rows = flat;
     }
 
     fn render_action_row(width: f32, theme: &MedalTheme, cx: &Context<Self>) -> Div {
-        let button = |id: &'static str, icon, label: &'static str, action: SidebarEvent| {
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .h(px(32.))
-                .rounded(px(8.))
-                .bg(theme.bg_elevated)
-                .border_1()
-                .border_color(theme.border)
-                .text_size(MedalTheme::text_sm())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_primary)
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .hover(|s| {
-                    s.bg(theme.bg_surface_hover)
-                        .border_color(theme.border_strong)
-                })
-                .active(|s| s.bg(theme.bg_surface_active))
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(action.clone())))
-                .child(chrome::toolbar_icon(icon, theme.text_primary))
-                .child(div().min_w_0().truncate().child(label))
-        };
+        let button =
+            |id: &'static str, icon_el: AnyElement, label: &'static str, action: SidebarEvent| {
+                div()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .h(px(32.))
+                    .rounded(px(8.))
+                    .bg(theme.bg_elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(MedalTheme::text_sm())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(theme.bg_surface_hover)
+                            .border_color(theme.border_strong)
+                    })
+                    .active(|s| s.bg(theme.bg_surface_active))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(action.clone())))
+                    .child(icon_el)
+                    .child(div().min_w_0().truncate().child(label))
+            };
 
         div()
             .flex()
@@ -367,13 +563,14 @@ impl SidebarView {
             .pb(MedalTheme::space_2())
             .child(button(
                 "sidebar-new-chat",
-                chrome::ToolbarIcon::Plus,
+                chrome::toolbar_icon(chrome::ToolbarIcon::Plus, theme.text_primary)
+                    .into_any_element(),
                 "New Chat",
                 SidebarEvent::NewSession,
             ))
             .child(button(
                 "sidebar-open-folder",
-                chrome::ToolbarIcon::Folder,
+                icons::icon_sm(IconName::FolderOpen, theme.text_primary).into_any_element(),
                 if width < 236. { "Open" } else { "Open Folder" },
                 SidebarEvent::OpenWorkspaceFolder,
             ))
@@ -382,44 +579,54 @@ impl SidebarView {
     fn render_search_box(
         &self,
         has_query: bool,
+        window: &Window,
         theme: &MedalTheme,
         cx: &mut Context<Self>,
     ) -> Div {
+        let search_focused = self.search_editor.read(cx).is_focused(window);
         let clear_btn = has_query.then(|| {
             let hover_bg = theme.bg_surface_hover;
-            let text_primary = theme.text_primary;
             div()
                 .id("sidebar-clear-search")
                 .flex()
                 .flex_shrink_0()
                 .items_center()
                 .justify_center()
-                .size(px(20.0))
+                .size(px(18.0))
                 .rounded(MedalTheme::radius_sm())
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.text_muted)
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg).text_color(text_primary))
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
                     this.clear_search(cx);
                 }))
-                .child("×")
+                .child(icons::icon_xs(IconName::X, theme.text_muted))
         });
 
         div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
             .px(MedalTheme::space_3())
             .pb(MedalTheme::space_2())
             .child(
                 div()
                     .debug_selector(|| "sidebar-search".into())
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.search_editor.clone()),
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(MedalTheme::radius_md())
+                    .bg(theme.bg_input)
+                    .border_1()
+                    .border_color(if search_focused {
+                        theme.border_focus
+                    } else {
+                        theme.border
+                    })
+                    .child(icons::icon_xs(IconName::Search, theme.text_muted))
+                    .child(div().flex_1().min_w_0().child(self.search_editor.clone()))
+                    .children(clear_btn),
             )
-            .children(clear_btn)
     }
 
     fn render_session_busy_banner(
@@ -436,8 +643,6 @@ impl SidebarView {
                 .justify_center()
                 .size(px(18.0))
                 .rounded(MedalTheme::radius_sm())
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.warning)
                 .cursor_pointer()
                 .hover({
                     let hover_bg = theme.bg_surface_hover;
@@ -445,8 +650,11 @@ impl SidebarView {
                 })
                 .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
                     this.set_session_busy_banner(None, cx);
+                    if let Some(session) = this.app_state.read(cx).active_session() {
+                        session.update(cx, SessionViewModel::clear_session_busy_error);
+                    }
                 }))
-                .child("×")
+                .child(icons::icon_xs(IconName::X, theme.warning))
         });
 
         let refresh_btn = chrome::button(
@@ -458,6 +666,9 @@ impl SidebarView {
         )
         .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
             this.session_busy_banner = None;
+            if let Some(session) = this.app_state.read(cx).active_session() {
+                session.update(cx, SessionViewModel::clear_session_busy_error);
+            }
             cx.emit(SidebarEvent::RefreshSessions);
             cx.notify();
         }));
@@ -484,7 +695,7 @@ impl SidebarView {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(chrome::status_dot(BadgeTone::Warning, theme))
+                            .child(icons::icon_xs(IconName::Lock, theme.warning))
                             .child(
                                 div()
                                     .text_size(MedalTheme::text_xs())
@@ -516,7 +727,6 @@ impl SidebarView {
         let rest_opacity = if is_active_workspace { 0.7 } else { 0.0 };
         let action_hover_bg = theme.bg_elevated;
         let active_bg = theme.bg_surface_active;
-        let text_primary = theme.text_primary;
 
         let btn = div()
             .id(new_btn_id)
@@ -526,13 +736,10 @@ impl SidebarView {
             .justify_center()
             .size(px(20.0))
             .rounded(MedalTheme::radius_sm())
-            .text_size(MedalTheme::text_sm())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.text_muted)
             .opacity(rest_opacity)
             .group_hover(group_name, |s| s.opacity(1.0))
             .cursor_pointer()
-            .hover(move |s| s.bg(action_hover_bg).text_color(text_primary))
+            .hover(move |s| s.bg(action_hover_bg))
             .active(move |s| s.bg(active_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
@@ -540,15 +747,19 @@ impl SidebarView {
                 this.cancel_rename(cx);
                 cx.emit(SidebarEvent::NewSessionInWorkspace(ws_for_new.clone()));
             }))
-            .child("+");
+            .child(icons::icon_xs(IconName::Plus, theme.text_muted));
         #[cfg(test)]
         let btn = btn.debug_selector(move || format!("sidebar-project-new-{group_idx}"));
         btn
     }
 
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn render_project_group_header(
         group_idx: usize,
-        group: &ProjectSessionGroup<'_>,
+        workspace_root: Option<&Path>,
+        label: &str,
+        is_active_workspace: bool,
+        session_count: usize,
         is_collapsed: bool,
         is_searching: bool,
         theme: &MedalTheme,
@@ -558,36 +769,40 @@ impl SidebarView {
         let group_name = SharedString::from(format!("sidebar-project-group-{group_idx}"));
         let hover_bg = theme.bg_surface_hover;
 
-        let active_dot = group.is_active_workspace.then(|| {
+        let active_dot = is_active_workspace.then(|| {
             div()
                 .flex_shrink_0()
                 .size(px(5.0))
                 .rounded_full()
                 .bg(theme.accent)
         });
-        let collapsed_count = (is_collapsed && !group.sessions.is_empty()).then(|| {
+        let collapsed_count = (is_collapsed && session_count > 0).then(|| {
             div()
                 .flex_shrink_0()
                 .px(px(4.0))
                 .text_size(px(10.5))
                 .text_color(theme.text_muted)
                 .whitespace_nowrap()
-                .child(group.sessions.len().to_string())
+                .child(session_count.to_string())
         });
-        let new_chat_btn = group.workspace_root.clone().map(|ws| {
+        let new_chat_btn = workspace_root.map(|ws| {
             Self::render_project_new_button(
                 group_idx,
-                ws,
-                group.is_active_workspace,
+                ws.to_path_buf(),
+                is_active_workspace,
                 group_name.clone(),
                 theme,
                 cx,
             )
         });
-        let (label_weight, label_color) = if group.is_active_workspace {
-            (FontWeight::SEMIBOLD, theme.text_primary)
+        let (label_weight, label_color, folder_color) = if is_active_workspace {
+            (FontWeight::SEMIBOLD, theme.text_primary, theme.text_primary)
         } else {
-            (FontWeight::MEDIUM, theme.text_secondary)
+            (
+                FontWeight::MEDIUM,
+                theme.text_secondary,
+                theme.text_secondary,
+            )
         };
         let label_el = div()
             .flex_1()
@@ -598,9 +813,20 @@ impl SidebarView {
             .text_size(MedalTheme::text_xs())
             .font_weight(label_weight)
             .text_color(label_color)
-            .child(SharedString::from(group.label.clone()));
+            .child(SharedString::from(label.to_owned()));
 
-        let ws_for_toggle = group.workspace_root.clone();
+        let chevron_icon = if is_collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
+        let folder_icon = if is_collapsed {
+            IconName::Folder
+        } else {
+            IconName::FolderOpen
+        };
+
+        let ws_for_toggle = workspace_root.map(Path::to_path_buf);
         let header_row = div()
             .id(header_id)
             .group(group_name)
@@ -624,6 +850,7 @@ impl SidebarView {
                     });
                 } else {
                     this.other_group_collapsed = !this.other_group_collapsed;
+                    this.rows_dirty = true;
                     cx.notify();
                 }
             }))
@@ -633,16 +860,9 @@ impl SidebarView {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(10.0))
-                            .text_size(px(10.0))
-                            .text_color(theme.text_muted)
-                            .child(if is_collapsed { "▸" } else { "▾" }),
-                    )
-                    .child(render_folder_glyph(theme))
+                    .gap(px(5.0))
+                    .child(icons::icon_xs(chevron_icon, theme.text_muted))
+                    .child(icons::icon_sm(folder_icon, folder_color))
                     .child(label_el)
                     .children(active_dot)
                     .children(collapsed_count),
@@ -654,25 +874,29 @@ impl SidebarView {
             header_row.debug_selector(move || format!("sidebar-project-header-{group_idx}"));
 
         div()
+            .w_full()
+            .h(px(SIDEBAR_ROW_HEIGHT))
+            .flex()
+            .items_end()
             .px(MedalTheme::space_2())
-            .pt(if group_idx == 0 { px(4.0) } else { px(8.0) })
             .child(header_row)
     }
 
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn render_session_row(
         &self,
         item: &SessionListItem,
-        args: &SessionRowRenderArgs<'_>,
+        group_workspace: Option<&Path>,
+        group_idx: usize,
+        row_idx: usize,
+        is_active: bool,
+        now_ms: i64,
         theme: &MedalTheme,
         cx: &Context<Self>,
     ) -> Div {
         let session_id = item.id;
-        let is_active = args.is_active;
-        let now_ms = args.now_ms;
-        let (group_idx, row_idx) = (args.group_idx, args.row_idx);
         let _ = (group_idx, row_idx);
-        let session_workspace = args
-            .group_workspace
+        let session_workspace = group_workspace
             .map(Path::to_path_buf)
             .or_else(|| item.workspace_root.clone());
         let display_title = short_session_title(item);
@@ -681,8 +905,34 @@ impl SidebarView {
             .as_ref()
             .is_some_and(|rename| rename.session_id == session_id);
 
+        let wrap_indented = |inner: Div| {
+            div()
+                .w_full()
+                .h(px(SIDEBAR_ROW_HEIGHT))
+                .flex()
+                .items_center()
+                .pl(px(14.0))
+                .pr(MedalTheme::space_2())
+                .child(
+                    div()
+                        .w_full()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .pl(px(6.0))
+                        .border_l_1()
+                        .border_color(theme.border_subtle)
+                        .child(inner),
+                )
+        };
+
         if is_renaming && let Some(rename) = &self.renaming {
-            return Self::render_inline_rename_row(session_id, &rename.editor, theme, cx);
+            return wrap_indented(Self::render_inline_rename_row(
+                session_id,
+                &rename.editor,
+                theme,
+                cx,
+            ));
         }
 
         let group_name = SharedString::from(format!("sidebar-session-group-{session_id}"));
@@ -708,13 +958,14 @@ impl SidebarView {
             session_id,
             &display_title,
             group_name.clone(),
+            hover_bg,
             theme,
             cx,
         );
 
         let mut row = div()
             .id(row_id)
-            .group(group_name)
+            .group(group_name.clone())
             .relative()
             .flex()
             .items_center()
@@ -746,15 +997,16 @@ impl SidebarView {
                     .text_color(title_color)
                     .child(SharedString::from(display_title)),
             )
-            .child(hover_actions)
             .child(
                 div()
                     .flex_shrink_0()
                     .text_size(px(10.5))
                     .text_color(theme.text_muted)
                     .whitespace_nowrap()
+                    .group_hover(group_name, |s| s.opacity(0.0))
                     .child(relative_time),
-            );
+            )
+            .child(hover_actions);
 
         if is_active {
             row = row.child(
@@ -772,13 +1024,14 @@ impl SidebarView {
         #[cfg(test)]
         let row = row.debug_selector(move || format!("sidebar-session-row-{group_idx}-{row_idx}"));
 
-        div().w_full().child(row)
+        wrap_indented(div().w_full().child(row))
     }
 
     fn render_session_row_actions(
         session_id: SessionId,
         current_title: &str,
         group_name: SharedString,
+        overlay_bg: gpui::Hsla,
         theme: &MedalTheme,
         cx: &Context<Self>,
     ) -> Div {
@@ -788,14 +1041,20 @@ impl SidebarView {
         let action_hover_bg = theme.bg_elevated;
         let danger_hover_bg = theme.danger_subtle;
         let danger_color = theme.danger;
-        let text_primary = theme.text_primary;
         let title_for_rename = current_title.to_owned();
 
         div()
+            .absolute()
+            .right(px(4.0))
+            .top(px(3.0))
+            .bottom(px(3.0))
+            .pl(px(8.0))
+            .pr(px(2.0))
+            .rounded(MedalTheme::radius_sm())
+            .bg(overlay_bg)
             .flex()
-            .flex_shrink_0()
             .items_center()
-            .gap(px(1.0))
+            .gap(px(2.0))
             .opacity(0.0)
             .group_hover(group_name, |s| s.opacity(1.0))
             .child(
@@ -804,18 +1063,16 @@ impl SidebarView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(18.0))
+                    .size(px(20.0))
                     .rounded(MedalTheme::radius_sm())
-                    .text_size(px(10.5))
-                    .text_color(theme.text_muted)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(action_hover_bg).text_color(text_primary))
+                    .hover(move |s| s.bg(action_hover_bg))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.begin_rename(session_id, &title_for_rename, window, cx);
                     }))
-                    .child("✎"),
+                    .child(icons::icon_xs(IconName::Pencil, theme.text_secondary)),
             )
             .child(
                 div()
@@ -823,12 +1080,10 @@ impl SidebarView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(18.0))
+                    .size(px(20.0))
                     .rounded(MedalTheme::radius_sm())
-                    .text_size(px(10.5))
-                    .text_color(theme.text_muted)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(action_hover_bg).text_color(text_primary))
+                    .hover(move |s| s.bg(action_hover_bg))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |_this, ev: &ClickEvent, _window, cx| {
                         cx.stop_propagation();
@@ -837,7 +1092,7 @@ impl SidebarView {
                             json: ev.modifiers().shift,
                         });
                     }))
-                    .child("↓"),
+                    .child(icons::icon_xs(IconName::Download, theme.text_secondary)),
             )
             .child(
                 div()
@@ -845,18 +1100,16 @@ impl SidebarView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(18.0))
+                    .size(px(20.0))
                     .rounded(MedalTheme::radius_sm())
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(danger_hover_bg).text_color(danger_color))
+                    .hover(move |s| s.bg(danger_hover_bg))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |_this, _ev: &ClickEvent, _window, cx| {
                         cx.stop_propagation();
                         cx.emit(SidebarEvent::RequestDeleteSession(session_id));
                     }))
-                    .child("×"),
+                    .child(icons::icon_xs(IconName::Trash2, danger_color.opacity(0.85))),
             )
     }
 
@@ -868,58 +1121,58 @@ impl SidebarView {
     ) -> Div {
         let save_id = SharedString::from(format!("sidebar-rename-save-{session_id}"));
         let cancel_id = SharedString::from(format!("sidebar-rename-cancel-{session_id}"));
+        let hover_bg = theme.bg_surface_hover;
 
-        div().w_full().child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .w_full()
-                .p(px(8.0))
-                .rounded(MedalTheme::radius_md())
-                .bg(theme.bg_elevated)
-                .border_1()
-                .border_color(theme.border_focus)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(editor.clone())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(4.0))
-                        .child(
-                            chrome::button(
-                                cancel_id,
-                                "Cancel",
-                                ButtonVariant::Ghost,
-                                ButtonSize::Sm,
-                                theme,
-                            )
-                            .on_click(cx.listener(
-                                |this, _ev: &ClickEvent, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.cancel_rename(cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            chrome::button(
-                                save_id,
-                                "Save",
-                                ButtonVariant::Primary,
-                                ButtonSize::Sm,
-                                theme,
-                            )
-                            .on_click(cx.listener(
-                                |this, _ev: &ClickEvent, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.commit_rename(cx);
-                                },
-                            )),
-                        ),
-                ),
-        )
+        div()
+            .w_full()
+            .h(px(30.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .pl(px(6.0))
+            .pr(px(3.0))
+            .rounded(MedalTheme::radius_md())
+            .bg(theme.bg_elevated)
+            .border_1()
+            .border_color(theme.border_focus)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().flex_1().min_w_0().child(editor.clone()))
+            .child(
+                div()
+                    .id(save_id)
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .size(px(20.0))
+                    .rounded(MedalTheme::radius_sm())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.commit_rename(cx);
+                    }))
+                    .child(icons::icon_xs(IconName::Check, theme.success)),
+            )
+            .child(
+                div()
+                    .id(cancel_id)
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .size(px(20.0))
+                    .rounded(MedalTheme::radius_sm())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _ev: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                        this.cancel_rename(cx);
+                    }))
+                    .child(icons::icon_xs(IconName::X, theme.text_muted)),
+            )
     }
 
     fn render_footer(provider_ready: bool, theme: &MedalTheme, cx: &Context<Self>) -> Div {
@@ -955,7 +1208,7 @@ impl SidebarView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child("⚙")
+                    .child(icons::icon_sm(IconName::Settings, theme.text_secondary))
                     .child("Settings"),
             );
 
@@ -976,26 +1229,93 @@ impl SidebarView {
             )
     }
 
-    fn render_session_list(
+    fn render_flat_row(
         &self,
-        groups: &[ProjectSessionGroup<'_>],
-        args: &SessionListRenderArgs<'_>,
+        row: &SidebarFlatRow,
+        active_session_id: Option<SessionId>,
+        is_searching: bool,
+        now_ms: i64,
         theme: &MedalTheme,
         cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let mut list_container = div()
-            .id("sidebar-session-list")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap(px(1.0))
-            .py(MedalTheme::space_1())
-            .overflow_y_scroll();
+    ) -> AnyElement {
+        match row {
+            SidebarFlatRow::ProjectHeader {
+                group_idx,
+                workspace_root,
+                label,
+                is_active_workspace,
+                session_count,
+                is_collapsed,
+            } => Self::render_project_group_header(
+                *group_idx,
+                workspace_root.as_deref(),
+                label,
+                *is_active_workspace,
+                *session_count,
+                *is_collapsed,
+                is_searching,
+                theme,
+                cx,
+            )
+            .into_any_element(),
+            SidebarFlatRow::EmptyGroupPlaceholder => div()
+                .w_full()
+                .h(px(SIDEBAR_ROW_HEIGHT))
+                .flex()
+                .items_center()
+                .pl(px(14.0))
+                .pr(MedalTheme::space_2())
+                .child(
+                    div()
+                        .w_full()
+                        .h_full()
+                        .pl(px(14.0))
+                        .border_l_1()
+                        .border_color(theme.border_subtle)
+                        .flex()
+                        .items_center()
+                        .text_size(MedalTheme::text_xs())
+                        .text_color(theme.text_muted)
+                        .child("No threads yet"),
+                )
+                .into_any_element(),
+            SidebarFlatRow::Session {
+                group_idx,
+                row_idx,
+                group_workspace,
+                item,
+            } => self
+                .render_session_row(
+                    item,
+                    group_workspace.as_deref(),
+                    *group_idx,
+                    *row_idx,
+                    active_session_id == Some(item.id),
+                    now_ms,
+                    theme,
+                    cx,
+                )
+                .into_any_element(),
+        }
+    }
 
-        if groups.is_empty() {
-            if args.is_searching {
-                list_container = list_container
+    fn render_session_list(
+        &self,
+        is_searching: bool,
+        theme: &MedalTheme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if self.cached_rows.is_empty() {
+            let mut empty_container = div()
+                .id("sidebar-session-list")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .py(MedalTheme::space_1());
+
+            if is_searching {
+                empty_container = empty_container
                     .child(chrome::empty_state(
                         "No matching threads",
                         "Try another query.",
@@ -1018,71 +1338,51 @@ impl SidebarView {
                         ),
                     );
             } else {
-                list_container = list_container.child(chrome::empty_state(
+                empty_container = empty_container.child(chrome::empty_state(
                     "No threads yet",
                     "Start a conversation.",
                     theme,
                 ));
             }
-        } else {
-            for (group_idx, group) in groups.iter().enumerate() {
-                let is_collapsed = is_project_group_collapsed(
-                    group,
-                    args.collapsed_workspaces,
-                    self.other_group_collapsed,
-                    args.is_searching,
-                );
-                list_container = list_container.child(Self::render_project_group_header(
-                    group_idx,
-                    group,
-                    is_collapsed,
-                    args.is_searching,
-                    theme,
-                    cx,
-                ));
-
-                if !is_collapsed {
-                    let mut children_col = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .ml(px(14.0))
-                        .pl(px(6.0))
-                        .pr(MedalTheme::space_2())
-                        .border_l_1()
-                        .border_color(theme.border_subtle);
-
-                    if group.sessions.is_empty() {
-                        children_col = children_col.child(
-                            div()
-                                .h(px(26.0))
-                                .px(px(8.0))
-                                .flex()
-                                .items_center()
-                                .text_size(MedalTheme::text_xs())
-                                .text_color(theme.text_muted)
-                                .child("No threads yet"),
-                        );
-                    } else {
-                        for (row_idx, &item) in group.sessions.iter().enumerate() {
-                            let row_args = SessionRowRenderArgs {
-                                group_workspace: group.workspace_root.as_deref(),
-                                group_idx,
-                                row_idx,
-                                is_active: args.active_session_id == Some(item.id),
-                                now_ms: args.now_ms,
-                            };
-                            children_col = children_col
-                                .child(self.render_session_row(item, &row_args, theme, cx));
-                        }
-                    }
-
-                    list_container = list_container.child(children_col);
-                }
-            }
+            return empty_container.into_any_element();
         }
 
-        list_container
+        let row_count = self.cached_rows.len();
+        uniform_list(
+            "sidebar-session-list",
+            row_count,
+            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
+                let (active_session_id, is_searching) = {
+                    let state = this.app_state.read(cx);
+                    (
+                        state.active_tab_entry().and_then(|t| t.session_id),
+                        !state.session_search.trim().is_empty(),
+                    )
+                };
+                let now_ms = current_unix_ms();
+                let mut rendered = Vec::with_capacity(range.len());
+                for ix in range {
+                    if let Some(row) = this.cached_rows.get(ix) {
+                        rendered.push(this.render_flat_row(
+                            row,
+                            active_session_id,
+                            is_searching,
+                            now_ms,
+                            &theme,
+                            cx,
+                        ));
+                    }
+                }
+                rendered
+            }),
+        )
+        .track_scroll(self.list_scroll_handle.clone())
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .py(MedalTheme::space_1())
+        .into_any_element()
     }
 }
 
@@ -1106,42 +1406,16 @@ pub(super) fn visible_sidebar_width(state: &AppState, window: &Window) -> f32 {
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
-        let now_ms = current_unix_ms();
+        self.ensure_rows_synced(cx);
 
-        let (
-            sidebar_width,
-            recent_workspaces,
-            collapsed_workspaces,
-            active_workspace,
-            active_session_id,
-            search_query,
-            filtered_sessions,
-            active_session_entity,
-        ) = {
+        let (sidebar_width, is_searching, active_session_entity) = {
             let state = self.app_state.read(cx);
-            let active_tab = state.active_tab_entry();
-            let filtered: Vec<SessionListItem> =
-                state.filtered_sessions().into_iter().cloned().collect();
             (
                 visible_sidebar_width(state, window),
-                state.preferences.recent_workspaces.clone(),
-                state.preferences.collapsed_workspaces.clone(),
-                active_tab.map(|t| t.workspace_root.clone()),
-                active_tab.and_then(|t| t.session_id),
-                state.session_search.clone(),
-                filtered,
+                !state.session_search.trim().is_empty(),
                 state.active_session(),
             )
         };
-
-        let is_searching = !search_query.trim().is_empty();
-        let filtered_refs: Vec<&SessionListItem> = filtered_sessions.iter().collect();
-        let groups = group_sessions_by_project(
-            &filtered_refs,
-            active_workspace.as_deref(),
-            &recent_workspaces,
-            is_searching,
-        );
 
         let (active_busy_error, provider_ready) =
             active_session_entity
@@ -1156,16 +1430,10 @@ impl Render for SidebarView {
         } else {
             active_busy_error
                 .as_deref()
-                .map(|msg| Self::render_session_busy_banner(msg, false, &theme, cx))
+                .map(|msg| Self::render_session_busy_banner(msg, true, &theme, cx))
         };
 
-        let list_args = SessionListRenderArgs {
-            collapsed_workspaces: &collapsed_workspaces,
-            is_searching,
-            active_session_id,
-            now_ms,
-        };
-        let list_container = self.render_session_list(&groups, &list_args, &theme, cx);
+        let list_container = self.render_session_list(is_searching, &theme, cx);
 
         div()
             .id("medal-sidebar")
@@ -1180,7 +1448,7 @@ impl Render for SidebarView {
             .font_family(MedalTheme::ui_font())
             .text_color(theme.text_primary)
             .child(Self::render_action_row(sidebar_width, &theme, cx))
-            .child(self.render_search_box(is_searching, &theme, cx))
+            .child(self.render_search_box(is_searching, window, &theme, cx))
             .children(busy_banner)
             .child(chrome::divider(&theme))
             .child(list_container)
@@ -1188,11 +1456,31 @@ impl Render for SidebarView {
     }
 }
 
-/// Format a UTC Unix millisecond timestamp relative to `now_ms` for compact sidebar display.
+/// Format a Unix millisecond timestamp relative to `now_ms` in the user's local timezone.
 ///
-/// Produces `"just now"`, `"5m"`, `"2h"`, `"Yesterday"`, `"3d"`, `"Jan 15"` (same
-/// UTC year), or `"2025-11-03"` (different UTC year).
+/// Produces `"now"`, `"5m"`, `"2h"`, `"1d"`, `"3d"`, `"Jan 15"` (same local year), or
+/// `"2025-11-03"` (different local year).
 pub fn format_relative_timestamp(timestamp_ms: i64, now_ms: i64) -> String {
+    let ts_offset = local_utc_offset_for(timestamp_ms.div_euclid(MS_PER_SECOND));
+    let now_offset = local_utc_offset_for(now_ms.div_euclid(MS_PER_SECOND));
+    format_relative_timestamp_with_offsets(timestamp_ms, now_ms, ts_offset, now_offset)
+}
+
+/// Deterministic variant of [`format_relative_timestamp`] using an explicit [`UtcOffset`].
+pub fn format_relative_timestamp_with_offset(
+    timestamp_ms: i64,
+    now_ms: i64,
+    offset: UtcOffset,
+) -> String {
+    format_relative_timestamp_with_offsets(timestamp_ms, now_ms, offset, offset)
+}
+
+fn format_relative_timestamp_with_offsets(
+    timestamp_ms: i64,
+    now_ms: i64,
+    ts_offset: UtcOffset,
+    now_offset: UtcOffset,
+) -> String {
     let delta_ms = now_ms.saturating_sub(timestamp_ms);
     if delta_ms < MS_PER_MINUTE {
         return "now".to_owned();
@@ -1215,10 +1503,12 @@ pub fn format_relative_timestamp(timestamp_ms: i64, now_ms: i64) -> String {
 
     let ts_secs = timestamp_ms.div_euclid(MS_PER_SECOND);
     let now_secs = now_ms.div_euclid(MS_PER_SECOND);
-    if let (Ok(ts_dt), Ok(now_dt)) = (
+    if let (Ok(ts_utc), Ok(now_utc)) = (
         OffsetDateTime::from_unix_timestamp(ts_secs),
         OffsetDateTime::from_unix_timestamp(now_secs),
     ) {
+        let ts_dt = ts_utc.to_offset(ts_offset);
+        let now_dt = now_utc.to_offset(now_offset);
         if ts_dt.year() == now_dt.year() {
             return format!("{} {}", month_short_name(ts_dt.month()), ts_dt.day());
         }
@@ -1488,8 +1778,18 @@ pub fn is_project_group_collapsed(
     }
 }
 
-/// Format concise labels for project folders, disambiguating duplicate basenames.
+/// Format concise labels for project folders in O(N), disambiguating duplicate basenames.
 pub fn workspace_chip_labels(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
+    let mut counts: HashMap<&str, usize> = HashMap::with_capacity(paths.len());
+    for path in paths {
+        let basename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Workspace");
+        *counts.entry(basename).or_insert(0) += 1;
+    }
+
     paths
         .iter()
         .map(|path| {
@@ -1498,13 +1798,7 @@ pub fn workspace_chip_labels(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
                 .and_then(|n| n.to_str())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("Workspace");
-            let collides = paths.iter().any(|other| {
-                other != path
-                    && other
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|b| b == basename)
-            });
+            let collides = counts.get(basename).copied().unwrap_or(0) > 1;
             let label = if collides {
                 path.parent()
                     .and_then(|p| p.file_name())
@@ -1522,15 +1816,38 @@ pub fn workspace_chip_labels(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// Classify a session timestamp into a [`SessionRecencyGroup`] relative to `now_ms`.
+/// Classify a session timestamp into a [`SessionRecencyGroup`] relative to `now_ms` using the
+/// user's local timezone.
 pub fn classify_session_recency(timestamp_ms: i64, now_ms: i64) -> SessionRecencyGroup {
+    let ts_offset = local_utc_offset_for(timestamp_ms.div_euclid(MS_PER_SECOND));
+    let now_offset = local_utc_offset_for(now_ms.div_euclid(MS_PER_SECOND));
+    classify_session_recency_with_offsets(timestamp_ms, now_ms, ts_offset, now_offset)
+}
+
+/// Deterministic variant of [`classify_session_recency`] using an explicit [`UtcOffset`].
+pub fn classify_session_recency_with_offset(
+    timestamp_ms: i64,
+    now_ms: i64,
+    offset: UtcOffset,
+) -> SessionRecencyGroup {
+    classify_session_recency_with_offsets(timestamp_ms, now_ms, offset, offset)
+}
+
+fn classify_session_recency_with_offsets(
+    timestamp_ms: i64,
+    now_ms: i64,
+    ts_offset: UtcOffset,
+    now_offset: UtcOffset,
+) -> SessionRecencyGroup {
     let ts_secs = timestamp_ms.div_euclid(MS_PER_SECOND);
     let now_secs = now_ms.div_euclid(MS_PER_SECOND);
 
-    if let (Ok(ts_dt), Ok(now_dt)) = (
+    if let (Ok(ts_utc), Ok(now_utc)) = (
         OffsetDateTime::from_unix_timestamp(ts_secs),
         OffsetDateTime::from_unix_timestamp(now_secs),
     ) {
+        let ts_dt = ts_utc.to_offset(ts_offset);
+        let now_dt = now_utc.to_offset(now_offset);
         let day_diff = now_dt
             .date()
             .to_julian_day()
@@ -1641,6 +1958,141 @@ fn current_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Parsed RFC 8536 `TZif` transition table loaded once from `/etc/localtime` without `unsafe`.
+struct TzifRules {
+    transitions: Vec<(i64, i32)>,
+    default_offset_secs: i32,
+}
+
+impl TzifRules {
+    fn offset_for(&self, unix_secs: i64) -> UtcOffset {
+        let idx = self.transitions.partition_point(|&(t, _)| t <= unix_secs);
+        let secs = if idx == 0 {
+            self.default_offset_secs
+        } else {
+            self.transitions[idx - 1].1
+        };
+        UtcOffset::from_whole_seconds(secs).unwrap_or(UtcOffset::UTC)
+    }
+}
+
+fn local_utc_offset_for(unix_secs: i64) -> UtcOffset {
+    static TZIF: OnceLock<Option<TzifRules>> = OnceLock::new();
+    let rules = TZIF.get_or_init(|| {
+        let bytes = std::fs::read("/etc/localtime").ok()?;
+        parse_tzif(&bytes)
+    });
+    rules
+        .as_ref()
+        .map_or(UtcOffset::UTC, |r| r.offset_for(unix_secs))
+}
+
+fn parse_tzif(bytes: &[u8]) -> Option<TzifRules> {
+    let header_v1 = parse_tzif_header(bytes, 0)?;
+    if matches!(header_v1.version, b'2' | b'3') {
+        let v1_data_len = header_v1
+            .timecnt
+            .checked_mul(5)?
+            .checked_add(header_v1.typecnt.checked_mul(6)?)?
+            .checked_add(header_v1.charcnt)?
+            .checked_add(header_v1.leapcnt.checked_mul(8)?)?
+            .checked_add(header_v1.isstdcnt)?
+            .checked_add(header_v1.isutcnt)?;
+        let v2_offset = 44usize.checked_add(v1_data_len)?;
+        if let Some(rules) = parse_tzif_block(bytes, v2_offset, true) {
+            return Some(rules);
+        }
+    }
+    parse_tzif_block(bytes, 0, false)
+}
+
+struct TzifHeader {
+    version: u8,
+    isutcnt: usize,
+    isstdcnt: usize,
+    leapcnt: usize,
+    timecnt: usize,
+    typecnt: usize,
+    charcnt: usize,
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(slice))
+}
+
+fn read_be_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(i32::from_be_bytes(slice))
+}
+
+fn read_be_i64(bytes: &[u8], offset: usize) -> Option<i64> {
+    let slice: [u8; 8] = bytes.get(offset..offset + 8)?.try_into().ok()?;
+    Some(i64::from_be_bytes(slice))
+}
+
+fn parse_tzif_header(bytes: &[u8], offset: usize) -> Option<TzifHeader> {
+    if bytes.get(offset..offset + 4)? != b"TZif" {
+        return None;
+    }
+    let version = *bytes.get(offset + 4)?;
+    let isutcnt = usize::try_from(read_be_u32(bytes, offset + 20)?).ok()?;
+    let isstdcnt = usize::try_from(read_be_u32(bytes, offset + 24)?).ok()?;
+    let leapcnt = usize::try_from(read_be_u32(bytes, offset + 28)?).ok()?;
+    let timecnt = usize::try_from(read_be_u32(bytes, offset + 32)?).ok()?;
+    let typecnt = usize::try_from(read_be_u32(bytes, offset + 36)?).ok()?;
+    let charcnt = usize::try_from(read_be_u32(bytes, offset + 40)?).ok()?;
+    if typecnt == 0 {
+        return None;
+    }
+    Some(TzifHeader {
+        version,
+        isutcnt,
+        isstdcnt,
+        leapcnt,
+        timecnt,
+        typecnt,
+        charcnt,
+    })
+}
+
+fn parse_tzif_block(bytes: &[u8], header_offset: usize, wide_times: bool) -> Option<TzifRules> {
+    let hdr = parse_tzif_header(bytes, header_offset)?;
+    let mut pos = header_offset.checked_add(44)?;
+    let time_size = if wide_times { 8usize } else { 4usize };
+    let times_len = hdr.timecnt.checked_mul(time_size)?;
+    let types_offset = pos.checked_add(times_len)?;
+    let ttinfo_offset = types_offset.checked_add(hdr.timecnt)?;
+    let ttinfo_end = ttinfo_offset.checked_add(hdr.typecnt.checked_mul(6)?)?;
+    if ttinfo_end > bytes.len() {
+        return None;
+    }
+
+    let mut offsets = Vec::with_capacity(hdr.typecnt);
+    for i in 0..hdr.typecnt {
+        offsets.push(read_be_i32(bytes, ttinfo_offset + i * 6)?);
+    }
+    let default_offset_secs = *offsets.first()?;
+
+    let mut transitions = Vec::with_capacity(hdr.timecnt);
+    for i in 0..hdr.timecnt {
+        let t = if wide_times {
+            read_be_i64(bytes, pos)?
+        } else {
+            i64::from(read_be_i32(bytes, pos)?)
+        };
+        pos += time_size;
+        let type_idx = usize::from(*bytes.get(types_offset + i)?);
+        let utoff = *offsets.get(type_idx)?;
+        transitions.push((t, utoff));
+    }
+
+    Some(TzifRules {
+        transitions,
+        default_offset_secs,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1691,11 +2143,31 @@ mod tests {
             "4d"
         );
         assert_eq!(
-            format_relative_timestamp(now_ms - 14 * MS_PER_DAY, now_ms),
+            format_relative_timestamp_with_offset(now_ms - 14 * MS_PER_DAY, now_ms, UtcOffset::UTC),
             "Jun 1"
         );
         let old_ms = 1_762_128_000 * MS_PER_SECOND;
-        assert_eq!(format_relative_timestamp(old_ms, now_ms), "2025-11-03");
+        assert_eq!(
+            format_relative_timestamp_with_offset(old_ms, now_ms, UtcOffset::UTC),
+            "2025-11-03"
+        );
+        // Verify non-UTC local offset shifts calendar dates & recency across midnight boundaries.
+        let pst = UtcOffset::from_hms(-8, 0, 0).expect("valid PST offset");
+        assert_eq!(
+            format_relative_timestamp_with_offset(old_ms, now_ms, pst),
+            "2025-11-02"
+        );
+        let utc_midnight = 1_762_128_000 * MS_PER_SECOND; // 2025-11-03 00:00:00 UTC
+        let before_utc_midnight = utc_midnight - 3_600 * MS_PER_SECOND; // 2025-11-02 23:00:00 UTC
+        assert_eq!(
+            classify_session_recency_with_offset(before_utc_midnight, utc_midnight, UtcOffset::UTC),
+            SessionRecencyGroup::Yesterday
+        );
+        // In PST (-08:00), both timestamps fall on 2025-11-02 (15:00 and 16:00) -> Today.
+        assert_eq!(
+            classify_session_recency_with_offset(before_utc_midnight, utc_midnight, pst),
+            SessionRecencyGroup::Today
+        );
     }
 
     #[test]
@@ -1959,7 +2431,7 @@ mod tests {
             groups[0].workspace_root,
             Some(PathBuf::from("/work/empty-active"))
         );
-        assert!(groups[0].sessions.is_empty());
+        assert_eq!(groups[0].sessions, Vec::<&SessionListItem>::new());
 
         // Trailing slash normalized and sessions ordered descending by updated_at_ms.
         assert_eq!(groups[2].label, "acme/api");
@@ -2159,5 +2631,125 @@ mod tests {
         app_state.read_with(vcx, |state, _cx| {
             assert!(!state.is_workspace_collapsed(&ws_b));
         });
+    }
+
+    #[gpui::test]
+    fn inline_rename_blur_commits_changed_title_and_cancels_unchanged(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::state::types::DesktopPreferences;
+
+        cx.update(|cx| cx.set_global(MedalTheme::dark()));
+        let app_state = cx.update(|cx| AppState::create(DesktopPreferences::default(), cx));
+        let session = make_session(
+            "Original title",
+            "claude-sonnet-5-6",
+            Some("/work/alpha"),
+            current_unix_ms(),
+        );
+        let sid = session.id;
+        app_state.update(cx, |state, cx| {
+            let _ = state.set_active_session_pure(PathBuf::from("/work/alpha"), None);
+            state.set_sessions(vec![session], cx);
+        });
+
+        let events: Rc<RefCell<Vec<SidebarEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let events_clone = Rc::clone(&events);
+        let (sidebar, vcx) = cx.add_window_view(|window, cx| {
+            window.activate_window();
+            let view = SidebarView::new(app_state.clone(), cx);
+            let entity = cx.entity();
+            cx.subscribe(&entity, move |_this, _emitter, ev: &SidebarEvent, _cx| {
+                events_clone.borrow_mut().push(ev.clone());
+            })
+            .detach();
+            view
+        });
+        vcx.run_until_parked();
+
+        // Blurring without changing text cancels cleanly without emitting RenameSession.
+        sidebar.update_in(vcx, |view, window, cx| {
+            view.begin_rename(sid, "Original title", window, cx);
+        });
+        vcx.run_until_parked();
+        sidebar.update_in(vcx, |view, window, cx| {
+            view.focus_search(window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(sidebar.read_with(vcx, |view, _| view.renaming.is_none()));
+        assert!(events.borrow().is_empty());
+
+        // Blurring after editing to a new non-empty title commits cleanly.
+        sidebar.update_in(vcx, |view, window, cx| {
+            view.begin_rename(sid, "Original title", window, cx);
+            if let Some(rename) = &view.renaming {
+                rename
+                    .editor
+                    .update(cx, |ed, cx| ed.set_text("Updated on blur", cx));
+            }
+        });
+        vcx.run_until_parked();
+        sidebar.update_in(vcx, |view, window, cx| {
+            view.focus_search(window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(sidebar.read_with(vcx, |view, _| view.renaming.is_none()));
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[SidebarEvent::RenameSession {
+                id: sid,
+                title: "Updated on blur".to_owned(),
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn virtualized_sidebar_handles_200_sessions_and_skips_rebuild_on_width_change(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::state::types::DesktopPreferences;
+
+        cx.update(|cx| cx.set_global(MedalTheme::dark()));
+        let app_state = cx.update(|cx| AppState::create(DesktopPreferences::default(), cx));
+        let now_ms = current_unix_ms();
+
+        let mut sessions = Vec::with_capacity(200);
+        for i in 0_i64..200 {
+            let project_idx = i % 10;
+            let ws = format!("/work/proj-{project_idx}");
+            sessions.push(make_session(
+                &format!("Thread #{i}"),
+                "claude-sonnet-5-6",
+                Some(&ws),
+                now_ms - i * 1_000,
+            ));
+        }
+
+        app_state.update(cx, |state, cx| {
+            let _ = state.set_active_session_pure(PathBuf::from("/work/proj-0"), None);
+            state.set_sessions(sessions, cx);
+        });
+
+        let (sidebar, vcx) =
+            cx.add_window_view(|_window, cx| SidebarView::new(app_state.clone(), cx));
+        vcx.run_until_parked();
+
+        // 10 project headers + 200 session rows = 210 virtualized flat rows.
+        sidebar.read_with(vcx, |view, _| {
+            assert_eq!(view.cached_rows.len(), 210);
+            assert!(!view.rows_dirty);
+        });
+
+        // Resizing sidebar width must NOT invalidate cached_rows.
+        app_state.update(vcx, |state, cx| {
+            state.set_sidebar_width(310.0, cx);
+        });
+        sidebar.read_with(vcx, |view, _| {
+            assert!(!view.rows_dirty);
+        });
+        vcx.run_until_parked();
     }
 }

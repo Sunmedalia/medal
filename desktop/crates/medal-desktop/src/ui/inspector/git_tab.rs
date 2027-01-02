@@ -1,7 +1,10 @@
-//! Git & Pull Request inspector tab displaying branch/upstream status, GitHub PR status and
-//! inline PR creation, AI code review triggers, working-tree file diffs, and recent commits.
+//! Git & Pull Request inspector tab displaying a collapsible branch picker, working-tree
+//! stage/unstage/discard/commit/push actions, GitHub PR status and inline PR creation,
+//! AI code & commit review with focus instructions, branch/PR diff loading, and a cached
+//! unified diff viewer with explicit loading/error states.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _,
@@ -11,16 +14,23 @@ use gpui::{
 
 use crate::runtime::protocol::{
     GhAvailability, GitCommitEntry, GitFileChangeKind, GitFileEntry, GitOverviewView,
-    PullRequestView, ReviewScope, UiCommand,
+    PullRequestView, ReviewScope,
 };
+use crate::state::reducer::SessionModel;
 use crate::theme::MedalTheme;
-use crate::ui::inspector::changes_tab::split_display_path;
-use crate::ui::inspector::{InspectorEvent, InspectorView, disabled_button};
+use crate::ui::inspector::changes_tab::{render_diff_stat_pill, split_display_path};
+use crate::ui::inspector::{
+    InspectorView, disabled_button, disabled_icon_label_button, icon_label_button,
+};
+use crate::ui::primitives::diff_view::{
+    DiffExpandHandler, parse_unified_diff_cached, render_parsed_diff_with_expand,
+};
 use crate::ui::primitives::{
-    BadgeTone, ButtonSize, ButtonVariant, TextEditor, chrome, render_unified_diff,
+    BadgeTone, ButtonSize, ButtonVariant, IconName, TextEditor, chrome, icons,
 };
 
-/// Maximum diff lines displayed inside the Git inspector unified diff pane.
+/// Maximum diff lines displayed inside the Git inspector unified diff pane before clicking
+/// `"Show all N lines"`.
 pub const GIT_DIFF_MAX_LINES: usize = 400;
 
 /// Active list section shown in the Git tab below the PR and AI review controls.
@@ -59,13 +69,13 @@ impl GitReviewScopeChoice {
     }
 
     /// Convert this UI selector choice into a protocol [`ReviewScope`].
-    pub fn to_review_scope(self, base_override: &str, pr_base_ref: Option<&str>) -> ReviewScope {
+    pub fn to_review_scope(self, base_override: &str, default_base: Option<&str>) -> ReviewScope {
         match self {
             Self::Uncommitted => ReviewScope::Uncommitted,
             Self::Base => {
                 let effective = Some(base_override.trim())
                     .filter(|s| !s.is_empty())
-                    .or_else(|| pr_base_ref.map(str::trim).filter(|s| !s.is_empty()))
+                    .or_else(|| default_base.map(str::trim).filter(|s| !s.is_empty()))
                     .unwrap_or("main");
                 ReviewScope::BaseBranch(effective.to_owned())
             }
@@ -74,7 +84,7 @@ impl GitReviewScopeChoice {
     }
 }
 
-/// Currently selected working-tree file or commit in the Git inspector tab.
+/// Currently selected working-tree file, commit, or branch diff in the Git inspector tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitDiffSelection {
     /// Selected working-tree or staged file entry.
@@ -86,6 +96,21 @@ pub enum GitDiffSelection {
     },
     /// Selected commit SHA.
     Commit(String),
+    /// Branch/PR diff (`<base_ref>...HEAD`).
+    Branch(String),
+}
+
+impl GitDiffSelection {
+    fn display_title(&self) -> String {
+        match self {
+            Self::File { path, .. } => path.clone(),
+            Self::Commit(sha) => {
+                let short: String = sha.chars().take(10).collect();
+                format!("commit {short}")
+            }
+            Self::Branch(base) => format!("{base}...HEAD"),
+        }
+    }
 }
 
 /// Inline Create PR form lifecycle state.
@@ -98,66 +123,93 @@ pub(super) enum PrFormMode {
 }
 
 /// Local UI state owned by [`InspectorView`] for the Git tab.
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct GitTabState {
     pub(super) sub_section: GitSubSection,
     pub(super) review_scope: GitReviewScopeChoice,
+    pub(super) pr_submit_error_seq: u64,
     pub(super) pr_form_mode: PrFormMode,
     pub(super) pr_draft: bool,
-    pub(super) copied_pr_url: Option<String>,
     pub(super) selected_diff: Option<GitDiffSelection>,
+    pub(super) diff_expanded: bool,
+    pub(super) branch_dropdown_open: bool,
     pub(super) switch_requested: bool,
+    pub(super) commit_requested: bool,
+    pub(super) confirming_discard_path: Option<String>,
     pub(super) branch_input: Entity<TextEditor>,
+    pub(super) commit_message_input: Entity<TextEditor>,
     pub(super) pr_title_input: Entity<TextEditor>,
     pub(super) pr_base_input: Entity<TextEditor>,
     pub(super) pr_body_input: Entity<TextEditor>,
     pub(super) review_base_input: Entity<TextEditor>,
+    pub(super) review_instructions_input: Entity<TextEditor>,
 }
 
 impl GitTabState {
     pub(super) fn new(cx: &mut Context<InspectorView>) -> Self {
-        let pr_title_input = cx.new(|cx| TextEditor::single_line("PR title", cx));
-        let pr_base_input = cx.new(|cx| TextEditor::single_line("Base branch (optional)", cx));
-        let pr_body_input = cx.new(|cx| TextEditor::multiline("Description (optional)", 2, 5, cx));
-        let review_base_input =
-            cx.new(|cx| TextEditor::single_line("Base branch (default: main)", cx));
-
         Self {
             sub_section: GitSubSection::Files,
             review_scope: GitReviewScopeChoice::Uncommitted,
+            pr_submit_error_seq: 0,
             pr_form_mode: PrFormMode::Closed,
             pr_draft: false,
-            copied_pr_url: None,
             selected_diff: None,
+            diff_expanded: false,
+            branch_dropdown_open: false,
             switch_requested: false,
+            commit_requested: false,
+            confirming_discard_path: None,
             branch_input: cx.new(|cx| TextEditor::single_line("Find or create branch…", cx)),
-            pr_title_input,
-            pr_base_input,
-            pr_body_input,
-            review_base_input,
+            commit_message_input: cx.new(|cx| TextEditor::single_line("Commit message…", cx)),
+            pr_title_input: cx.new(|cx| TextEditor::single_line("PR title", cx)),
+            pr_base_input: cx.new(|cx| TextEditor::single_line("Base branch (optional)", cx)),
+            pr_body_input: cx.new(|cx| TextEditor::multiline("Description (optional)", 2, 5, cx)),
+            review_base_input: cx.new(|cx| TextEditor::single_line("Base branch override…", cx)),
+            review_instructions_input: cx.new(|cx| {
+                TextEditor::single_line("Optional focus (e.g. security, edge cases, perf)", cx)
+            }),
         }
     }
 
     pub(super) fn has_composing_editor(&self, cx: &App) -> bool {
         self.branch_input.read(cx).is_composing()
+            || self.commit_message_input.read(cx).is_composing()
             || self.pr_title_input.read(cx).is_composing()
             || self.pr_base_input.read(cx).is_composing()
             || self.pr_body_input.read(cx).is_composing()
             || self.review_base_input.read(cx).is_composing()
+            || self.review_instructions_input.read(cx).is_composing()
+    }
+
+    pub(super) fn has_focused_editor(&self, window: &gpui::Window, cx: &App) -> bool {
+        self.branch_input.read(cx).is_focused(window)
+            || self.commit_message_input.read(cx).is_focused(window)
+            || self.pr_title_input.read(cx).is_focused(window)
+            || self.pr_base_input.read(cx).is_focused(window)
+            || self.pr_body_input.read(cx).is_focused(window)
+            || self.review_base_input.read(cx).is_focused(window)
+            || self.review_instructions_input.read(cx).is_focused(window)
     }
 
     pub(super) fn reset_for_session(&mut self, cx: &mut Context<InspectorView>) {
         self.branch_input.update(cx, TextEditor::clear);
-        self.switch_requested = false;
-        self.sub_section = GitSubSection::Files;
-        self.review_scope = GitReviewScopeChoice::Uncommitted;
-        self.pr_form_mode = PrFormMode::Closed;
-        self.pr_draft = false;
-        self.copied_pr_url = None;
-        self.selected_diff = None;
+        self.commit_message_input.update(cx, TextEditor::clear);
         self.pr_title_input.update(cx, TextEditor::clear);
         self.pr_base_input.update(cx, TextEditor::clear);
         self.pr_body_input.update(cx, TextEditor::clear);
         self.review_base_input.update(cx, TextEditor::clear);
+        self.review_instructions_input.update(cx, TextEditor::clear);
+        self.switch_requested = false;
+        self.commit_requested = false;
+        self.sub_section = GitSubSection::Files;
+        self.review_scope = GitReviewScopeChoice::Uncommitted;
+        self.pr_submit_error_seq = 0;
+        self.pr_form_mode = PrFormMode::Closed;
+        self.pr_draft = false;
+        self.selected_diff = None;
+        self.diff_expanded = false;
+        self.branch_dropdown_open = false;
+        self.confirming_discard_path = None;
     }
 
     pub(super) fn close_and_clear_pr_form(&mut self, cx: &mut Context<InspectorView>) {
@@ -284,58 +336,48 @@ pub fn compact_single_line(raw: &str, max_chars: usize) -> String {
 pub(super) fn render_git_tab(
     view: &InspectorView,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> AnyElement {
-    let (overview, fallback_branch, loaded_diff, last_pr_result, is_busy) = {
-        let vm = view.session().read(cx);
-        (
-            vm.model.git_overview.clone(),
-            vm.model.git_branch.clone(),
-            vm.model.loaded_git_diff.clone(),
-            vm.model.last_pr_result.clone(),
-            vm.model.is_busy,
-        )
-    };
-
-    let Some(overview) = overview else {
-        return render_unloaded_state(fallback_branch.as_deref(), theme, cx);
+    // Borrow directly from `SessionModel` without cloning `git_overview` or `loaded_git_diff`.
+    let vm = view.session().read(cx);
+    let model = &vm.model;
+    let Some(overview) = model.git_overview.as_ref() else {
+        return render_unloaded_state(model.git_branch.as_deref(), theme, cx);
     };
 
     if !overview.is_git_repo {
-        return div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(render_git_header(None, None, 0, 0, theme, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(chrome::empty_state(
-                        "Not a Git repository",
-                        "Open a Git workspace to view status, commits, and PRs.",
-                        theme,
-                    )),
-            )
-            .into_any_element();
+        return render_not_a_git_repo(theme, cx);
     }
 
+    let git_ui = view.git_state();
+    let default_base = model.effective_default_base_branch();
+    let branch_open =
+        git_ui.branch_dropdown_open || model.branch_pending || model.branch_error.is_some();
+    let can_push = overview.branch.is_some();
+    let controls_busy = model.is_busy || model.git_action_pending || model.branch_pending;
+
     let header = render_git_header(
-        overview.branch.as_deref().or(fallback_branch.as_deref()),
-        overview.upstream.as_deref(),
-        overview.ahead,
-        overview.behind,
+        &GitHeaderState {
+            branch: overview.branch.as_deref().or(model.git_branch.as_deref()),
+            upstream: overview.upstream.as_deref(),
+            ahead: overview.ahead,
+            behind: overview.behind,
+            branch_dropdown: if branch_open {
+                BranchDropdownMode::Open
+            } else {
+                BranchDropdownMode::Closed
+            },
+            can_push,
+            controls_busy,
+        },
         theme,
         cx,
     );
 
-    let pr_card = render_pr_card(view, &overview.pr_state, last_pr_result.as_ref(), theme, cx);
-    let review_strip = render_review_strip(view, &overview, is_busy, theme, cx);
-    let work_section = render_work_and_commits_section(view, &overview, theme, cx);
+    let show_diff_pane = git_ui.selected_diff.is_some()
+        || model.git_diff_loading
+        || model.git_diff_error.is_some()
+        || model.loaded_git_diff.is_some();
 
     let mut upper = div()
         .id("inspector-git-scroll")
@@ -344,13 +386,36 @@ pub(super) fn render_git_tab(
         .flex()
         .flex_col()
         .gap(MedalTheme::space_2())
-        .p(MedalTheme::space_2())
-        .child(render_branch_picker(view, &overview, theme, cx))
-        .child(pr_card)
-        .child(review_strip)
-        .child(work_section);
+        .p(MedalTheme::space_2());
 
-    if loaded_diff.is_some() {
+    if branch_open {
+        upper = upper.child(render_branch_picker(view, overview, model, theme, cx));
+    }
+
+    if let Some(action_err) = model.git_action_error.as_deref() {
+        upper = upper.child(render_git_action_error_banner(action_err, theme, cx));
+    }
+
+    upper = upper
+        .child(render_pr_card(
+            view,
+            &overview.pr_state,
+            default_base,
+            model.last_pr_result.as_ref(),
+            theme,
+            cx,
+        ))
+        .child(render_review_strip(view, model, default_base, theme, cx))
+        .child(render_work_and_commits_section(
+            view,
+            overview,
+            model,
+            default_base,
+            theme,
+            cx,
+        ));
+
+    if show_diff_pane {
         upper = upper.max_h(px(340.0)).flex_shrink_0();
     } else {
         upper = upper.flex_1().min_h_0();
@@ -364,41 +429,93 @@ pub(super) fn render_git_tab(
         .child(header)
         .child(upper);
 
-    if let Some((title, diff_text)) = loaded_diff.as_ref() {
+    if show_diff_pane {
         root = root
             .child(chrome::divider(theme))
-            .child(render_git_diff_pane(title, diff_text, theme, cx));
+            .child(render_git_diff_pane(view, model, theme, cx));
     }
 
     root.into_any_element()
 }
 
+fn render_git_action_error_banner(
+    err: &str,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> impl IntoElement {
+    div()
+        .id("inspector-git-action-error")
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .px(MedalTheme::space_2())
+        .py(px(5.0))
+        .rounded(MedalTheme::radius_md())
+        .bg(theme.danger_subtle)
+        .border_1()
+        .border_color(theme.danger.opacity(0.35))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(icons::icon_xs(IconName::AlertTriangle, theme.danger))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(MedalTheme::text_xs())
+                        .text_color(theme.danger)
+                        .child(SharedString::from(compact_single_line(err, 160))),
+                ),
+        )
+        .child(
+            chrome::svg_icon_button_sized(
+                "inspector-git-action-error-close",
+                IconName::X,
+                px(12.0),
+                ButtonVariant::Ghost,
+                theme,
+            )
+            .size(px(20.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dismiss_git_action_error(cx);
+            })),
+        )
+}
+
 fn render_branch_picker(
     view: &InspectorView,
     overview: &GitOverviewView,
+    model: &SessionModel,
     theme: &MedalTheme,
     cx: &Context<InspectorView>,
-) -> Div {
-    let model = &view.session().read(cx).model;
+) -> impl IntoElement {
     let input = &view.git_state().branch_input;
     let name = input.read(cx).text().trim().to_owned();
     let needle = name.to_lowercase();
-    let disabled = model.branch_pending || model.is_busy;
+    let disabled = model.branch_pending || model.is_busy || model.git_action_pending;
+
     let mut controls = div()
         .w_full()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(6.0))
         .child(div().flex_1().min_w_0().child(input.clone()));
+
     if !disabled
         && !name.is_empty()
         && !overview.branches.contains(&name)
         && overview.branch.as_ref() != Some(&name)
     {
         controls = controls.child(
-            chrome::button(
+            icon_label_button(
                 "git-create-branch",
-                "+ Create",
+                IconName::Plus,
+                "Create",
                 ButtonVariant::Primary,
                 ButtonSize::Sm,
                 theme,
@@ -409,23 +526,52 @@ fn render_branch_picker(
             ),
         );
     }
+
     let list = render_local_branches(overview, &needle, disabled, theme, cx);
     let label = if model.branch_pending {
         "Switching branch…"
     } else if model.is_busy {
         "Local branches · Agent running"
     } else {
-        "Local branches"
+        "Switch or create branch"
     };
+
     div()
+        .id("git-branch-dropdown-panel")
+        .debug_selector(|| "git-branch-dropdown-panel".into())
         .w_full()
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(6.0))
+        .p(MedalTheme::space_2())
+        .rounded(MedalTheme::radius_md())
+        .bg(theme.bg_elevated)
+        .border_1()
+        .border_color(theme.border)
         .text_size(MedalTheme::text_xs())
         .text_color(theme.text_secondary)
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                .child(
+                    chrome::svg_icon_button_sized(
+                        "git-branch-dropdown-close",
+                        IconName::X,
+                        px(12.0),
+                        ButtonVariant::Ghost,
+                        theme,
+                    )
+                    .size(px(20.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_branch_dropdown(cx);
+                    })),
+                ),
+        )
         .child(controls)
         .children(
             model
@@ -446,7 +592,7 @@ fn render_local_branches(
     let mut list = div()
         .id("git-branches")
         .w_full()
-        .max_h(px(116.))
+        .max_h(px(132.0))
         .overflow_y_scroll();
     let hover = theme.bg_surface_hover;
     for branch in overview
@@ -464,9 +610,9 @@ fn render_local_branches(
             .flex()
             .w_full()
             .items_center()
-            .h(px(28.))
-            .px(px(7.))
-            .gap(px(6.))
+            .h(px(26.0))
+            .px(px(7.0))
+            .gap(px(6.0))
             .rounded(MedalTheme::radius_sm())
             .text_color(theme.text_primary)
             .child(
@@ -478,7 +624,9 @@ fn render_local_branches(
                     .child(branch.clone()),
             );
         if current {
-            row = row.bg(theme.bg_surface_active).child("✓");
+            row = row
+                .bg(theme.bg_surface_active)
+                .child(icons::icon_xs(IconName::Check, theme.accent));
         } else if !disabled {
             let target = branch.clone();
             row = row
@@ -493,17 +641,48 @@ fn render_local_branches(
     list
 }
 
+fn render_not_a_git_repo(theme: &MedalTheme, cx: &Context<InspectorView>) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(render_git_header(
+            &GitHeaderState::static_only(None),
+            theme,
+            cx,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(chrome::empty_state(
+                    "Not a Git repository",
+                    "Open a Git workspace to view status, commits, and PRs.",
+                    theme,
+                )),
+        )
+        .into_any_element()
+}
+
 fn render_unloaded_state(
     fallback_branch: Option<&str>,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> AnyElement {
     div()
         .size_full()
         .flex()
         .flex_col()
         .overflow_hidden()
-        .child(render_git_header(fallback_branch, None, 0, 0, theme, cx))
+        .child(render_git_header(
+            &GitHeaderState::static_only(fallback_branch),
+            theme,
+            cx,
+        ))
         .child(
             div()
                 .flex_1()
@@ -521,34 +700,58 @@ fn render_unloaded_state(
                         .child("Loading Git status…"),
                 )
                 .child(
-                    chrome::button(
+                    icon_label_button(
                         "inspector-git-load-now",
+                        IconName::RefreshCw,
                         "Refresh",
                         ButtonVariant::Secondary,
                         ButtonSize::Sm,
                         theme,
                     )
                     .on_click(cx.listener(|_this, _ev, _window, cx| {
-                        cx.emit(InspectorEvent::SendCommand(UiCommand::RefreshGitOverview));
+                        InspectorView::force_refresh_git_overview(cx);
                     })),
                 ),
         )
         .into_any_element()
 }
 
-fn render_git_header(
-    branch: Option<&str>,
-    upstream: Option<&str>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BranchDropdownMode {
+    Static,
+    Closed,
+    Open,
+}
+
+struct GitHeaderState<'a> {
+    branch: Option<&'a str>,
+    upstream: Option<&'a str>,
     ahead: usize,
     behind: usize,
-    theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
-) -> Div {
-    let branch_label = branch
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .map_or_else(|| "Git".to_owned(), |b| format!("⎇ {b}"));
+    branch_dropdown: BranchDropdownMode,
+    can_push: bool,
+    controls_busy: bool,
+}
 
+impl<'a> GitHeaderState<'a> {
+    fn static_only(branch: Option<&'a str>) -> Self {
+        Self {
+            branch,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            branch_dropdown: BranchDropdownMode::Static,
+            can_push: false,
+            controls_busy: false,
+        }
+    }
+}
+
+fn render_git_header(
+    state: &GitHeaderState<'_>,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> Div {
     let mut left = div()
         .flex_1()
         .min_w_0()
@@ -556,33 +759,16 @@ fn render_git_header(
         .items_center()
         .gap(px(6.0))
         .overflow_hidden()
-        .child(
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .font_family(MedalTheme::mono_font())
-                .text_size(MedalTheme::text_sm())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
-                .child(SharedString::from(branch_label)),
-        );
+        .child(render_branch_pill(state, theme, cx));
 
-    if let Some(ab) = format_ahead_behind(upstream, ahead, behind) {
-        let tone = if ahead > 0 || behind > 0 {
+    if let Some(ab) = format_ahead_behind(state.upstream, state.ahead, state.behind) {
+        let tone = if state.ahead > 0 || state.behind > 0 {
             BadgeTone::Accent
         } else {
             BadgeTone::Neutral
         };
         left = left.child(chrome::pill(ab, tone, theme));
     }
-
-    let refresh_btn =
-        chrome::icon_button("inspector-git-refresh", "↻", ButtonVariant::Ghost, theme).on_click(
-            cx.listener(|_this, _ev, _window, cx| {
-                cx.emit(InspectorEvent::SendCommand(UiCommand::RefreshGitOverview));
-            }),
-        );
 
     div()
         .w_full()
@@ -591,25 +777,140 @@ fn render_git_header(
         .items_center()
         .justify_between()
         .gap(MedalTheme::space_2())
-        .px(MedalTheme::space_3())
-        .py(MedalTheme::space_2())
+        .px(MedalTheme::space_2())
+        .py(px(6.0))
         .border_b_1()
         .border_color(theme.border_subtle)
         .child(left)
-        .child(refresh_btn)
+        .child(render_git_header_actions(state, theme, cx))
+}
+
+fn render_branch_pill(
+    state: &GitHeaderState<'_>,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> impl IntoElement {
+    let branch_label = state
+        .branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .unwrap_or("Git");
+    let hover_bg = theme.bg_surface_hover;
+
+    let mut branch_pill = div()
+        .id("git-branch-dropdown-toggle")
+        .debug_selector(|| "git-branch-dropdown-toggle".into())
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(6.0))
+        .py(px(3.0))
+        .rounded(MedalTheme::radius_sm())
+        .overflow_hidden()
+        .child(icons::icon_xs(IconName::GitBranch, theme.accent))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(MedalTheme::mono_font())
+                .text_size(MedalTheme::text_sm())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.text_primary)
+                .child(SharedString::from(branch_label.to_owned())),
+        );
+
+    if state.branch_dropdown != BranchDropdownMode::Static {
+        let is_open = state.branch_dropdown == BranchDropdownMode::Open;
+        branch_pill = branch_pill
+            .cursor_pointer()
+            .bg(if is_open {
+                theme.bg_surface_active
+            } else {
+                theme.bg_canvas.opacity(0.0)
+            })
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.toggle_branch_dropdown(cx);
+            }))
+            .child(icons::icon_xs(
+                if is_open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                },
+                theme.text_muted,
+            ));
+    }
+
+    branch_pill
+}
+
+fn render_git_header_actions(
+    state: &GitHeaderState<'_>,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> Div {
+    let mut right = div().flex_shrink_0().flex().items_center().gap(px(4.0));
+    if state.can_push {
+        let push_label = if state.ahead > 0 {
+            format!("Push ({})", state.ahead)
+        } else {
+            "Push".to_owned()
+        };
+        if state.controls_busy {
+            right = right.child(disabled_icon_label_button(
+                IconName::Upload,
+                push_label,
+                ButtonSize::Sm,
+                theme,
+            ));
+        } else {
+            let variant = if state.ahead > 0 || state.upstream.is_none() {
+                ButtonVariant::Secondary
+            } else {
+                ButtonVariant::Ghost
+            };
+            right = right.child(
+                icon_label_button(
+                    "inspector-git-push",
+                    IconName::Upload,
+                    push_label,
+                    variant,
+                    ButtonSize::Sm,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.push_git_branch(cx);
+                })),
+            );
+        }
+    }
+
+    let refresh_btn = chrome::svg_icon_button(
+        "inspector-git-refresh",
+        IconName::RefreshCw,
+        ButtonVariant::Ghost,
+        theme,
+    )
+    .on_click(cx.listener(|_this, _ev, _window, cx| {
+        InspectorView::force_refresh_git_overview(cx);
+    }));
+    right.child(refresh_btn)
 }
 
 fn render_pr_card(
     view: &InspectorView,
     pr_state: &GhAvailability,
+    default_base: &str,
     last_pr_result: Option<&Result<String, String>>,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> Div {
     match pr_state {
         GhAvailability::Loading => render_quiet_pr_note("Checking pull request…", theme),
-        GhAvailability::Ready(pr) => render_existing_pr_card(view, pr, theme, cx),
-        GhAvailability::NoPr => render_no_pr_card(view, last_pr_result, theme, cx),
+        GhAvailability::Ready(pr) => render_existing_pr_card(pr, theme, cx),
+        GhAvailability::NoPr => render_no_pr_card(view, default_base, last_pr_result, theme, cx),
         GhAvailability::NotInstalled => {
             render_quiet_pr_note("GitHub CLI (gh) not installed.", theme)
         }
@@ -626,6 +927,9 @@ fn render_pr_card(
 fn render_quiet_pr_note(message: impl Into<SharedString>, theme: &MedalTheme) -> Div {
     div()
         .w_full()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
         .px(MedalTheme::space_2())
         .py(px(6.0))
         .rounded(MedalTheme::radius_md())
@@ -634,18 +938,22 @@ fn render_quiet_pr_note(message: impl Into<SharedString>, theme: &MedalTheme) ->
         .border_color(theme.border_subtle)
         .text_size(MedalTheme::text_xs())
         .text_color(theme.text_muted)
+        .child(icons::icon_xs(IconName::GitPullRequest, theme.text_muted))
         .child(message.into())
 }
 
 fn render_existing_pr_card(
-    view: &InspectorView,
     pr: &PullRequestView,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> Div {
     let (state_label, state_tone) = format_pr_state_badge(pr);
     let checks_summary = format_pr_checks_summary(pr);
-    let is_copied = view.git_state().copied_pr_url.as_deref() == Some(pr.url.as_str());
+    let pr_icon = if pr.state.eq_ignore_ascii_case("MERGED") {
+        IconName::GitMerge
+    } else {
+        IconName::GitPullRequest
+    };
 
     let mut badges = div()
         .flex()
@@ -663,19 +971,6 @@ fn render_existing_pr_card(
         badges = badges.child(chrome::badge(checks_label, checks_tone, theme));
     }
 
-    let copy_label = if is_copied { "Copied" } else { "Copy URL" };
-    let url_for_copy = pr.url.clone();
-    let copy_btn = chrome::button(
-        "inspector-git-copy-pr-url",
-        copy_label,
-        ButtonVariant::Ghost,
-        ButtonSize::Sm,
-        theme,
-    )
-    .on_click(cx.listener(move |this, _ev, _window, cx| {
-        this.copy_pr_url(url_for_copy.clone(), cx);
-    }));
-
     let mut card = div()
         .w_full()
         .flex()
@@ -691,8 +986,12 @@ fn render_existing_pr_card(
                 .w_full()
                 .flex()
                 .items_start()
-                .justify_between()
                 .gap(px(6.0))
+                .child(
+                    div()
+                        .pt(px(2.0))
+                        .child(icons::icon_sm(pr_icon, theme.accent)),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -701,8 +1000,7 @@ fn render_existing_pr_card(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_primary)
                         .child(SharedString::from(format!("#{} {}", pr.number, pr.title))),
-                )
-                .child(copy_btn),
+                ),
         )
         .child(badges);
 
@@ -712,8 +1010,7 @@ fn render_existing_pr_card(
                 .font_family(MedalTheme::mono_font())
                 .text_size(px(10.5))
                 .text_color(theme.text_muted)
-                .overflow_hidden()
-                .whitespace_nowrap()
+                .truncate()
                 .child(SharedString::from(format!(
                     "{} → {}",
                     pr.head_ref, pr.base_ref
@@ -721,23 +1018,82 @@ fn render_existing_pr_card(
         );
     }
 
-    card
+    card.child(render_pr_action_row(pr, theme, cx))
+}
+
+fn render_pr_action_row(
+    pr: &PullRequestView,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> Div {
+    let url_for_open = pr.url.clone();
+    let open_btn = icon_label_button(
+        "inspector-git-open-pr-url",
+        IconName::ExternalLink,
+        "Open",
+        ButtonVariant::Ghost,
+        ButtonSize::Sm,
+        theme,
+    )
+    .on_click(cx.listener(move |_this, _ev, _window, cx| {
+        InspectorView::open_pr_url(&url_for_open, cx);
+    }));
+
+    let copy_btn = chrome::copy_button_with_feedback(
+        "inspector-git-copy-pr-url",
+        "Copy URL",
+        pr.url.clone(),
+        theme,
+        cx,
+    );
+
+    let mut action_row = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(4.0))
+        .child(open_btn)
+        .child(copy_btn);
+
+    if !pr.base_ref.trim().is_empty() {
+        let base_for_diff = pr.base_ref.clone();
+        action_row = action_row.child(
+            icon_label_button(
+                "inspector-git-view-pr-diff",
+                IconName::Diff,
+                "PR Diff",
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.select_git_branch_diff(&base_for_diff, cx);
+            })),
+        );
+    }
+
+    action_row
 }
 
 fn render_no_pr_card(
     view: &InspectorView,
+    default_base: &str,
     last_pr_result: Option<&Result<String, String>>,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> Div {
     let git = view.git_state();
     let form_open = git.pr_form_mode != PrFormMode::Closed;
     let submitting = git.pr_form_mode == PrFormMode::Submitting;
 
-    let toggle_label = if form_open { "Close" } else { "Create PR" };
-    let toggle_btn = chrome::button(
+    let toggle_btn = icon_label_button(
         "inspector-git-toggle-pr-form",
-        toggle_label,
+        if form_open {
+            IconName::X
+        } else {
+            IconName::Plus
+        },
+        if form_open { "Close" } else { "Create PR" },
         if form_open {
             ButtonVariant::Ghost
         } else {
@@ -772,6 +1128,7 @@ fn render_no_pr_card(
                         .flex()
                         .items_center()
                         .gap(px(6.0))
+                        .child(icons::icon_xs(IconName::GitPullRequest, theme.text_muted))
                         .child(
                             div()
                                 .text_size(MedalTheme::text_xs())
@@ -785,11 +1142,17 @@ fn render_no_pr_card(
         );
 
     if form_open {
-        card = card.child(render_pr_create_form(view, submitting, theme, cx));
+        card = card.child(render_pr_create_form(
+            view,
+            default_base,
+            submitting,
+            theme,
+            cx,
+        ));
     }
 
     if let Some(result) = last_pr_result {
-        card = card.child(render_pr_result_banner(view, result, theme, cx));
+        card = card.child(render_pr_result_banner(result, theme, cx));
     }
 
     card
@@ -797,9 +1160,10 @@ fn render_no_pr_card(
 
 fn render_pr_create_form(
     view: &InspectorView,
+    default_base: &str,
     submitting: bool,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> Div {
     let git = view.git_state();
     let title_empty = git.pr_title_input.read(cx).text().trim().is_empty();
@@ -822,8 +1186,9 @@ fn render_pr_create_form(
         };
         disabled_button(label, ButtonSize::Sm, theme).into_any_element()
     } else {
-        chrome::button(
+        icon_label_button(
             "inspector-git-submit-pr",
+            IconName::GitPullRequest,
             "Create PR",
             ButtonVariant::Primary,
             ButtonSize::Sm,
@@ -841,7 +1206,21 @@ fn render_pr_create_form(
         .flex_col()
         .gap(px(6.0))
         .child(git.pr_title_input.clone())
-        .child(git.pr_base_input.clone())
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().flex_1().min_w_0().child(git.pr_base_input.clone()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(format!("Default: {default_base}"))),
+                ),
+        )
         .child(git.pr_body_input.clone())
         .child(
             div()
@@ -856,25 +1235,32 @@ fn render_pr_create_form(
 }
 
 fn render_pr_result_banner(
-    view: &InspectorView,
     result: &Result<String, String>,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> Div {
     match result {
         Ok(url) => {
-            let is_copied = view.git_state().copied_pr_url.as_deref() == Some(url.as_str());
-            let copy_url = url.clone();
-            let copy_btn = chrome::button(
-                "inspector-git-copy-created-pr-url",
-                if is_copied { "Copied" } else { "Copy" },
+            let url_for_open = url.clone();
+            let open_btn = chrome::svg_icon_button_sized(
+                "inspector-git-open-created-pr-url",
+                IconName::ExternalLink,
+                px(12.0),
                 ButtonVariant::Ghost,
-                ButtonSize::Sm,
                 theme,
             )
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                this.copy_pr_url(copy_url.clone(), cx);
+            .size(px(22.0))
+            .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                InspectorView::open_pr_url(&url_for_open, cx);
             }));
+
+            let copy_btn = chrome::copy_button_with_feedback(
+                "inspector-git-copy-created-pr-url",
+                "Copy",
+                url.clone(),
+                theme,
+                cx,
+            );
 
             div()
                 .w_full()
@@ -892,16 +1278,25 @@ fn render_pr_result_banner(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .truncate()
                         .text_size(MedalTheme::text_xs())
                         .text_color(theme.success)
                         .child(SharedString::from(compact_single_line(url, 80))),
                 )
-                .child(copy_btn)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(open_btn)
+                        .child(copy_btn),
+                )
         }
         Err(err) => div()
             .w_full()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
             .px(MedalTheme::space_2())
             .py(px(5.0))
             .rounded(MedalTheme::radius_sm())
@@ -910,20 +1305,17 @@ fn render_pr_result_banner(
             .border_color(theme.danger.opacity(0.35))
             .text_size(MedalTheme::text_xs())
             .text_color(theme.danger)
+            .child(icons::icon_xs(IconName::AlertTriangle, theme.danger))
             .child(SharedString::from(compact_single_line(err, 140))),
     }
 }
 
-fn render_review_strip(
-    view: &InspectorView,
-    overview: &GitOverviewView,
-    is_busy: bool,
+fn render_review_scope_pills(
+    selected_scope: GitReviewScopeChoice,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> Div {
-    let selected_scope = view.git_state().review_scope;
     let mut scope_pills = div().flex().flex_wrap().items_center().gap(px(4.0));
-
     for choice in GitReviewScopeChoice::ALL {
         let id = match choice {
             GitReviewScopeChoice::Uncommitted => "inspector-git-review-scope-uncommitted",
@@ -943,12 +1335,81 @@ fn render_review_strip(
             })),
         );
     }
+    scope_pills
+}
 
-    let review_btn: AnyElement = if is_busy {
-        disabled_button("Review with AI", ButtonSize::Sm, theme).into_any_element()
+fn render_review_strip_header(
+    effective_diff_base: String,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> Div {
+    let branch_diff_btn = icon_label_button(
+        "inspector-git-branch-diff",
+        IconName::Diff,
+        format!("vs {effective_diff_base}"),
+        ButtonVariant::Ghost,
+        ButtonSize::Sm,
+        theme,
+    )
+    .on_click(cx.listener(move |this, _ev, _window, cx| {
+        this.select_git_branch_diff(&effective_diff_base, cx);
+    }));
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(icons::icon_xs(IconName::Sparkles, theme.accent))
+                .child(
+                    div()
+                        .text_size(MedalTheme::text_xs())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_secondary)
+                        .child("AI Review"),
+                ),
+        )
+        .child(branch_diff_btn)
+}
+
+fn render_review_strip(
+    view: &InspectorView,
+    model: &SessionModel,
+    default_base: &str,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> Div {
+    let git = view.git_state();
+    let selected_scope = git.review_scope;
+    let is_busy = model.is_busy;
+    let submitting = model.review_submitting;
+
+    let review_btn: AnyElement = if is_busy || submitting {
+        disabled_icon_label_button(
+            if submitting {
+                IconName::RefreshCw
+            } else {
+                IconName::Sparkles
+            },
+            if submitting {
+                "Reviewing…"
+            } else {
+                "Review with AI"
+            },
+            ButtonSize::Sm,
+            theme,
+        )
+        .into_any_element()
     } else {
-        chrome::button(
+        icon_label_button(
             "inspector-git-run-review",
+            IconName::Sparkles,
             "Review with AI",
             ButtonVariant::Primary,
             ButtonSize::Sm,
@@ -960,7 +1421,15 @@ fn render_review_strip(
         .into_any_element()
     };
 
+    let base_override = git.review_base_input.read(cx).text().trim().to_owned();
+    let effective_diff_base = if base_override.is_empty() {
+        default_base.to_owned()
+    } else {
+        base_override
+    };
+
     let mut strip = div()
+        .debug_selector(|| "inspector-git-review-strip".into())
         .w_full()
         .flex()
         .flex_col()
@@ -970,6 +1439,7 @@ fn render_review_strip(
         .bg(theme.bg_elevated)
         .border_1()
         .border_color(theme.border_subtle)
+        .child(render_review_strip_header(effective_diff_base, theme, cx))
         .child(
             div()
                 .w_full()
@@ -978,17 +1448,11 @@ fn render_review_strip(
                 .items_center()
                 .justify_between()
                 .gap(px(6.0))
-                .child(scope_pills)
+                .child(render_review_scope_pills(selected_scope, theme, cx))
                 .child(review_btn),
         );
 
     if selected_scope == GitReviewScopeChoice::Base {
-        let pr_base_hint = match &overview.pr_state {
-            GhAvailability::Ready(pr) if !pr.base_ref.trim().is_empty() => {
-                format!("Base: {}", pr.base_ref)
-            }
-            _ => "Base: main".to_owned(),
-        };
         strip = strip.child(
             div()
                 .w_full()
@@ -999,26 +1463,54 @@ fn render_review_strip(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(view.git_state().review_base_input.clone()),
+                        .child(git.review_base_input.clone()),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
                         .text_size(px(10.5))
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(pr_base_hint)),
+                        .child(SharedString::from(format!("Default: {default_base}"))),
                 ),
         );
+    }
+
+    strip = strip.child(git.review_instructions_input.clone());
+
+    if let Some(err) = model.review_error.as_deref() {
+        strip = strip.child(render_review_error_banner(err, theme));
     }
 
     strip
 }
 
+fn render_review_error_banner(err: &str, theme: &MedalTheme) -> impl IntoElement {
+    div()
+        .id("inspector-git-review-error")
+        .debug_selector(|| "inspector-git-review-error".into())
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .px(MedalTheme::space_2())
+        .py(px(4.0))
+        .rounded(MedalTheme::radius_sm())
+        .bg(theme.danger_subtle)
+        .border_1()
+        .border_color(theme.danger.opacity(0.35))
+        .text_size(MedalTheme::text_xs())
+        .text_color(theme.danger)
+        .child(icons::icon_xs(IconName::AlertTriangle, theme.danger))
+        .child(SharedString::from(compact_single_line(err, 140)))
+}
+
 fn render_work_and_commits_section(
     view: &InspectorView,
     overview: &GitOverviewView,
+    model: &SessionModel,
+    default_base: &str,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> Div {
     let sub_section = view.git_state().sub_section;
     let files_label = if overview.files.is_empty() {
@@ -1063,8 +1555,12 @@ fn render_work_and_commits_section(
         );
 
     let list = match sub_section {
-        GitSubSection::Files => render_git_files_list(view, &overview.files, theme, cx),
-        GitSubSection::Commits => render_git_commits_list(view, &overview.commits, theme, cx),
+        GitSubSection::Files => {
+            render_git_files_section(view, overview, model, default_base, theme, cx)
+        }
+        GitSubSection::Commits => {
+            render_git_commits_list(view, &overview.commits, model, theme, cx)
+        }
     };
 
     div()
@@ -1076,47 +1572,266 @@ fn render_work_and_commits_section(
         .child(list)
 }
 
-fn render_git_files_list(
-    view: &InspectorView,
-    files: &[GitFileEntry],
+fn render_clean_working_tree_card(
+    overview: &GitOverviewView,
+    default_base: &str,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> Div {
-    if files.is_empty() {
-        return div()
-            .w_full()
-            .px(MedalTheme::space_2())
-            .py(MedalTheme::space_2())
-            .rounded(MedalTheme::radius_md())
-            .bg(theme.bg_elevated)
-            .border_1()
-            .border_color(theme.border_subtle)
-            .text_size(MedalTheme::text_xs())
-            .text_color(theme.text_muted)
-            .child("Working tree clean.");
+    let mut empty = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(MedalTheme::space_2())
+        .px(MedalTheme::space_2())
+        .py(MedalTheme::space_2())
+        .rounded(MedalTheme::radius_md())
+        .bg(theme.bg_elevated)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .child(
+            div()
+                .text_size(MedalTheme::text_xs())
+                .text_color(theme.text_muted)
+                .child("Working tree clean."),
+        );
+
+    if overview.branch.as_deref() != Some(default_base) {
+        let base_owned = default_base.to_owned();
+        empty = empty.child(
+            icon_label_button(
+                "inspector-git-clean-branch-diff",
+                IconName::Diff,
+                format!("Diff vs {default_base}"),
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.select_git_branch_diff(&base_owned, cx);
+            })),
+        );
+    }
+    empty
+}
+
+fn render_files_bulk_toolbar(
+    staged_count: usize,
+    unstaged_count: usize,
+    actions_disabled: bool,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> Div {
+    let mut bulk_actions = div().flex().items_center().gap(px(4.0));
+    if unstaged_count > 0 {
+        if actions_disabled {
+            bulk_actions = bulk_actions.child(disabled_icon_label_button(
+                IconName::Plus,
+                "Stage All",
+                ButtonSize::Sm,
+                theme,
+            ));
+        } else {
+            bulk_actions = bulk_actions.child(
+                icon_label_button(
+                    "inspector-git-stage-all",
+                    IconName::Plus,
+                    "Stage All",
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.stage_all_git_files(cx);
+                })),
+            );
+        }
+    }
+    if staged_count > 0 {
+        if actions_disabled {
+            bulk_actions = bulk_actions.child(disabled_icon_label_button(
+                IconName::RotateCcw,
+                "Unstage All",
+                ButtonSize::Sm,
+                theme,
+            ));
+        } else {
+            bulk_actions = bulk_actions.child(
+                icon_label_button(
+                    "inspector-git-unstage-all",
+                    IconName::RotateCcw,
+                    "Unstage All",
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.unstage_all_git_files(cx);
+                })),
+            );
+        }
     }
 
-    let selected = view.git_state().selected_diff.as_ref();
-    let mut list = div().w_full().flex().flex_col().gap(px(3.0));
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .px(px(2.0))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(format!(
+                    "{staged_count} staged · {unstaged_count} unstaged"
+                ))),
+        )
+        .child(bulk_actions)
+}
 
-    for (idx, entry) in files.iter().enumerate() {
+fn render_git_files_section(
+    view: &InspectorView,
+    overview: &GitOverviewView,
+    model: &SessionModel,
+    default_base: &str,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> Div {
+    if overview.files.is_empty() {
+        return render_clean_working_tree_card(overview, default_base, theme, cx);
+    }
+
+    let staged_count = overview.files.iter().filter(|f| f.staged).count();
+    let unstaged_count = overview.files.len().saturating_sub(staged_count);
+    let actions_disabled = model.is_busy || model.git_action_pending || model.branch_pending;
+    let git_ui = view.git_state();
+
+    let mut container =
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(render_files_bulk_toolbar(
+                staged_count,
+                unstaged_count,
+                actions_disabled,
+                theme,
+                cx,
+            ));
+
+    // Compact Commit composer whenever changes are staged or a draft message exists.
+    let commit_msg_non_empty = !git_ui
+        .commit_message_input
+        .read(cx)
+        .text()
+        .trim()
+        .is_empty();
+    if staged_count > 0 || commit_msg_non_empty {
+        container = container.child(render_commit_composer(
+            view,
+            staged_count,
+            commit_msg_non_empty,
+            actions_disabled,
+            model.git_action_pending && git_ui.commit_requested,
+            theme,
+            cx,
+        ));
+    }
+
+    let selected = git_ui.selected_diff.as_ref();
+    let confirming_discard = git_ui.confirming_discard_path.as_deref();
+    let mut list = div().w_full().flex().flex_col().gap(px(3.0));
+    for (idx, entry) in overview.files.iter().enumerate() {
         let is_selected = matches!(
             selected,
             Some(GitDiffSelection::File { path, staged })
                 if path == &entry.path && *staged == entry.staged
         );
-        list = list.child(render_git_file_row(idx, entry, is_selected, theme, cx));
+        let is_confirming_discard =
+            !entry.staged && confirming_discard == Some(entry.path.as_str());
+        list = list.child(render_git_file_row(
+            idx,
+            entry,
+            is_selected,
+            is_confirming_discard,
+            actions_disabled,
+            theme,
+            cx,
+        ));
     }
 
-    list
+    container.child(list)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_commit_composer(
+    view: &InspectorView,
+    staged_count: usize,
+    msg_non_empty: bool,
+    actions_disabled: bool,
+    committing: bool,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> Div {
+    let commit_btn: AnyElement = if staged_count == 0 || !msg_non_empty || actions_disabled {
+        disabled_icon_label_button(
+            IconName::GitCommit,
+            if committing {
+                "Committing…"
+            } else {
+                "Commit"
+            },
+            ButtonSize::Sm,
+            theme,
+        )
+        .into_any_element()
+    } else {
+        icon_label_button(
+            "inspector-git-commit-submit",
+            IconName::GitCommit,
+            "Commit",
+            ButtonVariant::Primary,
+            ButtonSize::Sm,
+            theme,
+        )
+        .debug_selector(|| "inspector-git-commit-submit".into())
+        .on_click(cx.listener(|this, _ev, _window, cx| {
+            this.submit_git_commit(cx);
+        }))
+        .into_any_element()
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .p(px(5.0))
+        .rounded(MedalTheme::radius_md())
+        .bg(theme.bg_elevated)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(view.git_state().commit_message_input.clone()),
+        )
+        .child(commit_btn)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_git_file_row(
     idx: usize,
     entry: &GitFileEntry,
     is_selected: bool,
+    is_confirming_discard: bool,
+    actions_disabled: bool,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> AnyElement {
     let (dir_prefix, file_name) = split_display_path(Path::new(&entry.path));
     let (status_label, status_tone) = git_file_status_badge(entry);
@@ -1145,8 +1860,8 @@ fn render_git_file_row(
         }
     };
 
-    let path_for_cmd = entry.path.clone();
-    let staged_for_cmd = entry.staged;
+    let path_for_diff = entry.path.clone();
+    let staged_for_diff = entry.staged;
 
     let mut path_el = div()
         .flex_1()
@@ -1168,16 +1883,48 @@ fn render_git_file_row(
         path_el = path_el.child(
             div()
                 .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
+                .truncate()
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_muted)
                 .child(SharedString::from(prefix)),
         );
     }
 
-    div()
+    let select_target = div()
         .id(("inspector-git-file", idx))
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            this.select_git_file_diff(path_for_diff.clone(), staged_for_diff, cx);
+        }))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w(px(12.0))
+                .font_family(MedalTheme::mono_font())
+                .text_size(MedalTheme::text_xs())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(kind_color)
+                .child(kind_char),
+        )
+        .child(path_el);
+
+    let right_actions = render_git_file_row_actions(
+        idx,
+        entry,
+        status_label,
+        status_tone,
+        is_confirming_discard,
+        actions_disabled,
+        theme,
+        cx,
+    );
+
+    div()
         .w_full()
         .flex()
         .items_center()
@@ -1189,39 +1936,119 @@ fn render_git_file_row(
         .bg(row_bg)
         .border_1()
         .border_color(row_border)
-        .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
-        .on_click(cx.listener(move |this, _ev, _window, cx| {
-            this.select_git_file_diff(path_for_cmd.clone(), staged_for_cmd, cx);
-        }))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(12.0))
-                        .font_family(MedalTheme::mono_font())
-                        .text_size(MedalTheme::text_xs())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(kind_color)
-                        .child(kind_char),
-                )
-                .child(path_el),
-        )
-        .child(chrome::badge(status_label, status_tone, theme))
+        .child(select_target)
+        .child(right_actions)
         .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_git_file_row_actions(
+    idx: usize,
+    entry: &GitFileEntry,
+    status_label: &'static str,
+    status_tone: BadgeTone,
+    is_confirming_discard: bool,
+    actions_disabled: bool,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> Div {
+    let mut right_actions = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(chrome::badge(status_label, status_tone, theme));
+
+    if is_confirming_discard {
+        let discard_path = entry.path.clone();
+        return right_actions
+            .child(
+                chrome::button(
+                    ("inspector-git-discard-confirm", idx),
+                    "Discard",
+                    ButtonVariant::Danger,
+                    ButtonSize::Sm,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.confirm_discard_git_file(discard_path.clone(), cx);
+                })),
+            )
+            .child(
+                chrome::button(
+                    ("inspector-git-discard-cancel", idx),
+                    "Cancel",
+                    ButtonVariant::Ghost,
+                    ButtonSize::Sm,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.cancel_discard_git_file(cx);
+                })),
+            );
+    }
+
+    if actions_disabled {
+        return right_actions;
+    }
+
+    if entry.staged {
+        let unstage_path = entry.path.clone();
+        right_actions = right_actions.child(
+            chrome::svg_icon_button_sized(
+                ("inspector-git-unstage", idx),
+                IconName::RotateCcw,
+                px(12.0),
+                ButtonVariant::Ghost,
+                theme,
+            )
+            .size(px(22.0))
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                this.unstage_git_file(unstage_path.clone(), cx);
+            })),
+        );
+    } else {
+        let stage_path = entry.path.clone();
+        let discard_path = entry.path.clone();
+        right_actions = right_actions
+            .child(
+                chrome::svg_icon_button_sized(
+                    ("inspector-git-stage", idx),
+                    IconName::Plus,
+                    px(12.0),
+                    ButtonVariant::Ghost,
+                    theme,
+                )
+                .size(px(22.0))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.stage_git_file(stage_path.clone(), cx);
+                })),
+            )
+            .child(
+                chrome::svg_icon_button_sized(
+                    ("inspector-git-discard", idx),
+                    IconName::Trash2,
+                    px(12.0),
+                    ButtonVariant::Ghost,
+                    theme,
+                )
+                .size(px(22.0))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.request_discard_git_file(discard_path.clone(), cx);
+                })),
+            );
+    }
+
+    right_actions
 }
 
 fn render_git_commits_list(
     view: &InspectorView,
     commits: &[GitCommitEntry],
+    model: &SessionModel,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> Div {
     if commits.is_empty() {
         return div()
@@ -1238,6 +2065,7 @@ fn render_git_commits_list(
     }
 
     let selected = view.git_state().selected_diff.as_ref();
+    let review_disabled = model.is_busy || model.review_submitting;
     let mut list = div().w_full().flex().flex_col().gap(px(3.0));
 
     for (idx, commit) in commits.iter().enumerate() {
@@ -1245,7 +2073,14 @@ fn render_git_commits_list(
             selected,
             Some(GitDiffSelection::Commit(sha)) if sha == &commit.sha
         );
-        list = list.child(render_git_commit_row(idx, commit, is_selected, theme, cx));
+        list = list.child(render_git_commit_row(
+            idx,
+            commit,
+            is_selected,
+            review_disabled,
+            theme,
+            cx,
+        ));
     }
 
     list
@@ -1255,8 +2090,9 @@ fn render_git_commit_row(
     idx: usize,
     commit: &GitCommitEntry,
     is_selected: bool,
+    review_disabled: bool,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> AnyElement {
     let (row_bg, row_border, hover_bg) = if is_selected {
         (
@@ -1272,11 +2108,61 @@ fn render_git_commit_row(
         )
     };
 
-    let sha_for_cmd = commit.sha.clone();
+    let sha_for_diff = commit.sha.clone();
+    let sha_for_review = commit.sha.clone();
     let subject = compact_single_line(&commit.subject, 90);
 
-    div()
+    let select_target = div()
         .id(("inspector-git-commit", idx))
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            this.select_git_commit_diff(sha_for_diff.clone(), cx);
+        }))
+        .child(icons::icon_xs(IconName::GitCommit, theme.accent))
+        .child(
+            div()
+                .flex_shrink_0()
+                .font_family(MedalTheme::mono_font())
+                .text_size(MedalTheme::text_xs())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.accent)
+                .child(SharedString::from(commit.short_sha.clone())),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(MedalTheme::text_xs())
+                .text_color(theme.text_primary)
+                .child(SharedString::from(subject)),
+        );
+
+    let review_btn: AnyElement = if review_disabled {
+        disabled_icon_label_button(IconName::Sparkles, "Review", ButtonSize::Sm, theme)
+            .into_any_element()
+    } else {
+        icon_label_button(
+            ("inspector-git-commit-review", idx),
+            IconName::Sparkles,
+            "Review",
+            ButtonVariant::Ghost,
+            ButtonSize::Sm,
+            theme,
+        )
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            this.trigger_commit_review(sha_for_review.clone(), cx);
+        }))
+        .into_any_element()
+    };
+
+    div()
         .w_full()
         .flex()
         .items_center()
@@ -1288,64 +2174,158 @@ fn render_git_commit_row(
         .bg(row_bg)
         .border_1()
         .border_color(row_border)
-        .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
-        .on_click(cx.listener(move |this, _ev, _window, cx| {
-            this.select_git_commit_diff(sha_for_cmd.clone(), cx);
-        }))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(MedalTheme::mono_font())
-                        .text_size(MedalTheme::text_xs())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.accent)
-                        .child(SharedString::from(commit.short_sha.clone())),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(MedalTheme::text_xs())
-                        .text_color(theme.text_primary)
-                        .child(SharedString::from(subject)),
-                ),
-        )
+        .child(select_target)
         .child(
             div()
                 .flex_shrink_0()
-                .whitespace_nowrap()
-                .text_size(px(10.5))
-                .text_color(theme.text_muted)
-                .child(SharedString::from(commit.relative_time.clone())),
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(commit.relative_time.clone())),
+                )
+                .child(review_btn),
         )
         .into_any_element()
 }
 
+fn diff_kind_badge(
+    staged: Option<bool>,
+    selected: Option<&GitDiffSelection>,
+) -> Option<(&'static str, BadgeTone)> {
+    match staged {
+        Some(true) => Some(("staged", BadgeTone::Success)),
+        Some(false) => Some(("unstaged", BadgeTone::Warning)),
+        None => match selected {
+            Some(GitDiffSelection::File { staged: true, .. }) => {
+                Some(("staged", BadgeTone::Success))
+            }
+            Some(GitDiffSelection::File { staged: false, .. }) => {
+                Some(("unstaged", BadgeTone::Warning))
+            }
+            Some(GitDiffSelection::Commit(_)) => Some(("commit", BadgeTone::Info)),
+            Some(GitDiffSelection::Branch(_)) => Some(("branch diff", BadgeTone::Accent)),
+            None => None,
+        },
+    }
+}
+
 fn render_git_diff_pane(
-    title: &str,
-    diff_text: &str,
+    view: &InspectorView,
+    model: &SessionModel,
     theme: &MedalTheme,
-    cx: &mut Context<InspectorView>,
+    cx: &Context<InspectorView>,
 ) -> Div {
-    let close_btn =
-        chrome::icon_button("inspector-git-diff-close", "×", ButtonVariant::Ghost, theme).on_click(
-            cx.listener(|this, _ev, _window, cx| {
-                this.clear_git_diff_preview(cx);
-            }),
+    let git_ui = view.git_state();
+    let loaded = model.loaded_git_diff.as_ref();
+    let max_lines = (!git_ui.diff_expanded).then_some(GIT_DIFF_MAX_LINES);
+    let parsed = loaded.and_then(|(_, text)| {
+        (!text.trim().is_empty()).then(|| parse_unified_diff_cached(text, max_lines))
+    });
+
+    div()
+        .flex_1()
+        .min_h(px(160.0))
+        .w_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(render_git_diff_header(
+            git_ui,
+            model,
+            loaded,
+            parsed.as_deref(),
+            theme,
+            cx,
+        ))
+        .child(render_git_diff_body(
+            git_ui,
+            model,
+            parsed.as_deref(),
+            theme,
+            cx,
+        ))
+}
+
+fn render_git_diff_header(
+    git_ui: &GitTabState,
+    model: &SessionModel,
+    loaded: Option<&(String, String)>,
+    parsed: Option<&crate::ui::primitives::diff_view::ParsedDiff>,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> Div {
+    let title = loaded
+        .map(|(t, _)| t.clone())
+        .or_else(|| {
+            git_ui
+                .selected_diff
+                .as_ref()
+                .map(GitDiffSelection::display_title)
+        })
+        .unwrap_or_else(|| "Diff".to_owned());
+
+    let close_btn = chrome::svg_icon_button(
+        "inspector-git-diff-close",
+        IconName::X,
+        ButtonVariant::Ghost,
+        theme,
+    )
+    .on_click(cx.listener(|this, _ev, _window, cx| {
+        this.clear_git_diff_preview(cx);
+    }));
+
+    let mut header_left = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .overflow_hidden()
+        .child(icons::icon_xs(IconName::Diff, theme.text_muted))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(MedalTheme::mono_font())
+                .text_size(MedalTheme::text_xs())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .child(SharedString::from(title)),
         );
 
-    let header = div()
+    if let Some((badge_label, badge_tone)) =
+        diff_kind_badge(model.loaded_git_diff_staged, git_ui.selected_diff.as_ref())
+    {
+        header_left = header_left.child(chrome::badge(badge_label, badge_tone, theme));
+    }
+
+    let mut header_right = div().flex_shrink_0().flex().items_center().gap(px(4.0));
+    if let Some(p) = parsed
+        && (p.added_lines > 0 || p.removed_lines > 0)
+    {
+        header_right =
+            header_right.child(render_diff_stat_pill(p.added_lines, p.removed_lines, theme));
+    }
+    if let Some((_, diff_text)) = loaded
+        && !diff_text.trim().is_empty()
+    {
+        header_right = header_right.child(chrome::copy_button_with_feedback(
+            "inspector-git-diff-copy",
+            "Copy",
+            diff_text.clone(),
+            theme,
+            cx,
+        ));
+    }
+    header_right = header_right.child(close_btn);
+
+    div()
         .w_full()
         .flex_shrink_0()
         .flex()
@@ -1357,57 +2337,111 @@ fn render_git_diff_pane(
         .bg(theme.bg_sidebar)
         .border_b_1()
         .border_color(theme.border_subtle)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .font_family(MedalTheme::mono_font())
-                .text_size(MedalTheme::text_xs())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_secondary)
-                .child(SharedString::from(title.to_owned())),
-        )
-        .child(close_btn);
+        .child(header_left)
+        .child(header_right)
+}
 
-    let body: AnyElement = if diff_text.trim().is_empty() {
-        div()
+fn render_git_diff_body(
+    git_ui: &GitTabState,
+    model: &SessionModel,
+    parsed: Option<&crate::ui::primitives::diff_view::ParsedDiff>,
+    theme: &MedalTheme,
+    cx: &Context<InspectorView>,
+) -> AnyElement {
+    if model.git_diff_loading {
+        return div()
+            .id("inspector-git-diff-loading")
+            .debug_selector(|| "inspector-git-diff-loading".into())
             .flex_1()
             .w_full()
             .flex()
             .items_center()
             .justify_center()
+            .gap(px(6.0))
             .text_size(MedalTheme::text_xs())
             .text_color(theme.text_muted)
-            .child("No textual diff.")
-            .into_any_element()
-    } else {
-        div()
+            .child(icons::icon_xs(IconName::RefreshCw, theme.text_muted))
+            .child("Loading diff…")
+            .into_any_element();
+    }
+
+    if let Some(err) = model.git_diff_error.as_deref() {
+        let retry_btn = git_ui.selected_diff.is_some().then(|| {
+            icon_label_button(
+                "inspector-git-diff-retry",
+                IconName::RotateCcw,
+                "Retry",
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                theme,
+            )
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.retry_selected_git_diff(cx);
+            }))
+        });
+        return div()
+            .id("inspector-git-diff-error")
+            .debug_selector(|| "inspector-git-diff-error".into())
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(MedalTheme::space_2())
+            .p(MedalTheme::space_3())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(MedalTheme::text_xs())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.danger)
+                    .child(icons::icon_sm(IconName::AlertTriangle, theme.danger))
+                    .child("Failed to load diff"),
+            )
+            .child(
+                div()
+                    .text_size(MedalTheme::text_xs())
+                    .text_color(theme.text_secondary)
+                    .child(SharedString::from(err.to_owned())),
+            )
+            .children(retry_btn)
+            .into_any_element();
+    }
+
+    if let Some(parsed_diff) = parsed {
+        let weak = cx.weak_entity();
+        let on_expand: DiffExpandHandler = Arc::new(move |_window, cx| {
+            let _ = weak.update(cx, super::InspectorView::expand_git_diff);
+        });
+        return div()
             .id("inspector-git-diff-scroll")
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
             .p(MedalTheme::space_2())
-            .child(render_unified_diff(
+            .child(render_parsed_diff_with_expand(
                 "git-diff",
-                diff_text,
-                Some(GIT_DIFF_MAX_LINES),
+                parsed_diff,
                 theme,
+                Some(on_expand),
             ))
-            .into_any_element()
-    };
+            .into_any_element();
+    }
 
     div()
         .flex_1()
-        .min_h(px(160.0))
         .w_full()
         .flex()
-        .flex_col()
-        .overflow_hidden()
-        .child(header)
-        .child(body)
+        .items_center()
+        .justify_center()
+        .text_size(MedalTheme::text_xs())
+        .text_color(theme.text_muted)
+        .child("No textual diff.")
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -1416,12 +2450,13 @@ mod tests {
     use std::path::PathBuf;
     use std::rc::Rc;
 
-    use gpui::TestAppContext;
+    use gpui::{AppContext as _, TestAppContext};
 
     use super::*;
-    use crate::runtime::protocol::BridgeEvent;
+    use crate::runtime::protocol::{BridgeEvent, UiCommand};
     use crate::state::SessionViewModel;
     use crate::state::types::{InspectorTab, TabId};
+    use crate::ui::inspector::InspectorEvent;
 
     fn sample_pr() -> PullRequestView {
         PullRequestView {
@@ -1532,15 +2567,51 @@ mod tests {
         );
     }
 
+    fn sample_git_overview() -> GitOverviewView {
+        GitOverviewView {
+            is_git_repo: true,
+            branches: vec!["feat/review".into(), "master".into()],
+            branch: Some("feat/review".into()),
+            upstream: Some("origin/feat/review".into()),
+            ahead: 1,
+            behind: 0,
+            files: vec![
+                GitFileEntry {
+                    path: "src/a.rs".into(),
+                    code: "M ".into(),
+                    kind: GitFileChangeKind::Modified,
+                    staged: true,
+                    untracked: false,
+                },
+                GitFileEntry {
+                    path: "src/b.rs".into(),
+                    code: " M".into(),
+                    kind: GitFileChangeKind::Modified,
+                    staged: false,
+                    untracked: false,
+                },
+            ],
+            commits: Vec::new(),
+            pr_state: GhAvailability::NoPr,
+        }
+    }
+
     #[gpui::test]
-    fn git_tab_emits_diff_and_review_commands(cx: &mut TestAppContext) {
+    fn git_tab_emits_tagged_diffs_and_reviews_with_instructions(cx: &mut TestAppContext) {
         let session =
             cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/repo"), cx));
-        let inspector = cx.new(|cx| InspectorView::new(session, InspectorTab::Git, cx));
+        let inspector = cx.new(|cx| InspectorView::new(session.clone(), InspectorTab::Git, cx));
 
         let emitted: Rc<RefCell<Vec<InspectorEvent>>> = Rc::new(RefCell::new(Vec::new()));
         let emitted_clone = Rc::clone(&emitted);
         let _sub = cx.update(|cx| {
+            session.update(cx, |vm, cx| {
+                let _ = vm.apply_event(BridgeEvent::GitOverviewUpdated(sample_git_overview()), cx);
+                let _ = vm.apply_event(
+                    BridgeEvent::GitBaseBranchDetected(Some("master".into())),
+                    cx,
+                );
+            });
             cx.subscribe(&inspector, move |_view, event: &InspectorEvent, _cx| {
                 emitted_clone.borrow_mut().push(event.clone());
             })
@@ -1548,57 +2619,198 @@ mod tests {
 
         cx.update(|cx| {
             inspector.update(cx, |view, cx| {
-                view.select_git_file_diff("src/main.rs".to_owned(), true, cx);
+                view.select_git_file_diff("src/a.rs".to_owned(), true, cx);
                 view.select_git_commit_diff("abcdef123456".to_owned(), cx);
-                view.set_git_review_scope(GitReviewScopeChoice::Uncommitted, cx);
-                view.trigger_code_review(cx);
-                view.set_git_review_scope(GitReviewScopeChoice::Head, cx);
-                view.trigger_code_review(cx);
-                view.set_git_review_scope(GitReviewScopeChoice::Base, cx);
+                view.select_git_branch_diff("master", cx);
+
+                // Review uses detected default base branch ("master") + custom instructions.
                 view.git_state()
-                    .review_base_input
-                    .update(cx, |ed, cx| ed.set_text("release/v2", cx));
+                    .review_instructions_input
+                    .update(cx, |ed, cx| ed.set_text("focus on concurrency", cx));
+                view.set_git_review_scope(GitReviewScopeChoice::Base, cx);
                 view.trigger_code_review(cx);
             });
         });
 
+        // Clear review_submitting via CodeReviewFailed (same error twice must NEVER deadlock).
+        let first_seq = cx.update(|cx| session.read(cx).model.review_request_seq);
+        cx.update(|cx| {
+            session.update(cx, |vm, cx| {
+                let _ = vm.apply_event(
+                    BridgeEvent::CodeReviewFailed {
+                        request_seq: first_seq,
+                        error: "no diff found".into(),
+                    },
+                    cx,
+                );
+            });
+            inspector.update(cx, |view, cx| {
+                view.trigger_commit_review("deadbeef".into(), cx);
+            });
+        });
+
         let events = emitted.borrow();
-        assert_eq!(events.len(), 5);
         assert!(matches!(
             &events[0],
-            InspectorEvent::SendCommand(UiCommand::LoadGitFileDiff { path, staged: true })
-                if path == "src/main.rs"
+            InspectorEvent::SendCommand(UiCommand::LoadGitFileDiffWithId {
+                request_id,
+                path,
+                staged: true,
+            }) if *request_id > 0 && path == "src/a.rs"
         ));
         assert!(matches!(
             &events[1],
-            InspectorEvent::SendCommand(UiCommand::LoadGitCommitDiff { sha })
-                if sha == "abcdef123456"
+            InspectorEvent::SendCommand(UiCommand::LoadGitCommitDiffWithId {
+                request_id,
+                sha,
+            }) if *request_id > 0 && sha == "abcdef123456"
         ));
         assert!(matches!(
             &events[2],
-            InspectorEvent::SendCommand(UiCommand::RunCodeReview {
-                scope: ReviewScope::Uncommitted,
-                instructions: None,
-            })
+            InspectorEvent::SendCommand(UiCommand::LoadGitBranchDiff {
+                request_id,
+                base_ref,
+            }) if *request_id > 0 && base_ref == "master"
         ));
         assert!(matches!(
             &events[3],
-            InspectorEvent::SendCommand(UiCommand::RunCodeReview {
-                scope: ReviewScope::Commit(sha),
-                instructions: None,
-            }) if sha == "HEAD"
+            InspectorEvent::SendCommand(UiCommand::RunCodeReviewWithSeq {
+                scope: ReviewScope::BaseBranch(base),
+                instructions: Some(instr),
+                request_seq,
+            }) if base == "master" && instr == "focus on concurrency" && *request_seq == first_seq
         ));
         assert!(matches!(
             &events[4],
-            InspectorEvent::SendCommand(UiCommand::RunCodeReview {
-                scope: ReviewScope::BaseBranch(base),
-                instructions: None,
-            }) if base == "release/v2"
+            InspectorEvent::SendCommand(UiCommand::ReviewCommit {
+                sha,
+                instructions: Some(instr),
+                request_seq,
+            }) if sha == "deadbeef" && instr == "focus on concurrency" && *request_seq > first_seq
         ));
     }
 
     #[gpui::test]
-    fn git_tab_creates_pr_auto_closes_form_and_copies_url(cx: &mut TestAppContext) {
+    fn git_tab_emits_working_tree_stage_commit_and_push_commands(cx: &mut TestAppContext) {
+        let session =
+            cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/repo"), cx));
+        let inspector = cx.new(|cx| InspectorView::new(session.clone(), InspectorTab::Git, cx));
+
+        let emitted: Rc<RefCell<Vec<InspectorEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let emitted_clone = Rc::clone(&emitted);
+        let _sub = cx.update(|cx| {
+            session.update(cx, |vm, cx| {
+                let _ = vm.apply_event(BridgeEvent::GitOverviewUpdated(sample_git_overview()), cx);
+            });
+            cx.subscribe(&inspector, move |_view, event: &InspectorEvent, _cx| {
+                emitted_clone.borrow_mut().push(event.clone());
+            })
+        });
+
+        cx.update(|cx| {
+            inspector.update(cx, |view, cx| view.stage_git_file("src/b.rs".into(), cx));
+            session.update(cx, |vm, cx| {
+                let ov = vm.model.git_overview.clone().unwrap();
+                let _ = vm.apply_event(
+                    BridgeEvent::GitActionFinished {
+                        action: "stage".into(),
+                        result: Ok(ov),
+                    },
+                    cx,
+                );
+            });
+            inspector.update(cx, |view, cx| {
+                view.git_state()
+                    .commit_message_input
+                    .update(cx, |ed, cx| ed.set_text("feat: stage test", cx));
+                view.submit_git_commit(cx);
+            });
+            session.update(cx, |vm, cx| {
+                let ov = vm.model.git_overview.clone().unwrap();
+                let _ = vm.apply_event(
+                    BridgeEvent::GitActionFinished {
+                        action: "commit".into(),
+                        result: Ok(ov),
+                    },
+                    cx,
+                );
+            });
+            inspector.update(cx, InspectorView::push_git_branch);
+        });
+
+        let events = emitted.borrow();
+        assert!(matches!(
+            &events[0],
+            InspectorEvent::SendCommand(UiCommand::GitStageFile { path }) if path == "src/b.rs"
+        ));
+        assert!(matches!(
+            &events[1],
+            InspectorEvent::SendCommand(UiCommand::GitCommit { message }) if message == "feat: stage test"
+        ));
+        assert!(matches!(
+            &events[2],
+            InspectorEvent::SendCommand(UiCommand::GitPush)
+        ));
+    }
+
+    #[gpui::test]
+    fn git_tab_renders_diff_loading_and_error_states_explicitly(cx: &mut TestAppContext) {
+        let session =
+            cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/repo"), cx));
+        let (inspector, vcx) =
+            cx.add_window_view(|_, cx| InspectorView::new(session.clone(), InspectorTab::Git, cx));
+
+        vcx.update(|_, cx| {
+            session.update(cx, |vm, cx| {
+                let _ = vm.apply_event(
+                    BridgeEvent::GitOverviewUpdated(GitOverviewView {
+                        is_git_repo: true,
+                        branches: vec!["main".into()],
+                        branch: Some("main".into()),
+                        upstream: None,
+                        ahead: 0,
+                        behind: 0,
+                        files: vec![GitFileEntry {
+                            path: "src/lib.rs".into(),
+                            code: " M".into(),
+                            kind: GitFileChangeKind::Modified,
+                            staged: false,
+                            untracked: false,
+                        }],
+                        commits: Vec::new(),
+                        pr_state: GhAvailability::NoPr,
+                    }),
+                    cx,
+                );
+            });
+            inspector.update(cx, |view, cx| {
+                view.select_git_file_diff("src/lib.rs".into(), false, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("inspector-git-diff-loading").is_some());
+
+        let req_id = vcx.update(|_, cx| session.read(cx).model.git_diff_request_id);
+        vcx.update(|_, cx| {
+            session.update(cx, |vm, cx| {
+                let _ = vm.apply_event(
+                    BridgeEvent::GitDiffResult {
+                        request_id: req_id,
+                        title: "src/lib.rs".into(),
+                        staged: Some(false),
+                        result: Err("git diff timed out".into()),
+                    },
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("inspector-git-diff-loading").is_none());
+        assert!(vcx.debug_bounds("inspector-git-diff-error").is_some());
+    }
+
+    #[gpui::test]
+    fn git_tab_creates_pr_and_auto_closes_form(cx: &mut TestAppContext) {
         let session =
             cx.update(|cx| SessionViewModel::create(TabId::new(), PathBuf::from("/tmp/repo"), cx));
         let inspector = cx.new(|cx| InspectorView::new(session.clone(), InspectorTab::Git, cx));
@@ -1646,7 +2858,7 @@ mod tests {
         let url = "https://github.com/medal/medal/pull/99".to_owned();
         cx.update(|cx| {
             session.update(cx, |vm, cx| {
-                let _ = vm.apply_event(BridgeEvent::PrCreated(Ok(url.clone())), cx);
+                let _ = vm.apply_event(BridgeEvent::PrCreated(Ok(url)), cx);
             });
         });
         cx.run_until_parked();
@@ -1655,16 +2867,6 @@ mod tests {
             let git = inspector.read(cx).git_state();
             assert_eq!(git.pr_form_mode, PrFormMode::Closed);
             assert_eq!(git.pr_title_input.read(cx).text(), "");
-
-            inspector.update(cx, |view, cx| view.copy_pr_url(url.clone(), cx));
-            assert_eq!(
-                inspector.read(cx).git_state().copied_pr_url.as_deref(),
-                Some(url.as_str())
-            );
-            assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()),
-                Some(url)
-            );
         });
     }
 }

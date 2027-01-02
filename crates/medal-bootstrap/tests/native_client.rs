@@ -2257,6 +2257,74 @@ printf '{"version":1,"approval_id":"%s","decision":"approve_once","reason":"nati
             .is_none()
     );
 
+    // Atomic custom model rename: failed rename preserves original entry; valid rename replaces it.
+    client
+        .host_mut()
+        .upsert_custom_model(
+            "rename-src".to_owned(),
+            CustomModelConfig {
+                provider: Some("mygateway".to_owned()),
+                context_window: Some(64_000),
+                ..CustomModelConfig::default()
+            },
+        )
+        .await?;
+    assert!(
+        client
+            .host_mut()
+            .upsert_custom_model_with_rename(
+                "rename-dst".to_owned(),
+                Some("rename-src"),
+                CustomModelConfig {
+                    base_url: Some("ftp://invalid-scheme".to_owned()),
+                    ..CustomModelConfig::default()
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .host()
+            .global_config()
+            .is_some_and(|g| g.models.contains_key("rename-src")),
+        "failed atomic rename must preserve original custom model"
+    );
+    client
+        .host_mut()
+        .upsert_custom_model_with_rename(
+            "rename-dst".to_owned(),
+            Some("rename-src"),
+            CustomModelConfig {
+                provider: Some("mygateway".to_owned()),
+                context_window: Some(128_000),
+                ..CustomModelConfig::default()
+            },
+        )
+        .await?;
+    assert!(
+        client.host().global_config().is_some_and(|g| {
+            !g.models.contains_key("rename-src") && g.models.contains_key("rename-dst")
+        }),
+        "atomic rename must remove old model and persist new model"
+    );
+    assert!(client.host_mut().remove_custom_model("rename-dst").await?);
+
+    // Reject persisting unsafe sandbox paths (e.g. '/') into config.toml.
+    assert!(
+        client
+            .host_mut()
+            .save_runtime_preferences(RuntimePreferencesPatch {
+                sandbox_policy: Some(SandboxPolicyConfig {
+                    extra_writable_paths: vec![std::path::PathBuf::from("/")],
+                    ..SandboxPolicyConfig::default()
+                }),
+                ..RuntimePreferencesPatch::default()
+            })
+            .await
+            .is_err()
+    );
+
     // 4. Runtime preferences persistence + live reload.
     let prefs_msg = client
         .host_mut()
@@ -2307,6 +2375,67 @@ printf '{"version":1,"approval_id":"%s","decision":"approve_once","reason":"nati
     assert_eq!(on_disk.model.as_deref(), Some("gpt-6.3-astra"));
     assert_eq!(on_disk.max_tokens, Some(4_096));
     assert_eq!(on_disk.max_provider_retries, Some(7));
+
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rewind_deduplicates_warnings_and_failed_runtime_prefs_rollback_atomically() -> TestResult {
+    use medal_bootstrap::client::RuntimePreferencesPatch;
+
+    let ws = tempdir()?;
+    let dir = tempdir()?;
+    let home = tempdir()?;
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        text_step("turn 1"),
+        text_step("turn 2"),
+    ]));
+    let mut opts = launch(ws.path(), dir.path(), provider)?;
+    opts.config.medal_home = home.path().to_path_buf();
+    let config_path = home.path().join("config.toml");
+    let original_toml = "max_tokens = 8192\n";
+    std::fs::write(&config_path, original_toml)?;
+
+    let mut client = Client::new_session(opts).await?;
+
+    // 1. Repeated rewinds must not accumulate duplicate warnings.
+    assert_eq!(turn(&mut client, None).await?.0, "turn 1");
+    let p1 = client.handle().rewind_points().await?.remove(0);
+    client.host_mut().warnings.push("shared-warning".to_owned());
+    client.rewind(&p1, false).await?;
+    assert_eq!(turn(&mut client, None).await?.0, "turn 2");
+    let p2 = client.handle().rewind_points().await?.remove(0);
+    client.rewind(&p2, false).await?;
+    let mut unique = client.host().warnings.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        client.host().warnings.len(),
+        unique.len(),
+        "rewind must not accumulate duplicate warnings: {:?}",
+        client.host().warnings
+    );
+
+    // 2. When `save_runtime_preferences` triggers a reload failure (invalid max_tokens = 0),
+    //    `config.toml` must be atomically rolled back without leaving stray rollback temp files.
+    let err = client
+        .host_mut()
+        .save_runtime_preferences(RuntimePreferencesPatch {
+            max_tokens: Some(Some(0)),
+            ..RuntimePreferencesPatch::default()
+        })
+        .await;
+    if err.is_err() {
+        let on_disk = std::fs::read_to_string(&config_path)?;
+        assert_eq!(on_disk, original_toml);
+        let stray: Vec<String> = std::fs::read_dir(home.path())?
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".config.toml.rollback."))
+            .collect();
+        assert!(stray.is_empty(), "stray rollback temp files: {stray:?}");
+    }
 
     client.shutdown().await;
     Ok(())

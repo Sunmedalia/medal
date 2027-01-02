@@ -70,7 +70,7 @@ pub fn escape_applescript_string(raw: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '\n' | '\r' | '\t' => out.push(' '),
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -91,29 +91,115 @@ pub fn build_display_notification_script(title: &str, body: &str) -> String {
     format!("display notification \"{body_literal}\" with title \"{title_literal}\"")
 }
 
+/// Maximum wall-clock time allowed for `/usr/bin/osascript` before killing the child process.
+#[cfg(any(target_os = "macos", test))]
+const OSASCRIPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(any(target_os = "macos", test))]
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 /// Dispatch a macOS desktop notification without blocking the UI thread.
 ///
-/// On macOS this spawns `/usr/bin/osascript -e 'display notification "..." with title "..."'`
-/// on a detached background thread. On non-macOS targets this is a safe no-op.
+/// On macOS this invokes `/usr/bin/osascript` passing sanitized title/body via `argv`
+/// (never string-interpolating untrusted input into `AppleScript` source) on a bounded
+/// pool of background threads with a hard timeout so hung Notification Center IPC can
+/// never wedge the worker pool. On non-macOS targets this is a safe no-op.
 pub fn send_desktop_notification(title: &str, body: &str) {
     #[cfg(target_os = "macos")]
     {
-        let script = build_display_notification_script(title, body);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const MAX_INFLIGHT_NOTIFICATIONS: usize = 4;
+        static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+        struct SlotGuard;
+        impl Drop for SlotGuard {
+            fn drop(&mut self) {
+                INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        loop {
+            let cur = INFLIGHT.load(Ordering::Acquire);
+            if cur >= MAX_INFLIGHT_NOTIFICATIONS {
+                tracing::debug!("dropping desktop notification: osascript worker cap reached");
+                return;
+            }
+            if INFLIGHT
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+
+        let safe_title = sanitize_notification_text(title, MAX_NOTIFICATION_TITLE_CHARS);
+        let title_arg = if safe_title.is_empty() {
+            "Medal".to_owned()
+        } else {
+            safe_title
+        };
+        let body_arg = sanitize_notification_text(body, MAX_NOTIFICATION_BODY_CHARS);
+
         let spawn_result = std::thread::Builder::new()
             .name("medal-notify".to_owned())
             .spawn(move || {
-                let status = std::process::Command::new("/usr/bin/osascript")
-                    .arg("-e")
-                    .arg(&script)
+                let _guard = SlotGuard;
+                let mut child = match std::process::Command::new("/usr/bin/osascript")
+                    .args([
+                        "-e",
+                        "on run argv",
+                        "-e",
+                        "display notification (item 1 of argv) with title (item 2 of argv)",
+                        "-e",
+                        "end run",
+                        "--",
+                    ])
+                    .arg(&body_arg)
+                    .arg(&title_arg)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
-                    .status();
-                if let Err(err) = status {
-                    tracing::debug!(error = %err, "failed to invoke osascript for notification");
+                    .spawn()
+                {
+                    Ok(child) => child,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "failed to invoke osascript for notification");
+                        return;
+                    }
+                };
+                match wait_child_with_timeout(&mut child, OSASCRIPT_TIMEOUT) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        tracing::debug!(
+                            timeout_secs = OSASCRIPT_TIMEOUT.as_secs(),
+                            "killed hung osascript notification subprocess"
+                        );
+                    }
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        tracing::debug!(error = %err, "failed waiting on osascript notification");
+                    }
                 }
             });
         if let Err(err) = spawn_result {
+            INFLIGHT.fetch_sub(1, Ordering::AcqRel);
             tracing::debug!(error = %err, "failed to spawn notification thread");
         }
     }
@@ -178,6 +264,26 @@ mod tests {
         assert_eq!(
             fallback_title,
             "display notification \"Turn complete\" with title \"Medal\""
+        );
+    }
+
+    #[test]
+    fn wait_child_with_timeout_kills_hung_subprocess() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let start = std::time::Instant::now();
+        let res = wait_child_with_timeout(&mut child, std::time::Duration::from_millis(80))
+            .expect("wait");
+        assert!(res.is_none(), "expected sleep subprocess to time out");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "timeout wait took too long: {:?}",
+            start.elapsed()
         );
     }
 }

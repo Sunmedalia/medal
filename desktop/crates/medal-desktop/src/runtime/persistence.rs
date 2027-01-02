@@ -12,7 +12,10 @@ use crate::state::types::{DesktopPreferences, WindowGeometry};
 use crate::theme::metrics;
 
 /// Maximum number of recent workspaces retained by default in `~/.medal/desktop.json`.
-pub const DEFAULT_MAX_RECENT_WORKSPACES: usize = 16;
+pub const DEFAULT_MAX_RECENT_WORKSPACES: usize = 20;
+
+/// Maximum number of workspace -> last session mappings retained in `~/.medal/desktop.json`.
+const MAX_LAST_SESSION_ENTRIES: usize = 64;
 
 /// Default file path for Medal Desktop preferences (`~/.medal/desktop.json`).
 pub fn default_preferences_path() -> PathBuf {
@@ -34,6 +37,9 @@ pub fn load_preferences(path: &Path) -> io::Result<DesktopPreferences> {
 }
 
 /// Load [`DesktopPreferences`] from `path`, falling back to defaults when missing or corrupted.
+///
+/// When `path` exists but contains invalid JSON, preserves a sibling `.corrupt` backup before
+/// returning defaults so a subsequent save never silently destroys unreadable user data.
 pub fn load_preferences_or_default(path: &Path) -> DesktopPreferences {
     match load_preferences(path) {
         Ok(prefs) => prefs,
@@ -44,6 +50,14 @@ pub fn load_preferences_or_default(path: &Path) -> DesktopPreferences {
                 error = %err,
                 "failed to load desktop preferences; falling back to defaults"
             );
+            if err.kind() == ErrorKind::InvalidData {
+                let mut backup = path.as_os_str().to_os_string();
+                backup.push(".corrupt");
+                let backup_path = PathBuf::from(backup);
+                if !backup_path.exists() {
+                    let _ = std::fs::copy(path, &backup_path);
+                }
+            }
             DesktopPreferences::default()
         }
     }
@@ -141,14 +155,56 @@ pub fn sanitize_preferences(prefs: &mut DesktopPreferences) {
     prefs.window_geometry = prefs.window_geometry.filter(is_valid_geometry);
 
     dedup_non_empty_paths(&mut prefs.recent_workspaces);
+    prefs
+        .recent_workspaces
+        .truncate(DEFAULT_MAX_RECENT_WORKSPACES);
     dedup_non_empty_paths(&mut prefs.collapsed_workspaces);
+    prefs
+        .last_session_by_workspace
+        .retain(|ws, _| !ws.as_os_str().is_empty());
+    evict_stale_last_sessions(prefs);
+}
+
+fn evict_stale_last_sessions(prefs: &mut DesktopPreferences) {
+    while prefs.last_session_by_workspace.len() > MAX_LAST_SESSION_ENTRIES {
+        // Evict entries outside `recent_workspaces` first, preferring the oldest UUIDv7 session.
+        let evict_key = prefs
+            .last_session_by_workspace
+            .iter()
+            .filter(|(ws, _)| !prefs.recent_workspaces.contains(ws))
+            .min_by_key(|(_, sid)| sid.as_uuid().as_bytes().to_owned())
+            .or_else(|| {
+                prefs
+                    .last_session_by_workspace
+                    .iter()
+                    .min_by_key(|(_, sid)| sid.as_uuid().as_bytes().to_owned())
+            })
+            .map(|(ws, _)| ws.clone());
+        let Some(key) = evict_key else {
+            break;
+        };
+        prefs.last_session_by_workspace.remove(&key);
+    }
+}
+
+/// Normalize a workspace path lexically (collapsing `.` and trailing slashes) without hitting
+/// the filesystem so window-close persistence never stalls on disconnected network mounts.
+pub(crate) fn normalize_path_lexical(path: PathBuf) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return path;
+    }
+    path.components().collect()
 }
 
 fn dedup_non_empty_paths(paths: &mut Vec<PathBuf>) {
     let mut deduped = Vec::with_capacity(paths.len());
     for ws in paths.drain(..) {
-        if !ws.as_os_str().is_empty() && !deduped.contains(&ws) {
-            deduped.push(ws);
+        if ws.as_os_str().is_empty() {
+            continue;
+        }
+        let normalized = normalize_path_lexical(ws);
+        if !deduped.contains(&normalized) {
+            deduped.push(normalized);
         }
     }
     *paths = deduped;
@@ -163,11 +219,11 @@ pub fn record_recent_workspace(
     if workspace.as_os_str().is_empty() {
         return;
     }
-    let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+    let normalized = normalize_path_lexical(workspace);
     prefs
         .recent_workspaces
-        .retain(|existing| existing != &canonical);
-    prefs.recent_workspaces.insert(0, canonical);
+        .retain(|existing| existing != &normalized);
+    prefs.recent_workspaces.insert(0, normalized);
     if max_recent > 0 {
         prefs.recent_workspaces.truncate(max_recent);
     } else {
@@ -184,10 +240,10 @@ pub fn record_last_session(
     if workspace.as_os_str().is_empty() {
         return;
     }
-    let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+    let normalized = normalize_path_lexical(workspace);
     prefs
         .last_session_by_workspace
-        .insert(canonical, session_id);
+        .insert(normalized, session_id);
 }
 
 fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
@@ -208,12 +264,14 @@ fn is_valid_geometry(geom: &WindowGeometry) -> bool {
 }
 
 fn write_temp_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
     }
+    let mut file = options.open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -358,7 +416,7 @@ mod tests {
         assert_eq!(loaded.theme, ThemePreference::Light);
         assert!(!loaded.notifications_enabled);
         assert_eq!(loaded.recent_workspaces, vec![PathBuf::from("/tmp/ws-a")]);
-        assert!(loaded.collapsed_workspaces.is_empty());
+        assert_eq!(loaded.collapsed_workspaces, Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -398,5 +456,34 @@ mod tests {
             .expect("save async");
         let loaded = load_preferences_async(path).await;
         assert_eq!(loaded, prefs);
+    }
+
+    #[test]
+    fn last_session_eviction_preserves_recent_workspaces_even_with_early_alpha_paths() {
+        let mut prefs = DesktopPreferences::default();
+        let active_alpha = PathBuf::from("/aaa/active-project");
+        let active_sid = SessionId::new();
+        record_recent_workspace(
+            &mut prefs,
+            active_alpha.clone(),
+            DEFAULT_MAX_RECENT_WORKSPACES,
+        );
+        record_last_session(&mut prefs, active_alpha.clone(), active_sid);
+
+        for idx in 0..80 {
+            let ws = PathBuf::from(format!("/zzz/old-project-{idx:03}"));
+            record_last_session(&mut prefs, ws, SessionId::new());
+        }
+
+        sanitize_preferences(&mut prefs);
+        assert_eq!(
+            prefs.last_session_by_workspace.len(),
+            MAX_LAST_SESSION_ENTRIES
+        );
+        assert_eq!(
+            prefs.last_session_by_workspace.get(&active_alpha),
+            Some(&active_sid),
+            "recent workspace must not be evicted in favor of stale entries"
+        );
     }
 }

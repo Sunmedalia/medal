@@ -1,9 +1,24 @@
 //! Shared Git review and read-only diff preparation.
 use crate::error::AppError;
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::{Component, Path};
-use std::process::Command as StdCommand;
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 const MAX_REVIEW_DIFF_CHARS: usize = 48_000;
+/// Hard byte cap read from a single git review diff before truncation (`4x` char cap for UTF-8).
+const MAX_REVIEW_DIFF_BYTES: usize = MAX_REVIEW_DIFF_CHARS * 4;
+/// Default safety byte cap for general `run_git_capture` calls (4 MiB).
+const MAX_GIT_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+/// Default safety byte cap for `git ls-files` untracked enumeration (2 MiB).
+const MAX_UNTRACKED_LIST_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum stderr bytes captured from a git subprocess.
+const MAX_GIT_STDERR_BYTES: usize = 64 * 1024;
+/// Default timeout applied to blocking git subprocess invocations.
+const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REVIEW_UNTRACKED_FILE_BYTES: usize = 32 * 1024;
 const MAX_REVIEW_UNTRACKED_TOTAL_BYTES: usize = 128 * 1024;
 const MAX_REVIEW_UNTRACKED_FILES: usize = 100;
@@ -145,13 +160,21 @@ fn review_lockfile_pathspecs() -> Vec<String> {
     specs
 }
 
-fn run_git_review_capture(workspace_root: &Path, prefix: &[&str]) -> Result<String, AppError> {
+fn run_git_review_capture(
+    workspace_root: &Path,
+    prefix: &[&str],
+) -> Result<(String, bool), AppError> {
     let specs = review_lockfile_pathspecs();
     let mut args: Vec<&str> = Vec::with_capacity(prefix.len() + 1 + specs.len());
     args.extend_from_slice(prefix);
     args.push("--");
     args.extend(specs.iter().map(String::as_str));
-    run_git_capture(workspace_root, &args)
+    run_git_capture_bounded(
+        workspace_root,
+        &args,
+        MAX_REVIEW_DIFF_BYTES,
+        DEFAULT_GIT_TIMEOUT,
+    )
 }
 
 fn push_review_skip_notice(
@@ -173,21 +196,15 @@ fn push_review_skip_notice(
 }
 
 #[allow(clippy::too_many_lines)]
-fn collect_untracked_review_section(workspace_root: &Path) -> Result<String, AppError> {
-    let output = StdCommand::new("git")
-        .args([
-            "--no-optional-locks",
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ])
-        .current_dir(workspace_root)
-        .output()
-        .map_err(|err| AppError::Config(format!("failed to invoke git: {err}")))?;
-    if !output.status.success() {
-        return Ok(String::new());
-    }
+fn collect_untracked_review_section(workspace_root: &Path) -> String {
+    let Ok((raw_list, _)) = run_git_raw_bounded(
+        workspace_root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        MAX_UNTRACKED_LIST_BYTES,
+        DEFAULT_GIT_TIMEOUT,
+    ) else {
+        return String::new();
+    };
 
     let mut out = String::new();
     let mut total_bytes = 0usize;
@@ -196,7 +213,7 @@ fn collect_untracked_review_section(workspace_root: &Path) -> Result<String, App
     let mut skipped_notices = 0usize;
     let mut omitted_skipped_notices = 0usize;
 
-    for raw_entry in output.stdout.split(|&b| b == 0) {
+    for raw_entry in raw_list.split(|&b| b == 0) {
         if raw_entry.is_empty() {
             continue;
         }
@@ -304,7 +321,7 @@ fn collect_untracked_review_section(workspace_root: &Path) -> Result<String, App
             "... [{omitted_count} additional untracked file(s) omitted due to {MAX_REVIEW_UNTRACKED_TOTAL_BYTES}-byte / {MAX_REVIEW_UNTRACKED_FILES}-file review cap]"
         );
     }
-    Ok(out)
+    out
 }
 
 /// 收集 Git 变更并构造结构化代码审查提示词（供 `/review` 与 `medal review` 共用）。
@@ -326,22 +343,23 @@ pub fn prepare_review_prompt(
             "use one review scope and a valid Git ref".into(),
         ));
     }
-    let (scope_label, diff_text) = if let Some(sha) = commit {
-        (
-            format!("commit {sha}"),
-            run_git_review_capture(workspace_root, &["show", "--stat", "--patch", sha])?,
-        )
+    let (scope_label, diff_text, capture_truncated) = if let Some(sha) = commit {
+        let (diff, truncated) =
+            run_git_review_capture(workspace_root, &["show", "--stat", "--patch", sha])?;
+        (format!("commit {sha}"), diff, truncated)
     } else if let Some(base_ref) = base {
         let range = format!("{base_ref}...HEAD");
+        let (diff, truncated) = run_git_review_capture(workspace_root, &["diff", &range])?;
         (
             format!("changes against base '{base_ref}'"),
-            run_git_review_capture(workspace_root, &["diff", &range])?,
+            diff,
+            truncated,
         )
     } else {
         let status = run_git_capture(workspace_root, &["status", "--short"])?;
-        let unstaged = run_git_review_capture(workspace_root, &["diff"])?;
-        let staged = run_git_review_capture(workspace_root, &["diff", "--cached"])?;
-        let untracked = collect_untracked_review_section(workspace_root)?;
+        let (unstaged, unstaged_trunc) = run_git_review_capture(workspace_root, &["diff"])?;
+        let (staged, staged_trunc) = run_git_review_capture(workspace_root, &["diff", "--cached"])?;
+        let untracked = collect_untracked_review_section(workspace_root);
         if status.trim().is_empty()
             && unstaged.trim().is_empty()
             && staged.trim().is_empty()
@@ -352,10 +370,9 @@ pub fn prepare_review_prompt(
                     "no uncommitted changes found in workspace".to_owned(),
                 ));
             }
-            (
-                "latest commit HEAD".to_owned(),
-                run_git_review_capture(workspace_root, &["show", "--stat", "--patch", "HEAD"])?,
-            )
+            let (diff, truncated) =
+                run_git_review_capture(workspace_root, &["show", "--stat", "--patch", "HEAD"])?;
+            ("latest commit HEAD".to_owned(), diff, truncated)
         } else {
             let mut combined = String::new();
             if !status.trim().is_empty() {
@@ -370,7 +387,11 @@ pub fn prepare_review_prompt(
             if !untracked.trim().is_empty() {
                 let _ = writeln!(combined, "Untracked new files:\n{}\n", untracked.trim_end());
             }
-            ("uncommitted working tree changes".to_owned(), combined)
+            (
+                "uncommitted working tree changes".to_owned(),
+                combined,
+                unstaged_trunc || staged_trunc,
+            )
         }
     };
 
@@ -378,8 +399,9 @@ pub fn prepare_review_prompt(
         return Err(AppError::Config(format!("no diff found for {scope_label}")));
     }
 
-    let bounded_diff: String = diff_text.chars().take(MAX_REVIEW_DIFF_CHARS).collect();
-    let truncated_note = if diff_text.chars().count() > MAX_REVIEW_DIFF_CHARS {
+    let mut chars = diff_text.chars();
+    let bounded_diff: String = chars.by_ref().take(MAX_REVIEW_DIFF_CHARS).collect();
+    let truncated_note = if capture_truncated || chars.next().is_some() {
         "\n... [diff truncated for review prompt; use read_file for full files]\n"
     } else {
         ""
@@ -396,7 +418,47 @@ pub fn prepare_review_prompt(
     Ok(prompt)
 }
 
-pub fn run_git_capture(workspace_root: &Path, args: &[&str]) -> Result<String, AppError> {
+/// Run a read-only `git` subprocess with a bounded stdout cap and timeout.
+///
+/// Stops reading and terminates the child once `max_bytes` of stdout have been captured,
+/// returning `(output, was_truncated)`.
+pub fn run_git_capture_bounded(
+    workspace_root: &Path,
+    args: &[&str],
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<(String, bool), AppError> {
+    let (bytes, truncated) = run_git_raw_bounded(workspace_root, args, max_bytes, timeout)?;
+    Ok((utf8_lossy_bounded(&bytes, truncated), truncated))
+}
+
+fn utf8_lossy_bounded(bytes: &[u8], truncated: bool) -> String {
+    if !truncated {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    // Avoid turning a split multi-byte UTF-8 sequence at the byte cap into a trailing U+FFFD.
+    let mut end = bytes.len();
+    for back in 0..4.min(bytes.len()) {
+        let candidate = bytes.len() - back;
+        match std::str::from_utf8(&bytes[..candidate]) {
+            Ok(valid) => return valid.to_owned(),
+            Err(err) => {
+                if err.error_len().is_none() {
+                    end = err.valid_up_to();
+                    break;
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn run_git_raw_bounded(
+    workspace_root: &Path,
+    args: &[&str],
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<(Vec<u8>, bool), AppError> {
     let mut git = StdCommand::new("git");
     git.arg("--no-optional-locks");
     if let [sub @ ("show" | "diff"), rest @ ..] = args {
@@ -405,19 +467,106 @@ pub fn run_git_capture(workspace_root: &Path, args: &[&str]) -> Result<String, A
     } else {
         git.args(args);
     }
-    let output = git
+    let mut child = git
         .current_dir(workspace_root)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .spawn()
         .map_err(|err| AppError::Config(format!("failed to invoke git: {err}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let hit_cap = Arc::new(AtomicBool::new(false));
+    let cap_flag = Arc::clone(&hit_cap);
+    let stdout_handle = child.stdout.take().map(|mut reader| {
+        std::thread::spawn(move || {
+            let cap = max_bytes.saturating_add(1);
+            let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+            let mut chunk = [0u8; 8192];
+            while buf.len() < cap {
+                let want = (cap - buf.len()).min(chunk.len());
+                match reader.read(&mut chunk[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            if buf.len() > max_bytes {
+                buf.truncate(max_bytes);
+                cap_flag.store(true, Ordering::Release);
+            }
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|reader| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader
+                .take(MAX_GIT_STDERR_BYTES as u64)
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        if hit_cap.load(Ordering::Acquire) {
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let truncated = hit_cap.load(Ordering::Acquire);
+
+    if timed_out {
+        return Err(AppError::Config(format!(
+            "git {} timed out after {}s",
+            args.join(" "),
+            timeout.as_secs()
+        )));
+    }
+    if !truncated && !status.is_some_and(|st| st.success()) {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(AppError::Config(format!(
             "git {} failed: {}",
             args.join(" "),
             stderr.trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok((stdout_bytes, truncated))
+}
+
+pub fn run_git_capture(workspace_root: &Path, args: &[&str]) -> Result<String, AppError> {
+    let (out, _) = run_git_capture_bounded(
+        workspace_root,
+        args,
+        MAX_GIT_CAPTURE_BYTES,
+        DEFAULT_GIT_TIMEOUT,
+    )?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -583,7 +732,7 @@ mod tests {
             std::fs::write(dir.path().join(format!("big_{i:02}.txt")), &oversized).unwrap();
         }
 
-        let section = collect_untracked_review_section(dir.path()).unwrap();
+        let section = collect_untracked_review_section(dir.path());
         assert_eq!(
             section.matches("skipped oversized untracked file").count(),
             MAX_REVIEW_SKIPPED_NOTICES
@@ -596,5 +745,31 @@ mod tests {
             section.contains("15 additional untracked file(s) omitted"),
             "{section}"
         );
+    }
+
+    #[test]
+    fn run_git_capture_bounded_truncates_large_diffs_without_error() {
+        let dir = tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = StdCommand::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join("big.txt"), "a\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.path().join("big.txt"), "hello world\n".repeat(4000)).unwrap();
+
+        let (out, truncated) =
+            run_git_capture_bounded(dir.path(), &["diff"], 1024, Duration::from_secs(5)).unwrap();
+        assert!(truncated, "expected large diff to be truncated");
+        assert!(out.len() <= 1024);
+        assert!(out.contains("big.txt"));
     }
 }

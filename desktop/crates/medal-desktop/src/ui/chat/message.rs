@@ -2,25 +2,27 @@
 //! collapsible thinking cards, assistant Markdown prose, compaction dividers, notices, and turn
 //! metadata footers.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Div, ElementId, FontWeight, Image, ImageFormat,
+    AnyElement, App, Div, ElementId, Entity, FontWeight, Image, ImageFormat,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText, TextRun, Window,
-    div, font, img, pulsating_between, px, relative,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TextRun, Window, div, font,
+    img, px, relative,
 };
 use medal_protocol::{StopReason, TokenUsage};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 
 use crate::state::types::UserAttachmentChip;
 use crate::theme::MedalTheme;
 use crate::ui::chat::tool_card::{format_bytes_u64, format_duration_ms};
+use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::markdown::{
-    copy_text_button, render_markdown_blocks, render_selectable_plain_text,
+    ParsedMarkdown, SelectableText, render_markdown_blocks, render_parsed_markdown,
+    render_selectable_plain_text,
 };
-use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, chrome};
+use crate::ui::primitives::pulse::{PulseCaret, PulseDot};
+use crate::ui::primitives::{BadgeTone, chrome};
 
 /// Maximum reading column width inside the centered virtualized chat stage (`860px`).
 pub const READING_COLUMN_MAX_WIDTH: f32 = 860.0;
@@ -35,13 +37,15 @@ const MAX_EXPANDED_THINKING_LINES: usize = 400;
 pub type MessageCallback = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 
 /// Wrap a transcript row element inside the centered `860px` reading column with generous side
-/// margins for comfortable reading on wide macOS displays.
+/// margins (including clearance for the `22px` right-edge turn rail / scrollbar) for comfortable
+/// reading on all window widths.
 pub fn reading_column(child: AnyElement) -> AnyElement {
     div()
         .w_full()
         .flex()
         .justify_center()
-        .px(px(24.0))
+        .pl(px(24.0))
+        .pr(px(30.0))
         .child(
             div()
                 .w_full()
@@ -147,14 +151,190 @@ pub fn format_cost_usd(cost: f64) -> Option<String> {
     Some(format!("${cost:.2}"))
 }
 
-/// Format a UTC millisecond timestamp as `HH:MM` when valid and positive.
-pub fn format_timestamp_hm(timestamp_ms: i64) -> Option<String> {
+/// Parsed RFC 8536 `TZif` local timezone transition table (zero `unsafe`, zero subprocesses).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TzifTable {
+    transitions: Vec<i64>,
+    type_indices: Vec<u8>,
+    utc_offsets: Vec<i32>,
+    default_offset: i32,
+}
+
+impl TzifTable {
+    fn offset_for_unix_secs(&self, unix_secs: i64) -> UtcOffset {
+        let secs = if self.transitions.is_empty() {
+            self.default_offset
+        } else {
+            let idx = self.transitions.partition_point(|&t| t <= unix_secs);
+            if idx == 0 {
+                self.default_offset
+            } else {
+                self.type_indices
+                    .get(idx - 1)
+                    .and_then(|&ti| self.utc_offsets.get(usize::from(ti)).copied())
+                    .unwrap_or(self.default_offset)
+            }
+        };
+        UtcOffset::from_whole_seconds(secs).unwrap_or(UtcOffset::UTC)
+    }
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_be_bytes(slice))
+}
+
+fn read_be_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    let slice: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(i32::from_be_bytes(slice))
+}
+
+fn read_be_i64(bytes: &[u8], offset: usize) -> Option<i64> {
+    let slice: [u8; 8] = bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?;
+    Some(i64::from_be_bytes(slice))
+}
+
+/// Parse an RFC 8536 `TZif` v1/v2/v3 binary timezone file into transition lookup tables.
+fn parse_tzif(bytes: &[u8]) -> Option<TzifTable> {
+    if bytes.get(0..4) != Some(b"TZif") || bytes.len() < 44 {
+        return None;
+    }
+    let version = *bytes.get(4)?;
+    let (block_offset, is_v2) = if matches!(version, b'2' | b'3' | b'4') {
+        let isutcnt = usize::try_from(read_be_u32(bytes, 20)?).ok()?;
+        let isstdcnt = usize::try_from(read_be_u32(bytes, 24)?).ok()?;
+        let leapcnt = usize::try_from(read_be_u32(bytes, 28)?).ok()?;
+        let timecnt = usize::try_from(read_be_u32(bytes, 32)?).ok()?;
+        let typecnt = usize::try_from(read_be_u32(bytes, 36)?).ok()?;
+        let charcnt = usize::try_from(read_be_u32(bytes, 40)?).ok()?;
+        let v1_body = timecnt
+            .checked_mul(5)?
+            .checked_add(typecnt.checked_mul(6)?)?
+            .checked_add(charcnt)?
+            .checked_add(leapcnt.checked_mul(8)?)?
+            .checked_add(isstdcnt)?
+            .checked_add(isutcnt)?;
+        let v2_hdr = 44usize.checked_add(v1_body)?;
+        if bytes.get(v2_hdr..v2_hdr.checked_add(4)?) != Some(b"TZif") {
+            return None;
+        }
+        (v2_hdr, true)
+    } else {
+        (0, false)
+    };
+
+    let timecnt = usize::try_from(read_be_u32(bytes, block_offset.checked_add(32)?)?).ok()?;
+    let typecnt = usize::try_from(read_be_u32(bytes, block_offset.checked_add(36)?)?).ok()?;
+    if typecnt == 0 {
+        return None;
+    }
+
+    let time_width = if is_v2 { 8usize } else { 4usize };
+    let times_start = block_offset.checked_add(44)?;
+    let indices_start = times_start.checked_add(timecnt.checked_mul(time_width)?)?;
+    let types_start = indices_start.checked_add(timecnt)?;
+    let types_end = types_start.checked_add(typecnt.checked_mul(6)?)?;
+    if types_end > bytes.len() {
+        return None;
+    }
+
+    let mut transitions = Vec::with_capacity(timecnt);
+    for i in 0..timecnt {
+        let pos = times_start.checked_add(i.checked_mul(time_width)?)?;
+        let ts = if is_v2 {
+            read_be_i64(bytes, pos)?
+        } else {
+            i64::from(read_be_i32(bytes, pos)?)
+        };
+        transitions.push(ts);
+    }
+
+    let type_indices = bytes.get(indices_start..types_start)?.to_vec();
+    let mut utc_offsets = Vec::with_capacity(typecnt);
+    let mut first_std_offset = None;
+    for i in 0..typecnt {
+        let pos = types_start.checked_add(i.checked_mul(6)?)?;
+        let utoff = read_be_i32(bytes, pos)?;
+        let is_dst = *bytes.get(pos.checked_add(4)?)? != 0;
+        if !is_dst && first_std_offset.is_none() {
+            first_std_offset = Some(utoff);
+        }
+        utc_offsets.push(utoff);
+    }
+    let default_offset = first_std_offset.or_else(|| utc_offsets.first().copied())?;
+
+    Some(TzifTable {
+        transitions,
+        type_indices,
+        utc_offsets,
+        default_offset,
+    })
+}
+
+fn load_system_tzif() -> Option<TzifTable> {
+    if let Ok(tz) = std::env::var("TZ") {
+        let trimmed = tz.trim();
+        if trimmed.eq_ignore_ascii_case("UTC")
+            || trimmed.eq_ignore_ascii_case("GMT")
+            || trimmed == "UTC0"
+            || trimmed == "GMT0"
+        {
+            return Some(TzifTable {
+                transitions: Vec::new(),
+                type_indices: Vec::new(),
+                utc_offsets: vec![0],
+                default_offset: 0,
+            });
+        }
+        let rel = trimmed.strip_prefix(':').unwrap_or(trimmed);
+        if !rel.is_empty() {
+            let candidates = [
+                std::path::PathBuf::from(rel),
+                std::path::PathBuf::from("/var/db/timezone/zoneinfo").join(rel),
+                std::path::PathBuf::from("/usr/share/zoneinfo").join(rel),
+            ];
+            for path in candidates {
+                if let Ok(bytes) = std::fs::read(&path)
+                    && let Some(table) = parse_tzif(&bytes)
+                {
+                    return Some(table);
+                }
+            }
+        }
+    }
+    let bytes = std::fs::read("/etc/localtime").ok()?;
+    parse_tzif(&bytes)
+}
+
+/// Resolve the local system [`UtcOffset`] in effect at `unix_secs` without `unsafe` or spawning
+/// subprocesses (reads `/etc/localtime` `TZif` once and caches it process-wide, falling back to UTC).
+pub fn local_utc_offset_for_unix_secs(unix_secs: i64) -> UtcOffset {
+    static LOCAL_TZ: OnceLock<Option<TzifTable>> = OnceLock::new();
+    LOCAL_TZ
+        .get_or_init(load_system_tzif)
+        .as_ref()
+        .map_or(UtcOffset::UTC, |tz| tz.offset_for_unix_secs(unix_secs))
+}
+
+/// Format a millisecond Unix timestamp as `HH:MM` in an explicit [`UtcOffset`].
+pub fn format_timestamp_hm_with_offset(timestamp_ms: i64, offset: UtcOffset) -> Option<String> {
     if timestamp_ms <= 0 {
         return None;
     }
     let secs = timestamp_ms / 1_000;
-    let dt = OffsetDateTime::from_unix_timestamp(secs).ok()?;
+    let dt = OffsetDateTime::from_unix_timestamp(secs)
+        .ok()?
+        .to_offset(offset);
     Some(format!("{:02}:{:02}", dt.hour(), dt.minute()))
+}
+
+/// Format a Unix millisecond timestamp as local system `HH:MM` when valid and positive.
+pub fn format_timestamp_hm(timestamp_ms: i64) -> Option<String> {
+    if timestamp_ms <= 0 {
+        return None;
+    }
+    let offset = local_utc_offset_for_unix_secs(timestamp_ms / 1_000);
+    format_timestamp_hm_with_offset(timestamp_ms, offset)
 }
 
 /// Format the collapsible header summary for a thinking block (`Thinking · 12 lines · 1.4s`).
@@ -424,6 +604,7 @@ fn attachment_kind_badge(media_type: &str, is_image: bool) -> (&'static str, Bad
 }
 
 /// Render a committed collapsible `AssistantThinking` disclosure card.
+#[allow(clippy::too_many_arguments)]
 pub fn render_thinking_card(
     id: u64,
     text: &str,
@@ -432,6 +613,7 @@ pub fn render_thinking_card(
     duration_ms: Option<u64>,
     theme: &MedalTheme,
     on_toggle: Option<MessageCallback>,
+    cx: &App,
 ) -> AnyElement {
     render_thinking_card_inner(
         ElementId::from(("thinking-card", id)),
@@ -441,18 +623,22 @@ pub fn render_thinking_card(
         collapsed,
         duration_ms,
         false,
+        None,
         theme,
         on_toggle,
+        cx,
     )
 }
 
-/// Render a live streaming thinking disclosure card with a neutral pulse indicator.
+/// Render a live streaming thinking disclosure card with an isolated [`PulseDot`] indicator.
 pub fn render_streaming_thinking_card(
     text: &str,
     expanded: bool,
     elapsed_ms: Option<u64>,
+    pulse_dot: Option<Entity<PulseDot>>,
     theme: &MedalTheme,
     on_toggle: Option<MessageCallback>,
+    cx: &App,
 ) -> AnyElement {
     render_thinking_card_inner(
         ElementId::Name(SharedString::new_static("streaming-thinking-card")),
@@ -462,47 +648,29 @@ pub fn render_streaming_thinking_card(
         !expanded,
         elapsed_ms,
         true,
+        pulse_dot,
         theme,
         on_toggle,
+        cx,
     )
 }
 
 fn render_thinking_indicator(
-    numeric_id: u64,
     redacted: bool,
     is_streaming: bool,
+    pulse_dot: Option<Entity<PulseDot>>,
     theme: &MedalTheme,
 ) -> AnyElement {
     if is_streaming {
-        let color = theme.accent;
-        return div()
-            .size(px(7.0))
-            .flex_shrink_0()
-            .rounded_full()
-            .bg(color)
-            .with_animation(
-                ("thinking-pulse", numeric_id),
-                Animation::new(Duration::from_millis(1100))
-                    .repeat()
-                    .with_easing(pulsating_between(0.25, 1.0)),
-                move |el, delta| el.bg(color.opacity(delta)),
-            )
-            .into_any_element();
+        if let Some(dot) = pulse_dot {
+            return dot.into_any_element();
+        }
+        return chrome::status_dot(BadgeTone::Accent, theme).into_any_element();
     }
     if redacted {
-        return div()
-            .flex_shrink_0()
-            .text_size(MedalTheme::text_xs())
-            .text_color(theme.text_muted)
-            .child("◈")
-            .into_any_element();
+        return icons::icon_xs(IconName::Lock, theme.text_muted).into_any_element();
     }
-    div()
-        .flex_shrink_0()
-        .text_size(MedalTheme::text_xs())
-        .text_color(theme.accent.opacity(0.85))
-        .child("✦")
-        .into_any_element()
+    icons::icon_xs(IconName::Sparkles, theme.accent.opacity(0.85)).into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -514,13 +682,15 @@ fn render_thinking_card_inner(
     collapsed: bool,
     duration_ms: Option<u64>,
     is_streaming: bool,
+    pulse_dot: Option<Entity<PulseDot>>,
     theme: &MedalTheme,
     on_toggle: Option<MessageCallback>,
+    cx: &App,
 ) -> AnyElement {
     let header_label = format_thinking_header(text, redacted, duration_ms, is_streaming);
     let hover_bg = theme.bg_surface_hover;
     let active_bg = theme.bg_surface_active;
-    let indicator = render_thinking_indicator(numeric_id, redacted, is_streaming, theme);
+    let indicator = render_thinking_indicator(redacted, is_streaming, pulse_dot, theme);
 
     let mut header = div()
         .id(("thinking-hdr", numeric_id))
@@ -553,18 +723,16 @@ fn render_thinking_card_inner(
         );
 
     if !redacted {
-        let chevron = if collapsed { "▸" } else { "▾" };
+        let chevron = if collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        };
         header = header
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .active(move |s| s.bg(active_bg))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(MedalTheme::text_xs())
-                    .text_color(theme.text_muted)
-                    .child(chevron),
-            );
+            .child(icons::icon_xs(chevron, theme.text_muted));
         if let Some(toggle_cb) = on_toggle {
             header = header.on_click(move |_event, window, cx| {
                 toggle_cb(window, cx);
@@ -591,16 +759,29 @@ fn render_thinking_card_inner(
         .child(header);
 
     if !collapsed && !redacted && !text.trim().is_empty() {
-        card = card.child(render_thinking_body(numeric_id, text, theme));
+        card = card.child(render_thinking_body(numeric_id, text, theme, cx));
     }
 
     reading_column(div().w_full().py(px(4.0)).child(card).into_any_element())
 }
 
-fn render_thinking_body(numeric_id: u64, text: &str, theme: &MedalTheme) -> AnyElement {
+fn render_thinking_body(numeric_id: u64, text: &str, theme: &MedalTheme, cx: &App) -> AnyElement {
     let mono_font = font(MedalTheme::mono_font());
     let total_lines = text.lines().count();
     let hidden_lines = total_lines.saturating_sub(MAX_EXPANDED_THINKING_LINES);
+
+    let mut joined = String::with_capacity(text.len().min(32 * 1024));
+    for (idx, raw_line) in text.lines().take(MAX_EXPANDED_THINKING_LINES).enumerate() {
+        if idx > 0 {
+            joined.push('\n');
+        }
+        let clean = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if clean.contains('\t') {
+            joined.push_str(&clean.replace('\t', "    "));
+        } else {
+            joined.push_str(clean);
+        }
+    }
 
     let mut lines_col = div()
         .flex_1()
@@ -612,28 +793,21 @@ fn render_thinking_body(numeric_id: u64, text: &str, theme: &MedalTheme) -> AnyE
         .line_height(relative(1.5))
         .text_color(theme.text_secondary);
 
-    for raw_line in text.lines().take(MAX_EXPANDED_THINKING_LINES) {
-        let clean = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let display = if clean.is_empty() {
-            " ".to_owned()
-        } else if clean.contains('\t') {
-            clean.replace('\t', "    ")
-        } else {
-            clean.to_owned()
-        };
+    if !joined.is_empty() {
         let run = TextRun {
-            len: display.len(),
-            font: mono_font.clone(),
+            len: joined.len(),
+            font: mono_font,
             color: theme.text_secondary,
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        lines_col = lines_col.child(
-            div()
-                .w_full()
-                .child(StyledText::new(SharedString::from(display)).with_runs(vec![run])),
-        );
+        lines_col = lines_col.child(SelectableText::new(
+            ("thinking-body-sel", numeric_id),
+            SharedString::from(joined),
+            vec![run],
+            theme.selection_bg,
+        ));
     }
 
     if hidden_lines > 0 {
@@ -673,31 +847,51 @@ fn render_thinking_body(numeric_id: u64, text: &str, theme: &MedalTheme) -> AnyE
                 )
                 .child(lines_col),
         )
-        .child(div().w_full().flex().justify_end().child(copy_text_button(
-            ("copy-thinking", numeric_id),
-            "Copy",
-            text.to_owned(),
-            theme,
-        )))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .justify_end()
+                .child(chrome::copy_button_with_feedback(
+                    ("copy-thinking", numeric_id),
+                    "Copy",
+                    text.to_owned(),
+                    theme,
+                    cx,
+                )),
+        )
         .into_any_element()
 }
 
 /// Render a committed `AssistantText` item via cached `render_markdown_blocks` with a subtle
-/// hover-accented `Copy Markdown` button.
-pub fn render_assistant_text(id: u64, markdown: &str, theme: &MedalTheme) -> AnyElement {
-    render_assistant_text_inner(id, markdown, false, theme)
+/// hover-accented copy button showing transient `"Copied"` feedback.
+pub fn render_assistant_text(id: u64, markdown: &str, theme: &MedalTheme, cx: &App) -> AnyElement {
+    let rendered_md = render_markdown_blocks(("assistant-md", id), markdown, theme);
+    render_assistant_text_shell(id, markdown, rendered_md, false, None, theme, cx)
 }
 
-/// Render the live streaming `StreamingDraft::text` with a pulsing neutral streaming caret.
-pub fn render_streaming_assistant_text(markdown: &str, theme: &MedalTheme) -> AnyElement {
-    render_assistant_text_inner(u64::MAX - 2, markdown, true, theme)
+/// Render the live streaming `StreamingDraft::text` from a pre-parsed [`ParsedMarkdown`] with an
+/// isolated [`PulseCaret`].
+pub fn render_streaming_assistant_text(
+    parsed: &ParsedMarkdown,
+    markdown: &str,
+    pulse_caret: Option<Entity<PulseCaret>>,
+    theme: &MedalTheme,
+    cx: &App,
+) -> AnyElement {
+    let id = u64::MAX - 2;
+    let rendered_md = render_parsed_markdown(("assistant-md", id), parsed, theme, None);
+    render_assistant_text_shell(id, markdown, rendered_md, true, pulse_caret, theme, cx)
 }
 
-fn render_assistant_text_inner(
+fn render_assistant_text_shell(
     id: u64,
     markdown: &str,
+    rendered_md: AnyElement,
     is_streaming: bool,
+    pulse_caret: Option<Entity<PulseCaret>>,
     theme: &MedalTheme,
+    cx: &App,
 ) -> AnyElement {
     let group_name = SharedString::from(format!("assistant-msg-{id}"));
 
@@ -706,12 +900,7 @@ fn render_assistant_text_inner(
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .child(
-            div()
-                .text_size(MedalTheme::text_xs())
-                .text_color(theme.accent)
-                .child("◆"),
-        )
+        .child(icons::icon_xs(IconName::Sparkles, theme.accent))
         .child(
             div()
                 .text_size(MedalTheme::text_xs())
@@ -724,9 +913,10 @@ fn render_assistant_text_inner(
         header_left = header_left.child(chrome::badge("Streaming", BadgeTone::Accent, theme));
     }
 
-    let copy_btn = copy_text_button(("copy-md", id), "⧉", markdown.to_owned(), theme)
-        .opacity(0.0)
-        .group_hover(group_name.clone(), |s| s.opacity(1.0));
+    let copy_btn =
+        chrome::copy_button_with_feedback(("copy-md", id), "", markdown.to_owned(), theme, cx)
+            .opacity(0.0)
+            .group_hover(group_name.clone(), |s| s.opacity(1.0));
 
     let header = div()
         .w_full()
@@ -746,14 +936,20 @@ fn render_assistant_text_inner(
         .flex()
         .flex_col()
         .child(header)
-        .child(render_markdown_blocks(
-            ("assistant-md", id),
-            markdown,
-            theme,
-        ));
+        .child(rendered_md);
 
     if is_streaming {
-        let caret_color = theme.accent;
+        let caret_el = pulse_caret.map_or_else(
+            || {
+                div()
+                    .w(px(7.0))
+                    .h(px(14.0))
+                    .rounded(px(2.0))
+                    .bg(theme.accent)
+                    .into_any_element()
+            },
+            IntoElement::into_any_element,
+        );
         body = body.child(
             div()
                 .pt(px(4.0))
@@ -761,20 +957,7 @@ fn render_assistant_text_inner(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .child(
-                    div()
-                        .w(px(7.0))
-                        .h(px(14.0))
-                        .rounded(px(2.0))
-                        .bg(caret_color)
-                        .with_animation(
-                            "streaming-caret-pulse",
-                            Animation::new(Duration::from_millis(850))
-                                .repeat()
-                                .with_easing(pulsating_between(0.18, 1.0)),
-                            move |el, delta| el.bg(caret_color.opacity(delta)),
-                        ),
-                ),
+                .child(caret_el),
         );
     }
 
@@ -782,12 +965,19 @@ fn render_assistant_text_inner(
 }
 
 /// Render a subtle pulsing indicator while a turn is busy waiting for the model's first token.
-pub fn render_streaming_idle_pulse(elapsed_ms: Option<u64>, theme: &MedalTheme) -> AnyElement {
-    let color = theme.accent;
+pub fn render_streaming_idle_pulse(
+    elapsed_ms: Option<u64>,
+    pulse_dot: Option<Entity<PulseDot>>,
+    theme: &MedalTheme,
+) -> AnyElement {
     let label = match elapsed_ms.filter(|&ms| ms >= 1_000) {
         Some(ms) => format!("Thinking · {}", format_duration_ms(ms)),
         None => "Thinking…".to_owned(),
     };
+    let dot_el = pulse_dot.map_or_else(
+        || chrome::status_dot(BadgeTone::Accent, theme).into_any_element(),
+        IntoElement::into_any_element,
+    );
 
     reading_column(
         div()
@@ -797,20 +987,7 @@ pub fn render_streaming_idle_pulse(elapsed_ms: Option<u64>, theme: &MedalTheme) 
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .child(
-                div()
-                    .size(px(7.0))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(color)
-                    .with_animation(
-                        "streaming-idle-dot",
-                        Animation::new(Duration::from_millis(1100))
-                            .repeat()
-                            .with_easing(pulsating_between(0.22, 1.0)),
-                        move |el, delta| el.bg(color.opacity(delta)),
-                    ),
-            )
+            .child(dot_el)
             .child(
                 div()
                     .text_size(MedalTheme::text_xs())
@@ -841,7 +1018,7 @@ pub fn render_retry_banner(text: &str, theme: &MedalTheme) -> AnyElement {
                     .bg(theme.warning_subtle)
                     .border_1()
                     .border_color(theme.warning.opacity(0.4))
-                    .child(chrome::status_dot(BadgeTone::Warning, theme))
+                    .child(icons::icon_sm(IconName::AlertTriangle, theme.warning))
                     .child(
                         div()
                             .flex_1()
@@ -894,6 +1071,7 @@ pub fn render_compaction_divider(
                         .text_size(MedalTheme::text_xs())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_secondary)
+                        .child(icons::icon_xs(IconName::Layers, theme.text_muted))
                         .child(SharedString::from(pill_label)),
                 )
                 .child(div().flex_1().h(px(1.0)).bg(theme.border_subtle)),
@@ -923,19 +1101,21 @@ pub fn render_system_notice(
     theme: &MedalTheme,
     on_retry: Option<MessageCallback>,
 ) -> AnyElement {
-    let (bg, border, fg, dot_tone) = if is_error {
+    let (bg, border, fg, icon_name, icon_color) = if is_error {
         (
             theme.danger_subtle,
             theme.danger.opacity(0.4),
             theme.danger,
-            BadgeTone::Danger,
+            IconName::AlertTriangle,
+            theme.danger,
         )
     } else {
         (
             theme.bg_sidebar,
             theme.border_subtle,
             theme.text_secondary,
-            BadgeTone::Neutral,
+            IconName::Info,
+            theme.text_muted,
         )
     };
 
@@ -955,7 +1135,7 @@ pub fn render_system_notice(
         .bg(bg)
         .border_1()
         .border_color(border)
-        .child(chrome::status_dot(dot_tone, theme))
+        .child(icons::icon_xs(icon_name, icon_color))
         .child(
             div()
                 .flex_1()
@@ -966,18 +1146,11 @@ pub fn render_system_notice(
         );
 
     if is_error && let Some(retry_cb) = on_retry {
-        pill = pill.child(
-            chrome::button(
-                ("notice-retry", id),
-                "Retry",
-                ButtonVariant::Ghost,
-                ButtonSize::Sm,
-                theme,
-            )
-            .on_click(move |_event, window, cx| {
-                retry_cb(window, cx);
-            }),
-        );
+        pill = pill.child(render_retry_ghost_button(
+            ("notice-retry", id),
+            theme,
+            retry_cb,
+        ));
     }
 
     reading_column(
@@ -1058,21 +1231,45 @@ pub fn render_turn_footer(
         .child(left);
 
     if can_retry && let Some(retry_cb) = on_retry {
-        row = row.child(
-            chrome::button(
-                ("turn-retry", id),
-                "↻ Retry",
-                ButtonVariant::Ghost,
-                ButtonSize::Sm,
-                theme,
-            )
-            .on_click(move |_event, window, cx| {
-                retry_cb(window, cx);
-            }),
-        );
+        row = row.child(render_retry_ghost_button(
+            ("turn-retry", id),
+            theme,
+            retry_cb,
+        ));
     }
 
     reading_column(row.into_any_element())
+}
+
+fn render_retry_ghost_button(
+    id: impl Into<ElementId>,
+    theme: &MedalTheme,
+    on_retry: MessageCallback,
+) -> impl IntoElement {
+    let hover_bg = theme.bg_surface_hover;
+    let active_bg = theme.bg_surface_active;
+    let hover_text = theme.text_primary;
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(MedalTheme::radius_sm())
+        .text_size(MedalTheme::text_xs())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.text_secondary)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_text))
+        .active(move |s| s.bg(active_bg))
+        .on_click(move |_event, window, cx| {
+            on_retry(window, cx);
+        })
+        .child(icons::icon_xs(IconName::RotateCcw, theme.text_secondary))
+        .child("Retry")
 }
 
 fn stop_reason_badge(reason: StopReason) -> Option<(&'static str, BadgeTone)> {
@@ -1174,8 +1371,72 @@ mod tests {
         );
         assert_eq!(format_timestamp_hm(0), None);
         assert_eq!(
-            format_timestamp_hm(1_700_000_000_000).as_deref(),
+            format_timestamp_hm_with_offset(1_700_000_000_000, UtcOffset::UTC).as_deref(),
             Some("22:13")
         );
+        let plus_8 = UtcOffset::from_hms(8, 0, 0).expect("valid +08:00 offset");
+        assert_eq!(
+            format_timestamp_hm_with_offset(1_700_000_000_000, plus_8).as_deref(),
+            Some("06:13")
+        );
+        let minus_7 = UtcOffset::from_hms(-7, 0, 0).expect("valid -07:00 offset");
+        assert_eq!(
+            format_timestamp_hm_with_offset(1_700_000_000_000, minus_7).as_deref(),
+            Some("15:13")
+        );
+        assert_eq!(
+            format_timestamp_hm(1_700_000_000_000),
+            format_timestamp_hm_with_offset(
+                1_700_000_000_000,
+                local_utc_offset_for_unix_secs(1_700_000_000)
+            )
+        );
+    }
+
+    #[test]
+    fn parses_tzif_v1_and_v2_transitions_accurately() {
+        // Synthetic TZif v2 buffer with 2 transitions: -08:00 (PST) -> -07:00 (PDT) at t=1_000.
+        let mut buf = Vec::new();
+        // v1 header (0 transitions, 1 type)
+        buf.extend_from_slice(b"TZif2");
+        buf.extend_from_slice(&[0u8; 15]);
+        buf.extend_from_slice(&0u32.to_be_bytes()); // isutcnt
+        buf.extend_from_slice(&0u32.to_be_bytes()); // isstdcnt
+        buf.extend_from_slice(&0u32.to_be_bytes()); // leapcnt
+        buf.extend_from_slice(&0u32.to_be_bytes()); // timecnt
+        buf.extend_from_slice(&1u32.to_be_bytes()); // typecnt
+        buf.extend_from_slice(&4u32.to_be_bytes()); // charcnt
+        // v1 body: 1 ttinfo (6 bytes) + 4 chars
+        buf.extend_from_slice(&(-28_800i32).to_be_bytes());
+        buf.extend_from_slice(&[0u8, 0u8]);
+        buf.extend_from_slice(b"PST\0");
+
+        // v2 header (2 transitions, 2 types)
+        buf.extend_from_slice(b"TZif2");
+        buf.extend_from_slice(&[0u8; 15]);
+        buf.extend_from_slice(&0u32.to_be_bytes()); // isutcnt
+        buf.extend_from_slice(&0u32.to_be_bytes()); // isstdcnt
+        buf.extend_from_slice(&0u32.to_be_bytes()); // leapcnt
+        buf.extend_from_slice(&2u32.to_be_bytes()); // timecnt
+        buf.extend_from_slice(&2u32.to_be_bytes()); // typecnt
+        buf.extend_from_slice(&8u32.to_be_bytes()); // charcnt
+        // v2 64-bit transitions
+        buf.extend_from_slice(&1_000i64.to_be_bytes());
+        buf.extend_from_slice(&2_000i64.to_be_bytes());
+        // v2 type indices
+        buf.extend_from_slice(&[1u8, 0u8]);
+        // v2 ttinfo: type 0 = -28800 (std), type 1 = -25200 (dst)
+        buf.extend_from_slice(&(-28_800i32).to_be_bytes());
+        buf.extend_from_slice(&[0u8, 0u8]);
+        buf.extend_from_slice(&(-25_200i32).to_be_bytes());
+        buf.extend_from_slice(&[1u8, 4u8]);
+        buf.extend_from_slice(b"PST\0PDT\0");
+
+        let table = parse_tzif(&buf).expect("parse synthetic TZif v2");
+        assert_eq!(table.offset_for_unix_secs(500).whole_seconds(), -28_800);
+        assert_eq!(table.offset_for_unix_secs(1_000).whole_seconds(), -25_200);
+        assert_eq!(table.offset_for_unix_secs(1_500).whole_seconds(), -25_200);
+        assert_eq!(table.offset_for_unix_secs(2_500).whole_seconds(), -28_800);
+        assert!(parse_tzif(b"invalid").is_none());
     }
 }

@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use ignore::WalkBuilder;
@@ -18,10 +19,27 @@ const DEFAULT_MAX_DEPTH: usize = 12;
 #[derive(Debug, Clone)]
 struct IndexedEntry {
     relative_path: String,
-    relative_lower: String,
-    file_name_lower: String,
-    absolute_path: PathBuf,
+    file_name_offset: usize,
+    depth: u16,
     is_dir: bool,
+}
+
+impl IndexedEntry {
+    fn from_relative(relative_path: String, is_dir: bool) -> Self {
+        let file_name_offset = relative_path.rfind('/').map_or(0, |pos| pos + 1);
+        let depth =
+            u16::try_from(relative_path.bytes().filter(|&b| b == b'/').count()).unwrap_or(u16::MAX);
+        Self {
+            relative_path,
+            file_name_offset,
+            depth,
+            is_dir,
+        }
+    }
+
+    fn file_name(&self) -> &str {
+        &self.relative_path[self.file_name_offset..]
+    }
 }
 
 /// Immutable snapshot of indexed workspace entries supporting fast synchronous fuzzy queries.
@@ -44,6 +62,15 @@ impl WorkspaceIndex {
 
     /// Synchronously walk `workspace_root` respecting `.gitignore` and skipping `.git`.
     pub fn scan_blocking(workspace_root: &Path, max_entries: usize) -> Self {
+        Self::scan_blocking_cancelable(workspace_root, max_entries, || false)
+            .unwrap_or_else(|| Self::empty(workspace_root.to_path_buf()))
+    }
+
+    fn scan_blocking_cancelable(
+        workspace_root: &Path,
+        max_entries: usize,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Option<Self> {
         let root =
             std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
         let cap = max_entries.max(1);
@@ -62,8 +89,13 @@ impl WorkspaceIndex {
 
         let mut entries = Vec::new();
         let mut truncated = false;
+        let mut inspected = 0usize;
 
         for result in walker {
+            inspected += 1;
+            if inspected.is_multiple_of(128) && is_cancelled() {
+                return None;
+            }
             let Ok(dir_entry) = result else {
                 continue;
             };
@@ -79,33 +111,25 @@ impl WorkspaceIndex {
                 continue;
             }
             let is_dir = dir_entry.file_type().is_some_and(|ft| ft.is_dir());
-            let file_name_lower = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(relative_path.as_str())
-                .to_ascii_lowercase();
-            let relative_lower = relative_path.to_ascii_lowercase();
 
-            entries.push(IndexedEntry {
-                relative_path,
-                relative_lower,
-                file_name_lower,
-                absolute_path: path.to_path_buf(),
-                is_dir,
-            });
+            entries.push(IndexedEntry::from_relative(relative_path, is_dir));
             if entries.len() >= cap {
                 truncated = true;
                 break;
             }
         }
 
+        if is_cancelled() {
+            return None;
+        }
+
         entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
-        Self {
+        Some(Self {
             workspace_root: root,
             entries,
             truncated,
-        }
+        })
     }
 
     /// Asynchronously walk `workspace_root` on Tokio's blocking pool.
@@ -143,24 +167,29 @@ impl WorkspaceIndex {
         }
         let cleaned = normalize_query(query);
         if cleaned.is_empty() {
-            let mut shallow: Vec<&IndexedEntry> = self.entries.iter().collect();
-            shallow.sort_by(|a, b| {
-                let depth_a = a.relative_path.bytes().filter(|&ch| ch == b'/').count();
-                let depth_b = b.relative_path.bytes().filter(|&ch| ch == b'/').count();
-                depth_a
-                    .cmp(&depth_b)
+            let mut ranked: Vec<usize> = (0..self.entries.len()).collect();
+            let cmp = |&ia: &usize, &ib: &usize| {
+                let a = &self.entries[ia];
+                let b = &self.entries[ib];
+                a.depth
+                    .cmp(&b.depth)
                     .then_with(|| a.is_dir.cmp(&b.is_dir))
                     .then_with(|| a.relative_path.cmp(&b.relative_path))
-            });
-            return shallow
+            };
+            if ranked.len() > limit {
+                ranked.select_nth_unstable_by(limit, cmp);
+                ranked.truncate(limit);
+            }
+            ranked.sort_by(cmp);
+            return ranked
                 .into_iter()
-                .take(limit)
                 .enumerate()
-                .map(|(idx, entry)| {
+                .map(|(idx, entry_idx)| {
+                    let entry = &self.entries[entry_idx];
                     let rank = i32::try_from(idx).unwrap_or(i32::MAX);
                     WorkspaceFileMatch {
                         relative_path: entry.relative_path.clone(),
-                        absolute_path: entry.absolute_path.clone(),
+                        absolute_path: self.workspace_root.join(&entry.relative_path),
                         is_dir: entry.is_dir,
                         score: 1000_i32.saturating_sub(rank),
                     }
@@ -168,29 +197,47 @@ impl WorkspaceIndex {
                 .collect();
         }
 
-        let query_chars: Vec<char> = cleaned.chars().collect();
-        let mut matches = Vec::new();
+        let query_ascii = cleaned.is_ascii().then_some(cleaned.as_bytes());
+        let query_chars: Vec<char> = if query_ascii.is_some() {
+            Vec::new()
+        } else {
+            cleaned.chars().collect()
+        };
+        let mut candidates: Vec<(i32, usize)> = Vec::new();
 
-        for entry in &self.entries {
-            if let Some(score) = score_entry(&query_chars, &cleaned, entry) {
-                matches.push(WorkspaceFileMatch {
-                    relative_path: entry.relative_path.clone(),
-                    absolute_path: entry.absolute_path.clone(),
-                    is_dir: entry.is_dir,
-                    score,
-                });
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if let Some(score) = score_entry(query_ascii, &query_chars, &cleaned, entry) {
+                candidates.push((score, idx));
             }
         }
 
-        matches.sort_by(|a, b| {
-            Reverse(a.score)
-                .cmp(&Reverse(b.score))
+        let cmp = |&(sa, ia): &(i32, usize), &(sb, ib): &(i32, usize)| {
+            let a = &self.entries[ia];
+            let b = &self.entries[ib];
+            Reverse(sa)
+                .cmp(&Reverse(sb))
                 .then_with(|| a.is_dir.cmp(&b.is_dir))
                 .then_with(|| a.relative_path.len().cmp(&b.relative_path.len()))
                 .then_with(|| a.relative_path.cmp(&b.relative_path))
-        });
-        matches.truncate(limit);
-        matches
+        };
+        if candidates.len() > limit {
+            candidates.select_nth_unstable_by(limit, cmp);
+            candidates.truncate(limit);
+        }
+        candidates.sort_by(cmp);
+
+        candidates
+            .into_iter()
+            .map(|(score, idx)| {
+                let entry = &self.entries[idx];
+                WorkspaceFileMatch {
+                    relative_path: entry.relative_path.clone(),
+                    absolute_path: self.workspace_root.join(&entry.relative_path),
+                    is_dir: entry.is_dir,
+                    score,
+                }
+            })
+            .collect()
     }
 }
 
@@ -198,12 +245,14 @@ impl WorkspaceIndex {
 struct LiveIndexState {
     index: WorkspaceIndex,
     ready: bool,
+    generation: u64,
 }
 
 /// Live handle to a background-indexed workspace file list for lock-free UI autocomplete queries.
 #[derive(Debug, Clone)]
 pub struct WorkspaceIndexHandle {
     state: Arc<RwLock<LiveIndexState>>,
+    next_generation: Arc<AtomicU64>,
     max_entries: usize,
 }
 
@@ -228,27 +277,45 @@ impl WorkspaceIndexHandle {
         let state = Arc::new(RwLock::new(LiveIndexState {
             index: WorkspaceIndex::empty(workspace_root),
             ready: false,
+            generation: 0,
         }));
-        let handle = Self { state, max_entries };
+        let handle = Self {
+            state,
+            next_generation: Arc::new(AtomicU64::new(0)),
+            max_entries,
+        };
         let rx = handle.refresh(rt);
         (handle, rx)
     }
 
     /// Trigger a fresh background rescan of the workspace directory.
+    ///
+    /// Overlapping rescans carry a monotonic generation guard so an older scan aborts early and
+    /// can never overwrite a newer scan's snapshot.
     pub fn refresh(&self, rt: &TokioRuntime) -> async_channel::Receiver<usize> {
         let (tx, rx) = async_channel::bounded(1);
         let state = Arc::clone(&self.state);
+        let gen_counter = Arc::clone(&self.next_generation);
+        let my_gen = gen_counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let root = self.workspace_root();
         let cap = self.max_entries;
 
         drop(rt.spawn_blocking(move || {
-            let scanned = WorkspaceIndex::scan_blocking(&root, cap);
+            let Some(scanned) = WorkspaceIndex::scan_blocking_cancelable(&root, cap, || {
+                gen_counter.load(Ordering::Acquire) != my_gen
+            }) else {
+                return;
+            };
             let count = scanned.len();
             let mut guard = state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if my_gen < guard.generation || gen_counter.load(Ordering::Acquire) != my_gen {
+                return;
+            }
             guard.index = scanned;
             guard.ready = true;
+            guard.generation = my_gen;
             drop(guard);
             let _ = tx.send_blocking(count);
         }));
@@ -314,21 +381,14 @@ pub fn fuzzy_match_score(query: &str, candidate: &str) -> Option<i32> {
     if cleaned.is_empty() {
         return Some(0);
     }
-    let query_chars: Vec<char> = cleaned.chars().collect();
-    let cand_lower = candidate.to_ascii_lowercase();
-    let file_name_lower = cand_lower
-        .rsplit('/')
-        .next()
-        .unwrap_or(cand_lower.as_str())
-        .to_owned();
-    let entry = IndexedEntry {
-        relative_path: candidate.to_owned(),
-        relative_lower: cand_lower,
-        file_name_lower,
-        absolute_path: PathBuf::from(candidate),
-        is_dir: candidate.ends_with('/'),
+    let query_ascii = cleaned.is_ascii().then_some(cleaned.as_bytes());
+    let query_chars: Vec<char> = if query_ascii.is_some() {
+        Vec::new()
+    } else {
+        cleaned.chars().collect()
     };
-    score_entry(&query_chars, &cleaned, &entry)
+    let entry = IndexedEntry::from_relative(candidate.to_owned(), candidate.ends_with('/'));
+    score_entry(query_ascii, &query_chars, &cleaned, &entry)
 }
 
 fn normalize_posix_path(rel: &Path) -> String {
@@ -351,31 +411,84 @@ fn normalize_query(raw: &str) -> String {
     trimmed.replace('\\', "/").to_ascii_lowercase()
 }
 
-fn score_entry(query_chars: &[char], query_lower: &str, entry: &IndexedEntry) -> Option<i32> {
-    let path_score = subsequence_score(query_chars, &entry.relative_lower, &entry.relative_path)?;
+fn ascii_eq_ignore_case(orig: &str, lower: &str) -> bool {
+    orig.len() == lower.len()
+        && orig
+            .bytes()
+            .zip(lower.bytes())
+            .all(|(a, b)| a.to_ascii_lowercase() == b)
+}
+
+fn ascii_starts_with_ignore_case(orig: &str, lower_prefix: &str) -> bool {
+    orig.len() >= lower_prefix.len()
+        && orig.as_bytes()[..lower_prefix.len()]
+            .iter()
+            .zip(lower_prefix.bytes())
+            .all(|(&a, b)| a.to_ascii_lowercase() == b)
+}
+
+fn ascii_contains_ignore_case(orig: &str, lower_needle: &str) -> bool {
+    if lower_needle.is_empty() {
+        return true;
+    }
+    let hay = orig.as_bytes();
+    let ned = lower_needle.as_bytes();
+    if ned.len() > hay.len() {
+        return false;
+    }
+    hay.windows(ned.len()).any(|win| {
+        win.iter()
+            .zip(ned)
+            .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+    })
+}
+
+fn score_entry(
+    query_ascii: Option<&[u8]>,
+    query_chars: &[char],
+    query_lower: &str,
+    entry: &IndexedEntry,
+) -> Option<i32> {
+    let path_score = subsequence_score_zero_alloc(query_ascii, query_chars, &entry.relative_path)?;
     let mut total = path_score;
 
-    let stem_lower = entry
-        .file_name_lower
+    let file_name = entry.file_name();
+    let stem = file_name
         .rsplit_once('.')
-        .map_or(entry.file_name_lower.as_str(), |(stem, _)| stem);
+        .map_or(file_name, |(stem, _)| stem);
 
-    if entry.relative_lower == query_lower {
-        total = total.saturating_add(400);
-    } else if entry.file_name_lower == query_lower {
-        total = total.saturating_add(300);
-    } else if stem_lower == query_lower {
-        total = total.saturating_add(240);
-    } else if entry.file_name_lower.starts_with(query_lower) {
-        total = total.saturating_add(160);
-    } else if entry.file_name_lower.contains(query_lower) {
-        total = total.saturating_add(90);
+    if entry.relative_path.is_ascii() && query_ascii.is_some() {
+        if ascii_eq_ignore_case(&entry.relative_path, query_lower) {
+            total = total.saturating_add(400);
+        } else if ascii_eq_ignore_case(file_name, query_lower) {
+            total = total.saturating_add(300);
+        } else if ascii_eq_ignore_case(stem, query_lower) {
+            total = total.saturating_add(240);
+        } else if ascii_starts_with_ignore_case(file_name, query_lower) {
+            total = total.saturating_add(160);
+        } else if ascii_contains_ignore_case(file_name, query_lower) {
+            total = total.saturating_add(90);
+        }
+    } else {
+        let rel_lower = entry.relative_path.to_ascii_lowercase();
+        let name_lower = file_name.to_ascii_lowercase();
+        let stem_lower = stem.to_ascii_lowercase();
+        if rel_lower == query_lower {
+            total = total.saturating_add(400);
+        } else if name_lower == query_lower {
+            total = total.saturating_add(300);
+        } else if stem_lower == query_lower {
+            total = total.saturating_add(240);
+        } else if name_lower.starts_with(query_lower) {
+            total = total.saturating_add(160);
+        } else if name_lower.contains(query_lower) {
+            total = total.saturating_add(90);
+        }
     }
 
     // Bonus when the whole query matches inside the basename alone (e.g. `@brg` -> `bridge.rs`).
     if !query_lower.contains('/')
-        && let Some(name_score) =
-            subsequence_score(query_chars, &entry.file_name_lower, &entry.file_name_lower)
+        && let Some(name_score) = subsequence_score_zero_alloc(query_ascii, query_chars, file_name)
     {
         total = total.saturating_add(name_score / 2 + 40);
     }
@@ -392,26 +505,40 @@ fn score_entry(query_chars: &[char], query_lower: &str, entry: &IndexedEntry) ->
     Some(total.saturating_sub(len_penalty))
 }
 
-fn subsequence_score(query_chars: &[char], cand_lower: &str, cand_orig: &str) -> Option<i32> {
-    if query_chars.is_empty() {
+fn subsequence_score_zero_alloc(
+    query_ascii: Option<&[u8]>,
+    query_chars: &[char],
+    cand_orig: &str,
+) -> Option<i32> {
+    if let Some(q_bytes) = query_ascii
+        && cand_orig.is_ascii()
+    {
+        return subsequence_score_ascii(q_bytes, cand_orig.as_bytes());
+    }
+    subsequence_score_unicode(query_ascii, query_chars, cand_orig)
+}
+
+fn subsequence_score_ascii(query_lower: &[u8], cand_orig: &[u8]) -> Option<i32> {
+    if query_lower.is_empty() {
         return Some(0);
     }
-    let lower_chars: Vec<char> = cand_lower.chars().collect();
-    let orig_chars: Vec<char> = cand_orig.chars().collect();
+    if query_lower.len() > cand_orig.len() {
+        return None;
+    }
 
     let mut q_idx = 0usize;
     let mut prev_match: Option<usize> = None;
     let mut consecutive_run = 0_i32;
     let mut score = 0_i32;
 
-    for (idx, &ch) in lower_chars.iter().enumerate() {
-        if ch != query_chars[q_idx] {
+    for (idx, &orig_b) in cand_orig.iter().enumerate() {
+        let lower_b = orig_b.to_ascii_lowercase();
+        if lower_b != query_lower[q_idx] {
             continue;
         }
 
         score = score.saturating_add(16);
 
-        // Strong bonus for contiguous runs.
         if let Some(prev) = prev_match {
             if idx == prev + 1 {
                 consecutive_run = consecutive_run.saturating_add(1);
@@ -424,22 +551,18 @@ fn subsequence_score(query_chars: &[char], cand_lower: &str, cand_orig: &str) ->
                 score = score.saturating_sub(gap * 2);
             }
         } else {
-            // Reward early first match.
             let leading = i32::try_from(idx).unwrap_or(40).min(40);
             score = score.saturating_sub(leading);
         }
 
-        // Word / path segment / camelCase boundary bonus.
         if idx == 0 {
             score = score.saturating_add(36);
         } else {
-            let prev_lower = lower_chars[idx - 1];
-            let is_sep = matches!(prev_lower, '/' | '_' | '-' | '.' | ' ');
-            let is_camel = orig_chars.get(idx).is_some_and(char::is_ascii_uppercase)
-                && orig_chars
-                    .get(idx - 1)
-                    .is_some_and(char::is_ascii_lowercase);
-            if prev_lower == '/' {
+            let prev_orig = cand_orig[idx - 1];
+            let prev_lower = prev_orig.to_ascii_lowercase();
+            let is_sep = matches!(prev_lower, b'/' | b'_' | b'-' | b'.' | b' ');
+            let is_camel = orig_b.is_ascii_uppercase() && prev_orig.is_ascii_lowercase();
+            if prev_lower == b'/' {
                 score = score.saturating_add(34);
             } else if is_sep || is_camel {
                 score = score.saturating_add(22);
@@ -448,9 +571,75 @@ fn subsequence_score(query_chars: &[char], cand_lower: &str, cand_orig: &str) ->
 
         prev_match = Some(idx);
         q_idx += 1;
-        if q_idx == query_chars.len() {
+        if q_idx == query_lower.len() {
             return Some(score);
         }
+    }
+
+    None
+}
+
+fn subsequence_score_unicode(
+    query_ascii: Option<&[u8]>,
+    query_chars: &[char],
+    cand_orig: &str,
+) -> Option<i32> {
+    let q_len = query_ascii.map_or(query_chars.len(), <[u8]>::len);
+    if q_len == 0 {
+        return Some(0);
+    }
+
+    let mut q_idx = 0usize;
+    let mut prev_match: Option<usize> = None;
+    let mut prev_orig_ch: Option<char> = None;
+    let mut consecutive_run = 0_i32;
+    let mut score = 0_i32;
+
+    for (idx, orig_ch) in cand_orig.chars().enumerate() {
+        let lower_ch = orig_ch.to_ascii_lowercase();
+        let target = match query_ascii {
+            Some(bytes) => char::from(bytes[q_idx]),
+            None => query_chars[q_idx],
+        };
+        if lower_ch == target {
+            score = score.saturating_add(16);
+
+            if let Some(prev) = prev_match {
+                if idx == prev + 1 {
+                    consecutive_run = consecutive_run.saturating_add(1);
+                    score = score.saturating_add(24 + consecutive_run.min(8) * 6);
+                } else {
+                    consecutive_run = 0;
+                    let gap = i32::try_from(idx.saturating_sub(prev + 1))
+                        .unwrap_or(50)
+                        .min(50);
+                    score = score.saturating_sub(gap * 2);
+                }
+            } else {
+                let leading = i32::try_from(idx).unwrap_or(40).min(40);
+                score = score.saturating_sub(leading);
+            }
+
+            if idx == 0 {
+                score = score.saturating_add(36);
+            } else if let Some(prev_ch) = prev_orig_ch {
+                let prev_lower = prev_ch.to_ascii_lowercase();
+                let is_sep = matches!(prev_lower, '/' | '_' | '-' | '.' | ' ');
+                let is_camel = orig_ch.is_ascii_uppercase() && prev_ch.is_ascii_lowercase();
+                if prev_lower == '/' {
+                    score = score.saturating_add(34);
+                } else if is_sep || is_camel {
+                    score = score.saturating_add(22);
+                }
+            }
+
+            prev_match = Some(idx);
+            q_idx += 1;
+            if q_idx == q_len {
+                return Some(score);
+            }
+        }
+        prev_orig_ch = Some(orig_ch);
     }
 
     None
@@ -524,7 +713,7 @@ mod tests {
         let index = WorkspaceIndex::scan_blocking(root, DEFAULT_MAX_INDEXED_ENTRIES);
 
         let hits = index.search("@bridge", 5);
-        assert!(!hits.is_empty());
+        assert_ne!(hits, Vec::new());
         assert_eq!(hits[0].relative_path, "src/runtime/bridge.rs");
 
         // Subsequence match across path segments.
@@ -535,7 +724,7 @@ mod tests {
         );
 
         // Non-matching query returns empty.
-        assert!(index.search("zzzz_not_found", 5).is_empty());
+        assert_eq!(index.search("zzzz_not_found", 5), Vec::new());
 
         // Empty query returns shallowest entries first.
         let empty = index.search("", 2);
@@ -570,6 +759,16 @@ mod tests {
 
             let results = handle.search("main", 5);
             assert_eq!(results[0].relative_path, "src/main.rs");
+
+            // Add a new file and trigger overlapping refreshes; generation guard must keep the
+            // latest scan result cleanly.
+            create_file(&dir.path().join("src/newest_module.rs"));
+            let _stale_rx = handle.refresh(&rt);
+            let latest_rx = handle.refresh(&rt);
+            let latest_count = latest_rx.recv().await.expect("receive latest scan count");
+            assert!(latest_count >= 3);
+            let fresh = handle.search("newest_module", 5);
+            assert_eq!(fresh[0].relative_path, "src/newest_module.rs");
         });
     }
 }

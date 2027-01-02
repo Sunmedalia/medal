@@ -1,6 +1,6 @@
 //! Tasks & Context popover displaying structured `todo_write` task progress, a segmented
-//! context-budget bar with compaction trigger marker, cumulative token/cache/cost metrics, and a
-//! manual compaction control.
+//! context-budget bar with compaction trigger marker, cumulative token/cache/cost metrics,
+//! loaded workspace skills/memory token budgets, and a manual compaction control.
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,
@@ -10,11 +10,11 @@ use gpui::{
 use medal_core::{ContextBreakdown, SessionStatus};
 use medal_protocol::{TodoItem, TodoStatus, TokenUsage};
 
-use crate::runtime::protocol::UiCommand;
+use crate::runtime::protocol::{ConfigSnapshot, UiCommand};
 use crate::theme::MedalTheme;
 use crate::ui::composer::{ComposerEvent, ComposerView};
-use crate::ui::inspector::disabled_button;
-use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, chrome};
+use crate::ui::inspector::{disabled_icon_label_button, icon_label_button};
+use crate::ui::primitives::{BadgeTone, ButtonSize, ButtonVariant, IconName, chrome, icons};
 
 /// Aggregated completion statistics for the active branch's structured [`TodoItem`] list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -58,8 +58,8 @@ impl TodoProgressSummary {
 
     /// Fractional completion progress in `0.0..=1.0`.
     ///
-    /// Cancelled tasks are excluded from the active denominator; if every task is cancelled,
-    /// returns `1.0`. Returns `0.0` when the task list is empty.
+    /// Cancelled tasks are excluded from the active denominator; if every task is cancelled (zero
+    /// completed), returns `0.0` so the bar matches `"0/N"`. Returns `0.0` when empty.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn completion_ratio(&self) -> f32 {
         if self.total == 0 {
@@ -67,7 +67,7 @@ impl TodoProgressSummary {
         }
         let active = self.active_total();
         if active == 0 {
-            return 1.0;
+            return 0.0;
         }
         ((self.completed as f64) / (active as f64)).clamp(0.0, 1.0) as f32
     }
@@ -111,7 +111,10 @@ pub struct ContextBarSegments {
     pub summary_fraction: f32,
     /// Active conversation history (`messages_tokens`) portion of the bar (`0.0..=1.0`).
     pub history_fraction: f32,
-    /// Compaction trigger threshold marker position (`0.0..=1.0`).
+    /// Additional provider-anchored overhead (`total_estimated_tokens - bucket_sum`) so the
+    /// visual bar stays consistent with the printed headline percentage under `AnchoredUsage`.
+    pub anchor_delta_fraction: f32,
+    /// Compaction trigger threshold marker position (`0.0..=1.0`), scaled identically to the bar.
     pub trigger_fraction: f32,
     /// Clamped overall utilization percentage (`0..=100`).
     pub utilization_percent: u8,
@@ -122,8 +125,10 @@ pub struct ContextBarSegments {
 impl ContextBarSegments {
     /// Compute normalized segment widths and trigger marker position from `breakdown`.
     ///
-    /// When the sum of bucket tokens exceeds `context_window`, the four segments scale down
-    /// proportionally so their combined width never overflows `1.0`.
+    /// Both the stacked segments and `trigger_fraction` share the same denominator
+    /// `max(context_window, max(total_estimated_tokens, bucket_sum))`, so over-budget bars scale
+    /// proportionally to `1.0` while keeping the compaction trigger marker aligned on the same
+    /// coordinate scale.
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
@@ -143,32 +148,43 @@ impl ContextBarSegments {
             .saturating_add(breakdown.tools_tokens)
             .saturating_add(breakdown.compaction_summary_tokens)
             .saturating_add(breakdown.messages_tokens);
-        let denom = window.max(bucket_sum as f64);
+        let anchor_delta = breakdown.total_estimated_tokens.saturating_sub(bucket_sum);
+        let effective_total = breakdown.total_estimated_tokens.max(bucket_sum);
+        let denom = window.max(effective_total as f64);
 
         let system_fraction = ((breakdown.system_prompt_tokens as f64) / denom).clamp(0.0, 1.0);
         let tools_fraction = ((breakdown.tools_tokens as f64) / denom).clamp(0.0, 1.0);
         let summary_fraction =
             ((breakdown.compaction_summary_tokens as f64) / denom).clamp(0.0, 1.0);
         let history_fraction = ((breakdown.messages_tokens as f64) / denom).clamp(0.0, 1.0);
+        let anchor_delta_fraction = ((anchor_delta as f64) / denom).clamp(0.0, 1.0);
 
         let trigger_fraction =
-            ((breakdown.compaction_trigger_tokens as f64) / window).clamp(0.0, 1.0);
-        let utilization_percent = breakdown.utilization_percent.min(100);
+            ((breakdown.compaction_trigger_tokens as f64) / denom).clamp(0.0, 1.0);
+        let computed_util = ((effective_total as f64 / window) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        let utilization_percent = breakdown.utilization_percent.max(computed_util).min(100);
 
         Self {
             system_fraction: system_fraction as f32,
             tools_fraction: tools_fraction as f32,
             summary_fraction: summary_fraction as f32,
             history_fraction: history_fraction as f32,
+            anchor_delta_fraction: anchor_delta_fraction as f32,
             trigger_fraction: trigger_fraction as f32,
             utilization_percent,
             needs_compaction: breakdown.needs_compaction,
         }
     }
 
-    /// Combined filled fraction (`0.0..=1.0`) across all four context buckets.
+    /// Combined filled fraction (`0.0..=1.0`) across all context buckets (including anchor delta).
     pub fn total_used_fraction(&self) -> f32 {
-        (self.system_fraction + self.tools_fraction + self.summary_fraction + self.history_fraction)
+        (self.system_fraction
+            + self.tools_fraction
+            + self.summary_fraction
+            + self.history_fraction
+            + self.anchor_delta_fraction)
             .clamp(0.0, 1.0)
     }
 }
@@ -230,23 +246,19 @@ pub fn format_cost_usd(cost_usd: Option<f64>) -> String {
 pub(crate) fn render_context_tab(
     view: &ComposerView,
     theme: &MedalTheme,
-    cx: &mut Context<ComposerView>,
+    cx: &Context<ComposerView>,
 ) -> AnyElement {
-    let (todos, status, cumulative_usage, estimated_cost_usd, is_busy) = {
-        let vm = view.session().read(cx);
-        (
-            vm.model.todos.clone(),
-            vm.model.status.clone(),
-            vm.model.cumulative_usage,
-            vm.model.estimated_cost_usd,
-            vm.model.is_busy,
-        )
-    };
-
-    let effective_usage = status
+    // Borrow directly from `SessionModel` without cloning `todos`, `status`, or `config_snapshot`.
+    let vm = view.session().read(cx);
+    let model = &vm.model;
+    let effective_usage = model
+        .status
         .as_ref()
-        .map_or(cumulative_usage, |s| s.cumulative_usage);
-    let needs_compaction = status.as_ref().is_some_and(|s| s.context.needs_compaction);
+        .map_or(model.cumulative_usage, |s| s.cumulative_usage);
+    let needs_compaction = model
+        .status
+        .as_ref()
+        .is_some_and(|s| s.context.needs_compaction);
 
     div()
         .id("inspector-context-scroll")
@@ -256,12 +268,13 @@ pub(crate) fn render_context_tab(
         .flex_col()
         .gap(MedalTheme::space_3())
         .p(MedalTheme::space_3())
-        .child(render_todos_section(&todos, theme))
+        .child(render_todos_section(&model.todos, theme))
         .child(chrome::divider(theme))
         .child(render_context_budget_section(
-            status.as_ref(),
+            model.status.as_ref(),
+            model.config_snapshot.as_ref(),
             effective_usage,
-            estimated_cost_usd,
+            model.estimated_cost_usd,
             theme,
             cx,
         ))
@@ -269,7 +282,8 @@ pub(crate) fn render_context_tab(
         .child(render_compaction_section(
             view,
             needs_compaction,
-            is_busy,
+            model.is_busy,
+            model.compacting,
             theme,
             cx,
         ))
@@ -293,10 +307,17 @@ fn render_todos_section(todos: &[TodoItem], theme: &MedalTheme) -> Div {
         .justify_between()
         .child(
             div()
-                .text_size(MedalTheme::text_xs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_muted)
-                .child("ACTIVE TASKS"),
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(icons::icon_xs(IconName::ListChecks, theme.text_muted))
+                .child(
+                    div()
+                        .text_size(MedalTheme::text_xs())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child("ACTIVE TASKS"),
+                ),
         );
 
     if let Some(label) = summary.badge_label() {
@@ -360,15 +381,15 @@ fn render_todos_section(todos: &[TodoItem], theme: &MedalTheme) -> Div {
 }
 
 fn render_todo_row(item: &TodoItem, theme: &MedalTheme) -> Div {
-    let (icon, icon_color, row_bg, row_border, text_el): (
-        &'static str,
+    let (icon_name, icon_color, row_bg, row_border, text_el): (
+        IconName,
         Hsla,
         Hsla,
         Hsla,
         AnyElement,
     ) = match item.status {
         TodoStatus::Pending => (
-            "○",
+            IconName::Circle,
             theme.text_muted,
             theme.bg_elevated,
             theme.border_subtle,
@@ -379,7 +400,7 @@ fn render_todo_row(item: &TodoItem, theme: &MedalTheme) -> Div {
                 .into_any_element(),
         ),
         TodoStatus::InProgress => (
-            "◐",
+            IconName::CircleDot,
             theme.accent,
             theme.accent_subtle,
             theme.accent_border,
@@ -391,14 +412,14 @@ fn render_todo_row(item: &TodoItem, theme: &MedalTheme) -> Div {
                 .into_any_element(),
         ),
         TodoStatus::Completed => (
-            "✓",
+            IconName::CheckCircle,
             theme.success,
             theme.bg_elevated,
             theme.border_subtle,
             render_strikethrough_text(&item.content, theme.text_muted, theme.success.opacity(0.70)),
         ),
         TodoStatus::Cancelled => (
-            "×",
+            IconName::XCircle,
             theme.text_muted,
             theme.bg_elevated,
             theme.border_subtle,
@@ -424,11 +445,8 @@ fn render_todo_row(item: &TodoItem, theme: &MedalTheme) -> Div {
         .child(
             div()
                 .flex_shrink_0()
-                .pt(px(1.0))
-                .text_size(MedalTheme::text_sm())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(icon_color)
-                .child(icon),
+                .pt(px(2.0))
+                .child(icons::icon_sm(icon_name, icon_color)),
         )
         .child(div().flex_1().min_w_0().child(text_el));
 
@@ -471,16 +489,25 @@ fn summary_segment_color(theme: &MedalTheme) -> Hsla {
     }
 }
 
+fn anchor_segment_color(theme: &MedalTheme) -> Hsla {
+    if theme.is_dark {
+        theme.text_muted.opacity(0.65)
+    } else {
+        theme.text_muted.opacity(0.55)
+    }
+}
+
 fn render_context_budget_section(
     status: Option<&SessionStatus>,
+    config: Option<&ConfigSnapshot>,
     usage: TokenUsage,
     estimated_cost_usd: Option<f64>,
     theme: &MedalTheme,
-    cx: &mut Context<ComposerView>,
+    cx: &Context<ComposerView>,
 ) -> Div {
-    let refresh_btn = chrome::icon_button(
+    let refresh_btn = chrome::svg_icon_button(
         "inspector-context-refresh",
-        "↻",
+        IconName::RefreshCw,
         ButtonVariant::Ghost,
         theme,
     )
@@ -495,10 +522,17 @@ fn render_context_budget_section(
         .justify_between()
         .child(
             div()
-                .text_size(MedalTheme::text_xs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_muted)
-                .child("CONTEXT BUDGET"),
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(icons::icon_xs(IconName::Layers, theme.text_muted))
+                .child(
+                    div()
+                        .text_size(MedalTheme::text_xs())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child("CONTEXT BUDGET"),
+                ),
         )
         .child(refresh_btn);
 
@@ -527,17 +561,111 @@ fn render_context_budget_section(
         );
     }
 
-    section.child(render_metrics_grid(
+    section = section.child(render_metrics_grid(
         status.map(|s| &s.context),
         usage,
         estimated_cost_usd,
         theme,
-    ))
+    ));
+
+    if let Some(cfg) = config
+        && (!cfg.skills.is_empty() || !cfg.memory_files.is_empty())
+    {
+        section = section.child(render_workspace_context_budgets(cfg, theme));
+    }
+
+    section
+}
+
+fn render_workspace_context_budgets(cfg: &ConfigSnapshot, theme: &MedalTheme) -> Div {
+    let skills_tokens: u64 = cfg
+        .skills
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.estimated_tokens));
+    let memory_tokens: u64 = cfg
+        .memory_files
+        .iter()
+        .fold(0u64, |acc, m| acc.saturating_add(m.estimated_tokens));
+    let skills_truncated = cfg.skills.iter().any(|s| s.truncated);
+    let memory_truncated = cfg.memory_files.iter().any(|m| m.truncated);
+
+    let mut row = div().w_full().flex().gap(px(6.0));
+
+    row = row.child(render_budget_mini_tile(
+        IconName::Sparkles,
+        format!("Skills ({})", cfg.skills.len()),
+        format!("~{}", format_compact_tokens(skills_tokens)),
+        skills_truncated,
+        theme,
+    ));
+    row = row.child(render_budget_mini_tile(
+        IconName::FileText,
+        format!("Memory ({})", cfg.memory_files.len()),
+        format!("~{}", format_compact_tokens(memory_tokens)),
+        memory_truncated,
+        theme,
+    ));
+
+    row
+}
+
+fn render_budget_mini_tile(
+    icon_name: IconName,
+    label: String,
+    tokens: String,
+    truncated: bool,
+    theme: &MedalTheme,
+) -> Div {
+    let mut tile = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .px(MedalTheme::space_2())
+        .py(px(6.0))
+        .rounded(MedalTheme::radius_md())
+        .bg(theme.bg_elevated)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(icons::icon_xs(icon_name, theme.text_muted))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(MedalTheme::text_xs())
+                        .text_color(theme.text_secondary)
+                        .child(SharedString::from(label)),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .font_family(MedalTheme::mono_font())
+                .text_size(MedalTheme::text_xs())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .child(SharedString::from(tokens)),
+        );
+
+    if truncated {
+        tile = tile.child(chrome::badge("cap", BadgeTone::Warning, theme));
+    }
+    tile
 }
 
 fn render_breakdown_card(breakdown: &ContextBreakdown, theme: &MedalTheme) -> Div {
     let segments = ContextBarSegments::from_breakdown(breakdown);
     let summary_color = summary_segment_color(theme);
+    let anchor_color = anchor_segment_color(theme);
 
     let mut card = div()
         .w_full()
@@ -550,13 +678,26 @@ fn render_breakdown_card(breakdown: &ContextBreakdown, theme: &MedalTheme) -> Di
         .border_1()
         .border_color(theme.border_subtle)
         .child(render_breakdown_headline(breakdown, segments, theme))
-        .child(render_segmented_bar(segments, summary_color, theme))
-        .child(render_breakdown_legend(breakdown, summary_color, theme));
+        .child(render_segmented_bar(
+            segments,
+            summary_color,
+            anchor_color,
+            theme,
+        ))
+        .child(render_breakdown_legend(
+            breakdown,
+            summary_color,
+            anchor_color,
+            theme,
+        ));
 
     if segments.needs_compaction {
         card = card.child(
             div()
                 .w_full()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
                 .px(MedalTheme::space_2())
                 .py(px(5.0))
                 .rounded(MedalTheme::radius_sm())
@@ -565,6 +706,7 @@ fn render_breakdown_card(breakdown: &ContextBreakdown, theme: &MedalTheme) -> Di
                 .border_color(theme.warning.opacity(0.4))
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.warning)
+                .child(icons::icon_xs(IconName::AlertTriangle, theme.warning))
                 .child("Compaction threshold reached."),
         );
     }
@@ -585,9 +727,25 @@ fn render_breakdown_headline(
         theme.success
     };
 
+    let limit_meta = if breakdown.effective_input_limit > 0
+        && breakdown.effective_input_limit < breakdown.context_window
+    {
+        format!(
+            "in ≤ {} · compact @ {}",
+            format_compact_tokens(breakdown.effective_input_limit),
+            format_compact_tokens(breakdown.compaction_trigger_tokens),
+        )
+    } else {
+        format!(
+            "compact @ {}",
+            format_compact_tokens(breakdown.compaction_trigger_tokens)
+        )
+    };
+
     div()
         .w_full()
         .flex()
+        .flex_wrap()
         .items_baseline()
         .justify_between()
         .gap(MedalTheme::space_2())
@@ -620,18 +778,18 @@ fn render_breakdown_headline(
         )
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_muted)
-                .child(SharedString::from(format!(
-                    "compact @ {}",
-                    format_compact_tokens(breakdown.compaction_trigger_tokens)
-                ))),
+                .child(SharedString::from(limit_meta)),
         )
 }
 
 fn render_segmented_bar(
     segments: ContextBarSegments,
     summary_color: Hsla,
+    anchor_color: Hsla,
     theme: &MedalTheme,
 ) -> Div {
     let trigger_color = if segments.needs_compaction {
@@ -646,6 +804,7 @@ fn render_segmented_bar(
         (segments.tools_fraction, theme.accent),
         (segments.summary_fraction, summary_color),
         (segments.history_fraction, theme.success),
+        (segments.anchor_delta_fraction, anchor_color),
     ] {
         if fraction > 0.0 {
             bar_fill = bar_fill.child(div().h_full().w(relative(fraction)).bg(color));
@@ -679,9 +838,17 @@ fn render_segmented_bar(
 fn render_breakdown_legend(
     breakdown: &ContextBreakdown,
     summary_color: Hsla,
+    anchor_color: Hsla,
     theme: &MedalTheme,
 ) -> Div {
-    div()
+    let bucket_sum = breakdown
+        .system_prompt_tokens
+        .saturating_add(breakdown.tools_tokens)
+        .saturating_add(breakdown.compaction_summary_tokens)
+        .saturating_add(breakdown.messages_tokens);
+    let anchor_delta = breakdown.total_estimated_tokens.saturating_sub(bucket_sum);
+
+    let mut legend = div()
         .w_full()
         .flex()
         .flex_col()
@@ -723,7 +890,25 @@ fn render_breakdown_legend(
                     theme.success,
                     theme,
                 )),
-        )
+        );
+
+    if anchor_delta > 0 {
+        legend = legend.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(MedalTheme::space_2())
+                .child(render_legend_item(
+                    "Anchored overhead",
+                    anchor_delta,
+                    anchor_color,
+                    theme,
+                )),
+        );
+    }
+
+    legend
 }
 
 fn render_legend_item(label: &'static str, tokens: u64, swatch: Hsla, theme: &MedalTheme) -> Div {
@@ -736,6 +921,7 @@ fn render_legend_item(label: &'static str, tokens: u64, swatch: Hsla, theme: &Me
         .gap(px(4.0))
         .child(
             div()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(5.0))
@@ -748,6 +934,8 @@ fn render_legend_item(label: &'static str, tokens: u64, swatch: Hsla, theme: &Me
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(MedalTheme::text_xs())
                         .text_color(theme.text_secondary)
                         .child(label),
@@ -755,6 +943,7 @@ fn render_legend_item(label: &'static str, tokens: u64, swatch: Hsla, theme: &Me
         )
         .child(
             div()
+                .flex_shrink_0()
                 .font_family(MedalTheme::mono_font())
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_primary)
@@ -796,8 +985,8 @@ fn render_metrics_grid(
         Some(bd) => (
             bd.estimate_source.label().to_owned(),
             format!(
-                "{} msgs · {} branch",
-                bd.active_message_count, bd.active_entry_count
+                "{} msgs · {}/{} DAG",
+                bd.active_message_count, bd.active_entry_count, bd.total_dag_entries
             ),
         ),
         None => ("—".to_owned(), "Awaiting status".to_owned()),
@@ -860,26 +1049,28 @@ fn render_metric_tile(
         .border_color(theme.border_subtle)
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(MedalTheme::text_xs())
                 .text_color(theme.text_muted)
                 .child(label),
         )
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .font_family(MedalTheme::mono_font())
                 .text_size(MedalTheme::text_sm())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text_primary)
-                .whitespace_nowrap()
-                .overflow_hidden()
                 .child(SharedString::from(value)),
         )
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(px(10.5))
                 .text_color(theme.text_muted)
-                .whitespace_nowrap()
-                .overflow_hidden()
                 .child(SharedString::from(caption)),
         )
 }
@@ -888,8 +1079,9 @@ fn render_compaction_section(
     view: &ComposerView,
     needs_compaction: bool,
     is_busy: bool,
+    compacting: bool,
     theme: &MedalTheme,
-    cx: &mut Context<ComposerView>,
+    cx: &Context<ComposerView>,
 ) -> Div {
     let variant = if needs_compaction {
         ButtonVariant::Primary
@@ -897,13 +1089,18 @@ fn render_compaction_section(
         ButtonVariant::Secondary
     };
 
-    let compact_btn: AnyElement = if is_busy {
-        disabled_button("Compact Now", ButtonSize::Md, theme)
+    let compact_btn: AnyElement = if compacting {
+        disabled_icon_label_button(IconName::RefreshCw, "Compacting…", ButtonSize::Md, theme)
+            .w_full()
+            .into_any_element()
+    } else if is_busy {
+        disabled_icon_label_button(IconName::Zap, "Compact Now", ButtonSize::Md, theme)
             .w_full()
             .into_any_element()
     } else {
-        chrome::button(
+        icon_label_button(
             "inspector-compact-now",
+            IconName::Zap,
             "Compact Now",
             variant,
             ButtonSize::Md,
@@ -911,6 +1108,17 @@ fn render_compaction_section(
         )
         .w_full()
         .on_click(cx.listener(|this, _ev, _window, cx| {
+            let blocked = {
+                let model = &this.session().read(cx).model;
+                model.is_busy || model.compacting
+            };
+            if blocked {
+                return;
+            }
+            this.session().update(cx, |vm, cx| {
+                vm.model.begin_compaction();
+                cx.notify();
+            });
             this.trigger_compact(cx);
         }))
         .into_any_element()
@@ -923,15 +1131,33 @@ fn render_compaction_section(
         .gap(MedalTheme::space_2())
         .child(
             div()
-                .text_size(MedalTheme::text_xs())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_muted)
-                .child("COMPACTION"),
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(icons::icon_xs(IconName::Zap, theme.text_muted))
+                .child(
+                    div()
+                        .text_size(MedalTheme::text_xs())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child("COMPACTION"),
+                ),
         )
         .child(view.compact_editor().clone())
         .child(compact_btn);
 
-    if is_busy {
+    if compacting {
+        section = section.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(MedalTheme::text_xs())
+                .text_color(theme.accent)
+                .child(icons::icon_xs(IconName::Clock, theme.accent))
+                .child("Compacting conversation context…"),
+        );
+    } else if is_busy {
         section = section.child(
             div()
                 .text_size(MedalTheme::text_xs())
@@ -996,6 +1222,7 @@ mod tests {
         assert!((segs.tools_fraction - 0.10).abs() < 1e-5);
         assert!((segs.summary_fraction - 0.025).abs() < 1e-5);
         assert!((segs.history_fraction - 0.225).abs() < 1e-5);
+        assert!(segs.anchor_delta_fraction.abs() < 1e-6);
         assert!((segs.total_used_fraction() - 0.40).abs() < 1e-5);
         assert!((segs.trigger_fraction - 0.80).abs() < 1e-5);
         assert_eq!(segs.utilization_percent, 40);
@@ -1003,14 +1230,15 @@ mod tests {
     }
 
     #[test]
-    fn context_bar_segments_handles_zero_window_and_over_budget_clamping() {
+    fn context_bar_segments_aligns_trigger_on_over_budget_and_anchor_delta() {
         let zero = sample_breakdown(1_000, 1_000, 0, 2_000, 0, 0);
         let zero_segs = ContextBarSegments::from_breakdown(&zero);
         assert!(zero_segs.system_fraction.abs() < f32::EPSILON);
         assert!(zero_segs.total_used_fraction().abs() < f32::EPSILON);
         assert_eq!(zero_segs.utilization_percent, 0);
 
-        // Over-budget: sum is 250k against a 200k window -> normalized to 1.0 total without overflow.
+        // Over-budget: sum is 250k against a 200k window -> normalized to 1.0 total AND trigger
+        // marker (160k) scales by the same 250k denominator (0.64) so it stays aligned.
         let over = sample_breakdown(50_000, 50_000, 25_000, 125_000, 200_000, 160_000);
         let over_segs = ContextBarSegments::from_breakdown(&over);
         assert!((over_segs.system_fraction - 0.20).abs() < 1e-5);
@@ -1018,8 +1246,19 @@ mod tests {
         assert!((over_segs.summary_fraction - 0.10).abs() < 1e-5);
         assert!((over_segs.history_fraction - 0.50).abs() < 1e-5);
         assert!((over_segs.total_used_fraction() - 1.0).abs() < 1e-5);
+        assert!((over_segs.trigger_fraction - 0.64).abs() < 1e-5);
         assert_eq!(over_segs.utilization_percent, 100);
         assert!(over_segs.needs_compaction);
+
+        // AnchoredUsage higher than heuristic bucket sum fills anchor_delta_fraction so the bar
+        // matches the headline percentage.
+        let mut anchored = sample_breakdown(10_000, 20_000, 0, 50_000, 200_000, 160_000);
+        anchored.total_estimated_tokens = 120_000;
+        anchored.utilization_percent = 60;
+        let anchored_segs = ContextBarSegments::from_breakdown(&anchored);
+        assert!((anchored_segs.anchor_delta_fraction - 0.20).abs() < 1e-5);
+        assert!((anchored_segs.total_used_fraction() - 0.60).abs() < 1e-5);
+        assert_eq!(anchored_segs.utilization_percent, 60);
     }
 
     #[test]

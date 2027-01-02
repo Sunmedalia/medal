@@ -12,7 +12,9 @@ use gpui::{
 use medal_protocol::{PolicyMode, ThinkingConfig, ThinkingMode};
 
 use crate::state::app_state::AppState;
+use crate::state::types::TabId;
 use crate::theme::MedalTheme;
+use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{BadgeTone, ButtonVariant, chrome};
 
 /// Events emitted by [`TitlebarView`] for the root workbench shell to coordinate.
@@ -26,10 +28,34 @@ pub enum TitlebarEvent {
     ToggleInspector,
 }
 
+/// Compact fingerprint of [`AppState`] fields that affect [`TitlebarView`] rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TitlebarAppSnapshot {
+    sidebar_open: bool,
+    sidebar_width_bits: u32,
+    inspector_open: bool,
+    active_tab: Option<TabId>,
+    has_session: bool,
+}
+
+impl TitlebarAppSnapshot {
+    fn capture(state: &AppState) -> Self {
+        Self {
+            sidebar_open: state.sidebar_open,
+            sidebar_width_bits: state.preferences.sidebar_width.to_bits(),
+            inspector_open: state.inspector_open,
+            active_tab: state.active_tab,
+            has_session: state.active_session().is_some(),
+        }
+    }
+}
+
 /// Custom macOS `40px` unified transparent titlebar view.
 pub struct TitlebarView {
     app_state: Entity<AppState>,
     align_with_sidebar: bool,
+    inspector_expanded: bool,
+    last_app_snapshot: TitlebarAppSnapshot,
     _app_subscription: Subscription,
 }
 
@@ -37,6 +63,7 @@ impl fmt::Debug for TitlebarView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TitlebarView")
             .field("align_with_sidebar", &self.align_with_sidebar)
+            .field("inspector_expanded", &self.inspector_expanded)
             .finish_non_exhaustive()
     }
 }
@@ -46,13 +73,23 @@ impl EventEmitter<TitlebarEvent> for TitlebarView {}
 impl TitlebarView {
     /// Create a [`TitlebarView`] bound to `app_state`.
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let app_subscription = cx.observe(&app_state, |_this, _app_state, cx| {
-            cx.notify();
+        // The titlebar renders only app-level chrome state (no per-session workspace or branch
+        // chips), so it gates repaints on a compact app-state fingerprint and never observes the
+        // active session entity.
+        let initial_snapshot = TitlebarAppSnapshot::capture(app_state.read(cx));
+        let app_subscription = cx.observe(&app_state, |this, app_state, cx| {
+            let next_snapshot = TitlebarAppSnapshot::capture(app_state.read(cx));
+            if next_snapshot != this.last_app_snapshot {
+                this.last_app_snapshot = next_snapshot;
+                cx.notify();
+            }
         });
 
         Self {
             app_state,
             align_with_sidebar: true,
+            inspector_expanded: false,
+            last_app_snapshot: initial_snapshot,
             _app_subscription: app_subscription,
         }
     }
@@ -73,6 +110,15 @@ impl TitlebarView {
         }
     }
 
+    /// Inform the titlebar whether the right inspector drawer is currently expanded to full width
+    /// (suppressing the sidebar column vertical divider while the sidebar is hidden).
+    pub fn set_inspector_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if self.inspector_expanded != expanded {
+            self.inspector_expanded = expanded;
+            cx.notify();
+        }
+    }
+
     fn render_left_section(
         &self,
         sidebar_open: bool,
@@ -80,17 +126,18 @@ impl TitlebarView {
         theme: &MedalTheme,
         cx: &mut Context<Self>,
     ) -> Div {
+        let sidebar_visible = sidebar_open && !self.inspector_expanded;
         let sidebar_toggle = render_panel_toggle_button(
             "titlebar-toggle-sidebar",
             true,
-            sidebar_open,
+            sidebar_visible,
             theme,
             cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
                 cx.emit(TitlebarEvent::ToggleSidebar);
             }),
         );
 
-        if self.align_with_sidebar && sidebar_open {
+        if self.align_with_sidebar && sidebar_visible {
             div()
                 .flex()
                 .flex_shrink_0()
@@ -109,12 +156,16 @@ impl TitlebarView {
             } else {
                 MedalTheme::space_3()
             };
-            let new_chat_btn =
-                chrome::icon_button("titlebar-new-chat", "+", ButtonVariant::Ghost, theme)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
-                        cx.emit(TitlebarEvent::NewSession);
-                    }));
+            let new_chat_btn = chrome::svg_icon_button(
+                "titlebar-new-chat",
+                IconName::Plus,
+                ButtonVariant::Ghost,
+                theme,
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|_this, _ev: &ClickEvent, _window, cx| {
+                cx.emit(TitlebarEvent::NewSession);
+            }));
 
             div()
                 .flex()
@@ -200,7 +251,7 @@ impl Render for TitlebarView {
     }
 }
 
-/// Render a sharp geometric left-sidebar or right-inspector toggle icon button.
+/// Render a crisp SVG left-sidebar or right-inspector toggle icon button.
 fn render_panel_toggle_button(
     id: &'static str,
     is_left_panel: bool,
@@ -213,11 +264,6 @@ fn render_panel_toggle_button(
     } else {
         theme.text_muted
     };
-    let pane_fill = if is_open {
-        theme.accent
-    } else {
-        theme.text_muted.opacity(0.35)
-    };
     let bg = if is_open {
         theme.bg_surface_active.opacity(0.65)
     } else {
@@ -225,27 +271,10 @@ fn render_panel_toggle_button(
     };
     let hover_bg = theme.bg_surface_hover;
     let active_bg = theme.bg_surface_active;
-
-    let inner_pane = div().w(px(4.0)).h_full().bg(pane_fill);
-    let inner_body = div().flex_1().h_full();
-
-    let mut glyph = div()
-        .flex()
-        .w(px(14.0))
-        .h(px(11.0))
-        .rounded(px(2.5))
-        .border_1()
-        .border_color(icon_color)
-        .overflow_hidden();
-
-    glyph = if is_left_panel {
-        glyph
-            .child(inner_pane.border_r_1().border_color(icon_color))
-            .child(inner_body)
+    let icon_name = if is_left_panel {
+        IconName::PanelLeft
     } else {
-        glyph
-            .child(inner_body)
-            .child(inner_pane.border_l_1().border_color(icon_color))
+        IconName::PanelRight
     };
 
     div()
@@ -262,12 +291,7 @@ fn render_panel_toggle_button(
         .active(move |s| s.bg(active_bg))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
-        .child(glyph)
-}
-
-/// Small geometric folder mark drawn purely with GPUI primitives (no icon font dependency).
-pub(crate) fn render_folder_glyph(theme: &MedalTheme) -> impl IntoElement {
-    chrome::toolbar_icon(chrome::ToolbarIcon::Folder, theme.text_secondary)
+        .child(icons::icon(icon_name, px(15.0), icon_color))
 }
 
 /// Human-readable short pill label for a [`PolicyMode`].
@@ -487,7 +511,7 @@ mod tests {
         cx.update(|cx| cx.set_global(MedalTheme::dark()));
         let app_state = cx.update(|cx| AppState::create(DesktopPreferences::default(), cx));
 
-        let (_titlebar, cx) =
+        let (titlebar, cx) =
             cx.add_window_view(|_window, cx| TitlebarView::new(app_state.clone(), cx));
         cx.run_until_parked();
 
@@ -504,8 +528,28 @@ mod tests {
         session.update(cx, |vm, cx| {
             vm.model.provider_ready = false;
             vm.model.git_branch = Some("main".to_owned());
+            vm.model.revisions.bump_header();
             cx.notify();
         });
         cx.run_until_parked();
+
+        // The titlebar tracks app-level chrome only: an active session flips `has_session`, while
+        // session-local streaming updates leave its app snapshot untouched.
+        let snapshot_before = titlebar.read_with(cx, |tb, _| tb.last_app_snapshot.clone());
+        assert!(snapshot_before.has_session);
+        session.update(cx, |vm, cx| {
+            vm.model.revisions.bump_streaming();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            titlebar.read_with(cx, |tb, _| tb.last_app_snapshot.clone()),
+            snapshot_before
+        );
+
+        // Inspector expanded state suppresses sidebar alignment cleanly.
+        titlebar.update(cx, |tb, cx| tb.set_inspector_expanded(true, cx));
+        cx.run_until_parked();
+        assert!(titlebar.read_with(cx, |tb, _| tb.inspector_expanded));
     }
 }
