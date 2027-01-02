@@ -17,8 +17,8 @@ use crate::runtime::protocol::{
 use crate::state::SessionViewModel;
 use crate::state::reducer::SessionModel;
 use crate::state::types::{
-    ActiveModal, DesktopPreferences, InspectorTab, SettingsSection, TabId, TabMetaSnapshot,
-    ThemePreference,
+    ActiveModal, DesktopPreferences, InspectorTab, SettingsSection, SidebarTab, TabId,
+    TabMetaSnapshot, ThemePreference,
 };
 use crate::theme::metrics;
 
@@ -210,6 +210,8 @@ pub struct AppState {
     pub active_tab: Option<TabId>,
     /// Whether the left workspace/session sidebar is open.
     pub sidebar_open: bool,
+    /// Active mode selected inside the left sidebar (`Threads` or `Files`).
+    pub sidebar_tab: SidebarTab,
     /// Whether the right inspector drawer is open.
     pub inspector_open: bool,
     /// Active tab selected inside the right inspector drawer.
@@ -243,12 +245,14 @@ impl AppState {
     /// Create a new [`AppState`] initialized from persisted [`DesktopPreferences`].
     pub fn new(preferences: DesktopPreferences) -> Self {
         let sidebar_open = preferences.sidebar_visible;
+        let sidebar_tab = preferences.active_sidebar_tab;
         let inspector_open = preferences.inspector_visible;
         let inspector_tab = preferences.active_inspector_tab;
         Self {
             tabs: Vec::new(),
             active_tab: None,
             sidebar_open,
+            sidebar_tab,
             inspector_open,
             inspector_tab,
             active_modal: None,
@@ -722,6 +726,24 @@ impl AppState {
         self.sidebar_open = open;
         if self.preferences.sidebar_visible != open {
             self.preferences.sidebar_visible = open;
+            self.prefs_rev = self.prefs_rev.wrapping_add(1);
+        }
+    }
+
+    /// Switch the active left sidebar mode (`Threads` or `Files`), syncing
+    /// [`DesktopPreferences::active_sidebar_tab`].
+    pub fn set_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        if self.sidebar_tab != tab {
+            self.set_sidebar_tab_pure(tab);
+            cx.notify();
+        }
+    }
+
+    /// Pure version of [`Self::set_sidebar_tab`].
+    pub fn set_sidebar_tab_pure(&mut self, tab: SidebarTab) {
+        self.sidebar_tab = tab;
+        if self.preferences.active_sidebar_tab != tab {
+            self.preferences.active_sidebar_tab = tab;
             self.prefs_rev = self.prefs_rev.wrapping_add(1);
         }
     }

@@ -20,14 +20,16 @@ use medal_protocol::SessionId;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::runtime::protocol::SessionListItem;
+use crate::runtime::workspace_index::WorkspaceIndexHandle;
 use crate::state::SessionViewModel;
 use crate::state::app_state::AppState;
-use crate::state::types::{SettingsSection, TabId};
+use crate::state::types::{SettingsSection, SidebarTab, TabId};
 use crate::theme::{MedalTheme, metrics};
 use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::primitives::{
     BadgeTone, ButtonSize, ButtonVariant, TextEditor, TextEditorEvent, chrome,
 };
+use crate::ui::sidebar_files::{SidebarFileManager, SidebarFileManagerEvent};
 use crate::ui::titlebar::truncate_label;
 
 /// Maximum resizable width of the left sidebar (`200–380px`).
@@ -77,6 +79,44 @@ pub enum SidebarEvent {
     RefreshSessions,
     /// Open the desktop settings sheet directly on `section`.
     OpenSettings(SettingsSection),
+    /// Open a workspace file from the sidebar file manager in the right workbench preview.
+    OpenFile(PathBuf),
+    /// Reference a workspace file or folder in the chat composer (`@path` or image attachment).
+    ReferencePathInChat {
+        /// Absolute filesystem path.
+        path: PathBuf,
+        /// Workspace-relative POSIX path.
+        relative_path: String,
+        /// Whether the target is a directory.
+        is_dir: bool,
+    },
+    /// Request destructive confirmation modal prior to deleting a workspace file or folder.
+    RequestDeletePath {
+        /// Absolute filesystem path to delete.
+        path: PathBuf,
+        /// Workspace-relative display path.
+        relative_path: String,
+        /// Whether the target is a directory.
+        is_dir: bool,
+    },
+    /// Notify the shell that a file or folder was created from the sidebar file manager.
+    PathCreated {
+        /// Newly created absolute path.
+        path: PathBuf,
+        /// Whether a directory was created.
+        is_dir: bool,
+    },
+    /// Notify the shell that a file or folder was renamed from the sidebar file manager.
+    PathRenamed {
+        /// Previous absolute path.
+        old_path: PathBuf,
+        /// New absolute path.
+        new_path: PathBuf,
+        /// Whether the renamed entry is a directory.
+        is_dir: bool,
+    },
+    /// Request a Git overview refresh for workspace file-tree status badges.
+    RefreshGitOverview,
 }
 
 /// Collapsible project/folder group of persisted sessions rendered in [`SidebarView`].
@@ -182,6 +222,7 @@ impl SidebarSessionSnapshot {
 struct SidebarAppSnapshot {
     rows_hash: u64,
     sidebar_width_bits: u32,
+    sidebar_tab: SidebarTab,
     inspector_open: bool,
     active_tab: Option<TabId>,
     active_session_id: Option<SessionId>,
@@ -210,6 +251,7 @@ impl SidebarAppSnapshot {
         Self {
             rows_hash: hasher.finish(),
             sidebar_width_bits: state.preferences.sidebar_width.to_bits(),
+            sidebar_tab: state.sidebar_tab,
             inspector_open: state.inspector_open,
             active_tab: state.active_tab,
             active_session_id: state.active_tab_entry().and_then(|t| t.session_id),
@@ -221,6 +263,7 @@ impl SidebarAppSnapshot {
 pub struct SidebarView {
     app_state: Entity<AppState>,
     search_editor: Entity<TextEditor>,
+    file_manager: Entity<SidebarFileManager>,
     renaming: Option<InlineRenameState>,
     session_busy_banner: Option<(SessionId, String)>,
     other_group_collapsed: bool,
@@ -233,6 +276,7 @@ pub struct SidebarView {
     _app_subscription: Subscription,
     session_subscription: Option<Subscription>,
     _search_subscription: Subscription,
+    _file_manager_subscription: Subscription,
 }
 
 impl fmt::Debug for SidebarView {
@@ -299,9 +343,13 @@ impl SidebarView {
             }
         });
 
+        let file_manager = cx.new(|cx| SidebarFileManager::new(app_state.clone(), cx));
+        let file_manager_subscription = Self::subscribe_file_manager(&file_manager, cx);
+
         let mut view = Self {
             app_state,
             search_editor,
+            file_manager,
             renaming: None,
             session_busy_banner: None,
             other_group_collapsed: false,
@@ -314,9 +362,69 @@ impl SidebarView {
             _app_subscription: app_subscription,
             session_subscription: None,
             _search_subscription: search_subscription,
+            _file_manager_subscription: file_manager_subscription,
         };
         let _ = view.sync_active_session_observer(cx);
         view
+    }
+
+    fn subscribe_file_manager(
+        file_manager: &Entity<SidebarFileManager>,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(
+            file_manager,
+            |_this, _fm, event: &SidebarFileManagerEvent, cx| match event {
+                SidebarFileManagerEvent::OpenFile(path) => {
+                    cx.emit(SidebarEvent::OpenFile(path.clone()));
+                }
+                SidebarFileManagerEvent::ReferencePathInChat {
+                    path,
+                    relative_path,
+                    is_dir,
+                } => {
+                    cx.emit(SidebarEvent::ReferencePathInChat {
+                        path: path.clone(),
+                        relative_path: relative_path.clone(),
+                        is_dir: *is_dir,
+                    });
+                }
+                SidebarFileManagerEvent::RequestDeletePath {
+                    path,
+                    relative_path,
+                    is_dir,
+                } => {
+                    cx.emit(SidebarEvent::RequestDeletePath {
+                        path: path.clone(),
+                        relative_path: relative_path.clone(),
+                        is_dir: *is_dir,
+                    });
+                }
+                SidebarFileManagerEvent::OpenWorkspaceFolder => {
+                    cx.emit(SidebarEvent::OpenWorkspaceFolder);
+                }
+                SidebarFileManagerEvent::PathCreated { path, is_dir } => {
+                    cx.emit(SidebarEvent::PathCreated {
+                        path: path.clone(),
+                        is_dir: *is_dir,
+                    });
+                }
+                SidebarFileManagerEvent::PathRenamed {
+                    old_path,
+                    new_path,
+                    is_dir,
+                } => {
+                    cx.emit(SidebarEvent::PathRenamed {
+                        old_path: old_path.clone(),
+                        new_path: new_path.clone(),
+                        is_dir: *is_dir,
+                    });
+                }
+                SidebarFileManagerEvent::RefreshGitOverview => {
+                    cx.emit(SidebarEvent::RefreshGitOverview);
+                }
+            },
+        )
     }
 
     /// Borrow the embedded session-search [`TextEditor`] entity.
@@ -324,9 +432,55 @@ impl SidebarView {
         &self.search_editor
     }
 
-    /// Focus the embedded session search input field.
+    /// Borrow the embedded [`SidebarFileManager`] entity.
+    pub const fn file_manager(&self) -> &Entity<SidebarFileManager> {
+        &self.file_manager
+    }
+
+    /// Attach or replace the active workspace's fuzzy [`WorkspaceIndexHandle`] on the embedded
+    /// file manager.
+    pub fn set_workspace_index(
+        &mut self,
+        index: Option<WorkspaceIndexHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_manager
+            .update(cx, |fm, cx| fm.set_workspace_index(index, cx));
+    }
+
+    /// Reload expanded directories when the Files view is visible, or defer until next reveal.
+    pub fn mark_file_tree_stale_or_refresh(&mut self, cx: &mut Context<Self>) {
+        self.file_manager
+            .update(cx, SidebarFileManager::mark_tree_stale_or_refresh);
+    }
+
+    /// Reload currently expanded directories in the embedded file manager immediately.
+    pub fn refresh_file_tree(&mut self, cx: &mut Context<Self>) {
+        self.file_manager
+            .update(cx, SidebarFileManager::refresh_tree);
+    }
+
+    /// Cancel any active inline rename or file/folder creation input inside the sidebar.
+    pub fn cancel_inline_input(&mut self, cx: &mut Context<Self>) {
+        self.cancel_rename(cx);
+        self.file_manager
+            .update(cx, SidebarFileManager::cancel_inline_input);
+    }
+
+    /// Notify the embedded file manager that `deleted_path` was permanently removed from disk.
+    pub fn handle_path_deleted(&mut self, deleted_path: &Path, cx: &mut Context<Self>) {
+        self.file_manager
+            .update(cx, |fm, cx| fm.handle_path_deleted(deleted_path, cx));
+    }
+
+    /// Focus the active sidebar search/filter input (`Threads` search or `Files` filter).
     pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_editor.update(cx, |ed, cx| ed.focus(window, cx));
+        if self.app_state.read(cx).sidebar_tab == SidebarTab::Files {
+            self.file_manager
+                .update(cx, |fm, cx| fm.focus_filter(window, cx));
+        } else {
+            self.search_editor.update(cx, |ed, cx| ed.focus(window, cx));
+        }
     }
 
     /// Clear the session search input and reset [`AppState::session_search`].
@@ -336,22 +490,40 @@ impl SidebarView {
             .update(cx, |state, cx| state.set_session_search(String::new(), cx));
     }
 
-    /// Whether any editor inside the sidebar (search or inline rename) has active IME preedit.
+    /// Whether any visible editor inside the sidebar has active IME preedit.
     pub fn has_composing_editor(&self, cx: &App) -> bool {
-        self.search_editor.read(cx).is_composing()
-            || self
-                .renaming
-                .as_ref()
-                .is_some_and(|r| r.editor.read(cx).is_composing())
+        let state = self.app_state.read(cx);
+        if !state.sidebar_open {
+            return false;
+        }
+        match state.sidebar_tab {
+            SidebarTab::Threads => {
+                self.search_editor.read(cx).is_composing()
+                    || self
+                        .renaming
+                        .as_ref()
+                        .is_some_and(|r| r.editor.read(cx).is_composing())
+            }
+            SidebarTab::Files => self.file_manager.read(cx).has_composing_editor(cx),
+        }
     }
 
-    /// Whether any editor inside the sidebar currently holds window focus.
+    /// Whether any visible editor inside the sidebar currently holds window focus.
     pub fn has_focused_editor(&self, window: &Window, cx: &App) -> bool {
-        self.search_editor.read(cx).is_focused(window)
-            || self
-                .renaming
-                .as_ref()
-                .is_some_and(|r| r.editor.read(cx).is_focused(window))
+        let state = self.app_state.read(cx);
+        if !state.sidebar_open {
+            return false;
+        }
+        match state.sidebar_tab {
+            SidebarTab::Threads => {
+                self.search_editor.read(cx).is_focused(window)
+                    || self
+                        .renaming
+                        .as_ref()
+                        .is_some_and(|r| r.editor.read(cx).is_focused(window))
+            }
+            SidebarTab::Files => self.file_manager.read(cx).has_focused_editor(window, cx),
+        }
     }
 
     /// Enter inline rename mode for `session_id`, prefilling and focusing a single-line
@@ -574,6 +746,101 @@ impl SidebarView {
                 if width < 236. { "Open" } else { "Open Folder" },
                 SidebarEvent::OpenWorkspaceFolder,
             ))
+    }
+
+    fn render_mode_switcher(active_tab: SidebarTab, theme: &MedalTheme, cx: &Context<Self>) -> Div {
+        let track_bg = if theme.is_dark {
+            theme.bg_canvas
+        } else {
+            theme.bg_surface_hover
+        };
+        let hover_bg = theme.hover_overlay();
+        let text_primary = theme.text_primary;
+
+        let mut track = div()
+            .debug_selector(|| "sidebar-mode-switcher".into())
+            .w_full()
+            .h(px(30.0))
+            .p(px(2.0))
+            .rounded(px(8.0))
+            .bg(track_bg)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .flex()
+            .items_center()
+            .gap(px(2.0));
+
+        for tab in SidebarTab::ALL {
+            let selected = active_tab == tab;
+            let (id, icon_name) = match tab {
+                SidebarTab::Threads => ("sidebar-tab-threads", IconName::MessageSquare),
+                SidebarTab::Files => ("sidebar-tab-files", IconName::Folder),
+            };
+            let (bg, border, fg, weight) = if selected {
+                (
+                    theme.bg_elevated,
+                    theme.border,
+                    theme.text_primary,
+                    FontWeight::MEDIUM,
+                )
+            } else {
+                (
+                    theme.bg_canvas.opacity(0.0),
+                    theme.bg_canvas.opacity(0.0),
+                    theme.text_muted,
+                    FontWeight::NORMAL,
+                )
+            };
+
+            track = track.child(
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_owned())
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px(px(6.0))
+                    .rounded(MedalTheme::radius_md())
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.0))
+                    .text_size(MedalTheme::text_xs())
+                    .font_weight(weight)
+                    .text_color(fg)
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if selected {
+                            s
+                        } else {
+                            s.bg(hover_bg).text_color(text_primary)
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _window, cx| {
+                            this.cancel_inline_input(cx);
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _ev: &ClickEvent, _window, cx| {
+                        this.cancel_inline_input(cx);
+                        this.app_state
+                            .update(cx, |state, cx| state.set_sidebar_tab(tab, cx));
+                    }))
+                    .child(icons::icon_xs(icon_name, fg))
+                    .child(tab.label()),
+            );
+        }
+
+        div()
+            .flex_shrink_0()
+            .px(MedalTheme::space_3())
+            .pb(MedalTheme::space_2())
+            .child(track)
     }
 
     fn render_search_box(
@@ -1406,12 +1673,12 @@ pub(super) fn visible_sidebar_width(state: &AppState, window: &Window) -> f32 {
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<MedalTheme>().copied().unwrap_or_default();
-        self.ensure_rows_synced(cx);
 
-        let (sidebar_width, is_searching, active_session_entity) = {
+        let (sidebar_width, sidebar_tab, is_searching, active_session_entity) = {
             let state = self.app_state.read(cx);
             (
                 visible_sidebar_width(state, window),
+                state.sidebar_tab,
                 !state.session_search.trim().is_empty(),
                 state.active_session(),
             )
@@ -1425,17 +1692,7 @@ impl Render for SidebarView {
                     (model.session_busy_error.clone(), model.provider_ready)
                 });
 
-        let busy_banner = if let Some((_, msg)) = &self.session_busy_banner {
-            Some(Self::render_session_busy_banner(msg, true, &theme, cx))
-        } else {
-            active_busy_error
-                .as_deref()
-                .map(|msg| Self::render_session_busy_banner(msg, true, &theme, cx))
-        };
-
-        let list_container = self.render_session_list(is_searching, &theme, cx);
-
-        div()
+        let mut root = div()
             .id("medal-sidebar")
             .flex()
             .flex_col()
@@ -1448,11 +1705,38 @@ impl Render for SidebarView {
             .font_family(MedalTheme::ui_font())
             .text_color(theme.text_primary)
             .child(Self::render_action_row(sidebar_width, &theme, cx))
-            .child(self.render_search_box(is_searching, window, &theme, cx))
-            .children(busy_banner)
-            .child(chrome::divider(&theme))
-            .child(list_container)
-            .child(Self::render_footer(provider_ready, &theme, cx))
+            .child(Self::render_mode_switcher(sidebar_tab, &theme, cx));
+
+        match sidebar_tab {
+            SidebarTab::Threads => {
+                self.ensure_rows_synced(cx);
+                let busy_banner = if let Some((_, msg)) = &self.session_busy_banner {
+                    Some(Self::render_session_busy_banner(msg, true, &theme, cx))
+                } else {
+                    active_busy_error
+                        .as_deref()
+                        .map(|msg| Self::render_session_busy_banner(msg, true, &theme, cx))
+                };
+                let list_container = self.render_session_list(is_searching, &theme, cx);
+                root = root
+                    .child(self.render_search_box(is_searching, window, &theme, cx))
+                    .children(busy_banner)
+                    .child(chrome::divider(&theme))
+                    .child(list_container);
+            }
+            SidebarTab::Files => {
+                root = root.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(self.file_manager.clone()),
+                );
+            }
+        }
+
+        root.child(Self::render_footer(provider_ready, &theme, cx))
     }
 }
 
@@ -2751,5 +3035,128 @@ mod tests {
             assert!(!view.rows_dirty);
         });
         vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn sidebar_mode_switcher_aligns_with_header_and_toggles_file_manager(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::Modifiers;
+
+        use crate::state::types::DesktopPreferences;
+
+        cx.update(|cx| cx.set_global(MedalTheme::dark()));
+        let app_state = cx.update(|cx| AppState::create(DesktopPreferences::default(), cx));
+
+        let (sidebar, vcx) = cx.add_window_view(|window, cx| {
+            window.activate_window();
+            SidebarView::new(app_state.clone(), cx)
+        });
+        vcx.run_until_parked();
+
+        // Segmented switcher shares the exact horizontal rail with New Chat / Open Folder / Search.
+        let switcher = vcx
+            .debug_bounds("sidebar-mode-switcher")
+            .expect("mode switcher bounds");
+        let search = vcx
+            .debug_bounds("sidebar-search")
+            .expect("thread search bounds");
+        assert_eq!(switcher.left(), search.left());
+        assert_eq!(switcher.right(), search.right());
+        assert!(vcx.debug_bounds("sidebar-file-manager").is_none());
+
+        // Click "Files" tab without an active workspace -> mounts file manager and hides filter box.
+        let files_tab = vcx
+            .debug_bounds("sidebar-tab-files")
+            .expect("files tab bounds");
+        vcx.simulate_click(files_tab.center(), Modifiers::none());
+        vcx.run_until_parked();
+
+        app_state.read_with(vcx, |state, _| {
+            assert_eq!(state.sidebar_tab, SidebarTab::Files);
+            assert_eq!(state.preferences.active_sidebar_tab, SidebarTab::Files);
+        });
+        assert!(vcx.debug_bounds("sidebar-file-manager").is_some());
+        assert!(
+            vcx.debug_bounds("sidebar-files-filter").is_none(),
+            "file filter box must stay hidden when no workspace is bound"
+        );
+
+        // Bind a real workspace -> filter box appears and aligns with switcher / thread search.
+        let ws = tempfile::tempdir().expect("tempdir");
+        let sample = ws.path().join("README.md");
+        std::fs::write(&sample, "# hello\n").expect("write README.md");
+        let canonical_sample = std::fs::canonicalize(&sample).expect("canonical README");
+        let session = vcx.update(|_window, cx| {
+            SessionViewModel::create(TabId::new(), ws.path().to_path_buf(), cx)
+        });
+        app_state.update(vcx, |state, cx| {
+            let _ = state.set_active_session(ws.path().to_path_buf(), session, cx);
+        });
+        vcx.run_until_parked();
+
+        let file_filter = vcx
+            .debug_bounds("sidebar-files-filter")
+            .expect("file filter bounds");
+        assert_eq!(file_filter.left(), switcher.left());
+        assert_eq!(file_filter.right(), switcher.right());
+
+        // Cmd+Shift+F routes focus to the file filter while on the Files tab, and has_focused_editor
+        // respects both active tab and sidebar visibility.
+        sidebar.update_in(vcx, |view, window, cx| {
+            view.focus_search(window, cx);
+        });
+        vcx.run_until_parked();
+        sidebar.update_in(vcx, |view, window, cx| {
+            assert!(view.file_manager().read(cx).has_focused_editor(window, cx));
+            assert!(view.has_focused_editor(window, cx));
+            assert!(!view.search_editor().read(cx).is_focused(window));
+        });
+
+        app_state.update(vcx, |state, cx| state.set_sidebar_open(false, cx));
+        sidebar.update_in(vcx, |view, window, cx| {
+            assert!(
+                !view.has_focused_editor(window, cx),
+                "hidden sidebar must not report focused editors to global shortcut guards"
+            );
+        });
+        app_state.update(vcx, |state, cx| state.set_sidebar_open(true, cx));
+        vcx.run_until_parked();
+
+        // Starting an inline file rename and clicking Threads must cancel without renaming on disk.
+        sidebar.update_in(vcx, |view, window, cx| {
+            view.file_manager().update(cx, |fm, cx| {
+                fm.begin_rename(canonical_sample.clone(), "README.md", false, 0, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("x");
+        vcx.run_until_parked();
+
+        let threads_tab = vcx
+            .debug_bounds("sidebar-tab-threads")
+            .expect("threads tab bounds");
+        vcx.simulate_click(threads_tab.center(), Modifiers::none());
+        vcx.run_until_parked();
+
+        app_state.read_with(vcx, |state, _| {
+            assert_eq!(state.sidebar_tab, SidebarTab::Threads);
+        });
+        assert!(
+            sample.exists(),
+            "switching tabs during inline rename must cancel without modifying files on disk"
+        );
+        sidebar.update_in(vcx, |view, window, cx| {
+            assert!(
+                !view.has_focused_editor(window, cx),
+                "inactive Files tab editor must not report focused on Threads tab"
+            );
+            view.focus_search(window, cx);
+        });
+        vcx.run_until_parked();
+        sidebar.update_in(vcx, |view, window, cx| {
+            assert!(view.search_editor().read(cx).is_focused(window));
+            assert!(view.has_focused_editor(window, cx));
+        });
     }
 }

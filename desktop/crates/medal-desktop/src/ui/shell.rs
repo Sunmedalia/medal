@@ -24,6 +24,7 @@ use medal_protocol::{AgentEvent, ApprovalDecision, PolicyMode, SessionId};
 use crate::macos_notify;
 use crate::runtime::TokioRuntime;
 use crate::runtime::bridge::{BridgeShutdownHandle, SessionBridgeHandle, spawn_session_bridge};
+use crate::runtime::file_manager::{delete_entry_blocking, reveal_in_file_manager_blocking};
 use crate::runtime::persistence::{
     default_preferences_path, load_desktop_preferences, save_preferences,
 };
@@ -32,7 +33,7 @@ use crate::runtime::session_store::{DesktopSessionStore, ExportFormat, SessionSt
 use crate::runtime::workspace_index::WorkspaceIndexHandle;
 use crate::state::types::{
     ActiveModal, ConfirmAction, DesktopPreferences, DesktopTranscriptItem, InspectorTab,
-    SettingsSection, TabId, ThemePreference, WindowGeometry,
+    SettingsSection, SidebarTab, TabId, ThemePreference, WindowGeometry,
 };
 use crate::state::{AppState, SessionViewModel, WindowRegistry};
 use crate::theme::{MedalTheme, metrics};
@@ -44,6 +45,7 @@ use crate::ui::modals::{ModalEvent, ModalHostView};
 use crate::ui::primitives::icons::{self, IconName};
 use crate::ui::question_card::{QuestionCardEvent, QuestionCardView};
 use crate::ui::sidebar::{SIDEBAR_RESIZE_MAX_WIDTH, SidebarEvent, SidebarView};
+use crate::ui::sidebar_files::is_image_extension;
 use crate::ui::titlebar::{TitlebarEvent, TitlebarView, next_policy_mode};
 
 /// Maximum number of persisted sidebar sessions fetched per workspace refresh.
@@ -152,6 +154,11 @@ pub mod actions {
         "medal::FocusSidebarSearch"
     );
     define_unit_action!(
+        /// Open or toggle the sidebar workspace file manager (`Cmd+Shift+E`).
+        pub struct ToggleFileManager,
+        "medal::ToggleFileManager"
+    );
+    define_unit_action!(
         /// Cycle the active session's policy mode (`Shift+Tab`).
         pub struct CyclePolicyMode,
         "medal::CyclePolicyMode"
@@ -209,6 +216,7 @@ fn ensure_shell_keybindings_registered(cx: &mut App) {
         KeyBinding::new("cmd-i", actions::ToggleInspector, None),
         KeyBinding::new("cmd-,", actions::OpenSettings, None),
         KeyBinding::new("cmd-shift-f", actions::FocusSidebarSearch, None),
+        KeyBinding::new("cmd-shift-e", actions::ToggleFileManager, None),
         KeyBinding::new("shift-tab", actions::CyclePolicyMode, None),
         KeyBinding::new("cmd-z", actions::EditUndo, Some("NativeOsPanel")),
         KeyBinding::new("cmd-shift-z", actions::EditRedo, Some("NativeOsPanel")),
@@ -266,6 +274,7 @@ pub fn register_app_menus_and_keybindings(cx: &mut App) {
             name: "View".into(),
             items: vec![
                 MenuItem::action("Toggle Sidebar", actions::ToggleSidebar),
+                MenuItem::action("File Explorer", actions::ToggleFileManager),
                 MenuItem::action("Toggle Inspector", actions::ToggleInspector),
                 MenuItem::separator(),
                 MenuItem::action("Switch Model...", actions::OpenModelPicker),
@@ -638,7 +647,11 @@ impl MainShell {
         };
 
         let titlebar = cx.new(|cx| TitlebarView::new(app_state.clone(), cx));
-        let sidebar = cx.new(|cx| SidebarView::new(app_state.clone(), cx));
+        let sidebar = cx.new(|cx| {
+            let mut view = SidebarView::new(app_state.clone(), cx);
+            view.set_workspace_index(initial_index_handle.clone(), cx);
+            view
+        });
         let chat = cx.new(|cx| ChatView::new(initial_session.clone(), window, cx));
         let approval_card = cx.new(|cx| ApprovalCardView::new(initial_session.clone(), cx));
         let question_card = cx.new(|cx| QuestionCardView::new(initial_session.clone(), cx));
@@ -710,8 +723,8 @@ impl MainShell {
         subscriptions.push(cx.subscribe_in(
             &inspector,
             window,
-            |this, _view, event: &InspectorEvent, _window, cx| {
-                this.handle_inspector_event(event.clone(), cx);
+            |this, _view, event: &InspectorEvent, window, cx| {
+                this.handle_inspector_event(event.clone(), window, cx);
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -916,6 +929,11 @@ impl MainShell {
     /// Borrow the [`InspectorView`] child entity.
     pub const fn inspector(&self) -> &Entity<InspectorView> {
         &self.inspector
+    }
+
+    /// Return whether the right inspector drawer is currently expanded to full width.
+    pub const fn is_inspector_expanded(&self) -> bool {
+        self.inspector_expanded
     }
 
     /// Borrow the [`ModalHostView`] child entity.
@@ -1162,6 +1180,13 @@ impl MainShell {
                 if ready_rx.recv().await.is_ok() {
                     let _ = weak_shell.update(cx, |shell, cx| {
                         shell.composer.update(cx, ComposerView::refresh_at_popup);
+                        shell.sidebar.update(cx, |sidebar, cx| {
+                            let idx = shell
+                                .runtime
+                                .as_ref()
+                                .and_then(|rt| rt.workspace_index.clone());
+                            sidebar.set_workspace_index(idx, cx);
+                        });
                         cx.notify();
                     });
                 }
@@ -1325,7 +1350,7 @@ impl MainShell {
                 InspectorPaneKind::Terminal => {
                     self.refresh_active_inspector_tab(InspectorTab::Terminal, cx);
                 }
-                InspectorPaneKind::Changes => {}
+                InspectorPaneKind::Changes | InspectorPaneKind::FilePreview => {}
             }
         }
         if is_turn_completed && self.app_state.read(cx).inspector_open {
@@ -1336,22 +1361,17 @@ impl MainShell {
                 InspectorPaneKind::Terminal => {
                     self.send_to_active_bridge(UiCommand::RefreshBgJobs, cx);
                 }
-                InspectorPaneKind::Changes => {}
+                InspectorPaneKind::Changes | InspectorPaneKind::FilePreview => {}
             }
         }
-        if (effects.refresh_workspace_index || is_git_branch_switched)
-            && let Some(tokio_rt) = self.tokio_runtime.clone()
-            && let Some(rt) = &mut self.runtime
-            && let Some(idx) = &rt.workspace_index
-        {
-            let ready_rx = idx.refresh(&tokio_rt);
-            rt.index_ready_task = Some(cx.spawn(async move |weak_shell, cx| {
-                if ready_rx.recv().await.is_ok() {
-                    let _ = weak_shell.update(cx, |shell, cx| {
-                        shell.composer.update(cx, ComposerView::refresh_at_popup);
-                    });
-                }
-            }));
+        if effects.refresh_changes || effects.refresh_workspace_index || is_git_branch_switched {
+            self.sidebar
+                .update(cx, SidebarView::mark_file_tree_stale_or_refresh);
+            self.inspector
+                .update(cx, InspectorView::reload_open_file_previews);
+        }
+        if effects.refresh_workspace_index || is_git_branch_switched {
+            self.trigger_workspace_index_refresh(cx);
         }
 
         // Note: When `!provider_ready` (`effects.open_auth_modal`), intentionally DO NOT pop up a
@@ -1408,7 +1428,10 @@ impl MainShell {
             chat.set_session(session.clone(), cx);
         });
         self.composer.update(cx, |composer, cx| {
-            composer.set_session(session.clone(), workspace_index, cx);
+            composer.set_session(session.clone(), workspace_index.clone(), cx);
+        });
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_workspace_index(workspace_index, cx);
         });
         self.approval_card.update(cx, |card, cx| {
             card.set_session(session.clone(), cx);
@@ -1697,6 +1720,9 @@ impl MainShell {
             if (local.sidebar_width - prev.sidebar_width).abs() > f32::EPSILON {
                 shared.sidebar_width = local.sidebar_width;
             }
+            if local.active_sidebar_tab != prev.active_sidebar_tab {
+                shared.active_sidebar_tab = local.active_sidebar_tab;
+            }
             if local.inspector_visible != prev.inspector_visible {
                 shared.inspector_visible = local.inspector_visible;
             }
@@ -1929,7 +1955,17 @@ impl MainShell {
             self.app_state
                 .update(cx, |state, cx| state.set_sidebar_open(true, cx));
         } else {
-            self.app_state.update(cx, AppState::toggle_sidebar);
+            let had_sidebar_focus = self.sidebar.read(cx).has_focused_editor(window, cx);
+            let now_open = self.app_state.update(cx, |state, cx| {
+                state.toggle_sidebar(cx);
+                state.sidebar_open
+            });
+            if !now_open {
+                self.sidebar.update(cx, SidebarView::cancel_inline_input);
+                if had_sidebar_focus {
+                    self.focus_default_target(window, cx);
+                }
+            }
         }
         self.sync_inspector_live_width(window, cx);
         self.persist_preferences(cx);
@@ -1965,6 +2001,7 @@ impl MainShell {
                 InspectorPaneKind::Git => {
                     self.refresh_active_inspector_tab(InspectorTab::Git, cx);
                 }
+                InspectorPaneKind::FilePreview => {}
             }
         } else {
             self.inspector_expanded = false;
@@ -2020,6 +2057,96 @@ impl MainShell {
         }
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.focus_search(window, cx));
+    }
+
+    fn toggle_file_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspector_expanded {
+            self.inspector_expanded = false;
+            self.titlebar
+                .update(cx, |tb, cx| tb.set_inspector_expanded(false, cx));
+            self.inspector.update(cx, InspectorView::collapse);
+        }
+        let had_sidebar_focus = self.sidebar.read(cx).has_focused_editor(window, cx);
+        let (sidebar_open, current_tab) = {
+            let state = self.app_state.read(cx);
+            (state.sidebar_open, state.sidebar_tab)
+        };
+        let next_tab = if !sidebar_open || current_tab != SidebarTab::Files {
+            SidebarTab::Files
+        } else {
+            SidebarTab::Threads
+        };
+        if next_tab != current_tab {
+            self.sidebar.update(cx, SidebarView::cancel_inline_input);
+            if had_sidebar_focus {
+                self.focus_default_target(window, cx);
+            }
+        }
+        self.app_state.update(cx, |state, cx| {
+            state.set_sidebar_open(true, cx);
+            state.set_sidebar_tab(next_tab, cx);
+        });
+        self.sync_inspector_live_width(window, cx);
+        self.persist_preferences(cx);
+    }
+
+    fn trigger_workspace_index_refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(tokio_rt) = self.tokio_runtime.clone()
+            && let Some(rt) = &mut self.runtime
+            && let Some(idx) = &rt.workspace_index
+        {
+            let ready_rx = idx.refresh(&tokio_rt);
+            rt.index_ready_task = Some(cx.spawn(async move |weak_shell, cx| {
+                if ready_rx.recv().await.is_ok() {
+                    let _ = weak_shell.update(cx, |shell, cx| {
+                        shell.composer.update(cx, ComposerView::refresh_at_popup);
+                        let idx = shell
+                            .runtime
+                            .as_ref()
+                            .and_then(|rt| rt.workspace_index.clone());
+                        shell
+                            .sidebar
+                            .update(cx, |sidebar, cx| sidebar.set_workspace_index(idx, cx));
+                    });
+                }
+            }));
+        }
+    }
+
+    fn open_file_in_inspector(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_session(cx).is_none() {
+            return;
+        }
+        self.app_state.update(cx, |state, cx| {
+            state.set_inspector_open(true, cx);
+        });
+        self.inspector.update(cx, |insp, cx| {
+            insp.set_drawer_visible(true, cx);
+            insp.open_file_preview(path, cx);
+        });
+        self.sync_inspector_live_width(window, cx);
+        self.persist_preferences(cx);
+    }
+
+    fn reveal_path_in_os(&self, path: &Path, cx: &mut Context<Self>) {
+        let workspace_root = self.workspace_root.clone();
+        let target = path.to_path_buf();
+        let task = cx
+            .background_executor()
+            .spawn(async move { reveal_in_file_manager_blocking(&workspace_root, &target) });
+        cx.spawn(async move |weak_shell, cx| {
+            if let Err(err) = task.await {
+                let _ = weak_shell.update(cx, |shell, cx| {
+                    shell.push_active_notice(err, true, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn cycle_policy_mode(&mut self, cx: &mut Context<Self>) {
@@ -2275,6 +2402,63 @@ impl MainShell {
                 self.refresh_sidebar_sessions(cx);
             }
             SidebarEvent::OpenSettings(section) => self.open_settings_section(section, cx),
+            SidebarEvent::OpenFile(path) => {
+                self.open_file_in_inspector(path, window, cx);
+            }
+            SidebarEvent::ReferencePathInChat {
+                path,
+                relative_path,
+                is_dir,
+            } => {
+                if self.active_session(cx).is_none() {
+                    return;
+                }
+                if !is_dir && is_image_extension(&path) {
+                    self.composer.update(cx, |composer, cx| {
+                        composer.attach_paths(&[path], cx);
+                        composer.focus_editor(window, cx);
+                    });
+                } else {
+                    self.composer.update(cx, |composer, cx| {
+                        composer.insert_at_reference(&relative_path, is_dir, window, cx);
+                    });
+                }
+            }
+            SidebarEvent::RequestDeletePath {
+                path,
+                relative_path,
+                is_dir,
+            } => {
+                self.app_state.update(cx, |state, cx| {
+                    state.open_modal(
+                        ActiveModal::Confirm(ConfirmAction::DeleteWorkspacePath {
+                            path,
+                            relative_path,
+                            is_dir,
+                        }),
+                        cx,
+                    );
+                });
+            }
+            SidebarEvent::PathCreated { path, is_dir } => {
+                self.trigger_workspace_index_refresh(cx);
+                if !is_dir {
+                    self.open_file_in_inspector(path, window, cx);
+                }
+            }
+            SidebarEvent::PathRenamed {
+                old_path, new_path, ..
+            } => {
+                self.trigger_workspace_index_refresh(cx);
+                self.inspector.update(cx, |insp, cx| {
+                    insp.handle_file_renamed(&old_path, &new_path, cx);
+                });
+            }
+            SidebarEvent::RefreshGitOverview => {
+                if self.active_session(cx).is_some() {
+                    self.send_to_active_bridge(UiCommand::RefreshGitOverview, cx);
+                }
+            }
         }
     }
 
@@ -2329,6 +2513,7 @@ impl MainShell {
                 if restore_files {
                     self.handle_inspector_event(
                         InspectorEvent::RequestConfirm(ConfirmAction::RewindWithRestore { point }),
+                        window,
                         cx,
                     );
                 } else {
@@ -2490,7 +2675,12 @@ impl MainShell {
         }
     }
 
-    fn handle_inspector_event(&mut self, event: InspectorEvent, cx: &mut Context<Self>) {
+    fn handle_inspector_event(
+        &mut self,
+        event: InspectorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             InspectorEvent::SendCommand(cmd) => self.send_to_active_bridge(cmd, cx),
             InspectorEvent::RequestConfirm(action) => {
@@ -2526,6 +2716,34 @@ impl MainShell {
                     state.set_inspector_open(false, cx);
                 });
                 self.persist_preferences(cx);
+            }
+            InspectorEvent::ReferencePathInChat { relative_path, .. } => {
+                if self.inspector_expanded {
+                    self.inspector_expanded = false;
+                    self.titlebar
+                        .update(cx, |tb, cx| tb.set_inspector_expanded(false, cx));
+                    self.inspector.update(cx, InspectorView::collapse);
+                    cx.notify();
+                }
+                self.composer.update(cx, |composer, cx| {
+                    composer.insert_at_reference(&relative_path, false, window, cx);
+                });
+            }
+            InspectorEvent::AttachFile(path) => {
+                if self.inspector_expanded {
+                    self.inspector_expanded = false;
+                    self.titlebar
+                        .update(cx, |tb, cx| tb.set_inspector_expanded(false, cx));
+                    self.inspector.update(cx, InspectorView::collapse);
+                    cx.notify();
+                }
+                self.composer.update(cx, |composer, cx| {
+                    composer.attach_paths(&[path], cx);
+                    composer.focus_editor(window, cx);
+                });
+            }
+            InspectorEvent::RevealInFileManager(path) => {
+                self.reveal_path_in_os(&path, cx);
             }
         }
     }
@@ -2601,6 +2819,9 @@ impl MainShell {
                 })
                 .detach();
             }
+            ModalEvent::DeleteWorkspacePath(path) => {
+                self.delete_workspace_path(path, cx);
+            }
             ModalEvent::Close => {
                 if self.app_state.read(cx).prefs_rev != self.last_persisted_prefs_rev {
                     self.persist_preferences(cx);
@@ -2610,6 +2831,43 @@ impl MainShell {
                 }
             }
         }
+    }
+
+    fn delete_workspace_path(&self, path: PathBuf, cx: &mut Context<Self>) {
+        let workspace_root = self.workspace_root.clone();
+        let expected_root = workspace_root.clone();
+        let target_for_bg = path.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { delete_entry_blocking(&workspace_root, &target_for_bg) });
+        cx.spawn(async move |weak_shell, cx| {
+            let result = task.await;
+            let _ = weak_shell.update(cx, |shell, cx| {
+                if shell.workspace_root != expected_root {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        shell.sidebar.update(cx, |sidebar, cx| {
+                            sidebar.handle_path_deleted(&path, cx);
+                        });
+                        shell.inspector.update(cx, |insp, cx| {
+                            insp.handle_path_deleted(&path, cx);
+                        });
+                        shell.trigger_workspace_index_refresh(cx);
+                        shell.send_to_active_bridge(UiCommand::RefreshGitOverview, cx);
+                    }
+                    Err(err) => {
+                        shell.push_active_notice(
+                            format!("Failed to delete '{}': {err}", path.display()),
+                            true,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     // --- Interactive Drag-Resize Handlers ---
@@ -3100,6 +3358,13 @@ impl Render for MainShell {
                 cx.listener(|this, _: &actions::FocusSidebarSearch, window, cx| {
                     if this.can_run_global_shortcut(cx) {
                         this.focus_sidebar_search(window, cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::ToggleFileManager, window, cx| {
+                    if this.can_run_global_shortcut(cx) {
+                        this.toggle_file_manager(window, cx);
                     }
                 }),
             )

@@ -1,6 +1,7 @@
 //! Background Tokio runtime, session bridge actor, persistence, and workspace indexing.
 
 pub mod bridge;
+pub mod file_manager;
 pub mod git_ops;
 pub mod persistence;
 pub mod protocol;

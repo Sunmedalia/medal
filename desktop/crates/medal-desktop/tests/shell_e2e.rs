@@ -26,13 +26,15 @@ use medal_desktop::runtime::protocol::UiCommand;
 use medal_desktop::runtime::session_store::DesktopSessionStore;
 use medal_desktop::state::types::{
     ActiveModal, ConfirmAction, DesktopPreferences, DesktopTranscriptItem, SettingsSection,
-    ThemePreference,
+    SidebarTab, ThemePreference,
 };
 use medal_desktop::state::{AppState, WindowRegistry};
 use medal_desktop::theme::MedalTheme;
 use medal_desktop::ui::chat::ChatViewEvent;
+use medal_desktop::ui::inspector::{InspectorEvent, InspectorPaneKind};
 use medal_desktop::ui::modals::ModalEvent;
 use medal_desktop::ui::shell::MainShell;
+use medal_desktop::ui::shell::actions::ToggleFileManager;
 use medal_desktop::ui::sidebar::SidebarEvent;
 use medal_protocol::{
     ContentBlock, EntryPayload, PolicyMode, SessionEntry, SessionId, StopReason, TokenUsage,
@@ -1313,6 +1315,177 @@ fn event_batching_applies_high_frequency_stream_burst_cleanly(cx: &mut TestAppCo
                 DesktopTranscriptItem::AssistantText { markdown, .. } if markdown == &expected
             )
         }));
+    });
+
+    shutdown_and_drain_bridges(&shell, vcx);
+}
+
+#[gpui::test]
+#[allow(clippy::too_many_lines)]
+fn sidebar_file_manager_opens_preview_mentions_in_composer_and_confirms_delete(
+    cx: &mut TestAppContext,
+) {
+    let ws = tempdir().expect("workspace tempdir");
+    let session_dir = tempdir().expect("session tempdir");
+    let session_dir_path = session_dir.path().to_path_buf();
+
+    std::fs::create_dir(ws.path().join("src")).expect("create src");
+    let sample_file = ws.path().join("src/demo.rs");
+    std::fs::write(&sample_file, "pub const VALUE: u32 = 7;\n").expect("write demo.rs");
+    let canonical_sample = std::fs::canonicalize(&sample_file).expect("canonical demo.rs");
+
+    cx.update(|cx| {
+        let _ = TokioRuntime::init_global(cx).expect("init TokioRuntime");
+    });
+
+    let (shell, vcx) = cx.add_window_view(|window, cx| {
+        MainShell::new_with_bridge_factory(
+            DesktopPreferences::default(),
+            ws.path().to_path_buf(),
+            move |rt, ws_root, resume| {
+                let launch = build_offline_launch(&ws_root, &session_dir_path, None);
+                spawn_session_bridge_with_launch(rt, launch, resume)
+            },
+            window,
+            cx,
+        )
+    });
+
+    wait_until(
+        vcx,
+        WAIT_TIMEOUT,
+        "SessionOpened for file manager e2e",
+        |vcx| {
+            shell.read_with(vcx, |s, cx| {
+                s.active_session(cx)
+                    .is_some_and(|session| session.read(cx).model.session_id.is_some())
+            })
+        },
+    );
+
+    // Switch sidebar to Files tab.
+    shell.update(vcx, |s, cx| {
+        s.app_state()
+            .update(cx, |state, cx| state.set_sidebar_tab(SidebarTab::Files, cx));
+    });
+    vcx.run_until_parked();
+
+    // Open `src/demo.rs` from sidebar -> opens inspector drawer on FilePreview tab.
+    shell.update(vcx, |s, cx| {
+        s.sidebar().update(cx, |_sidebar, cx| {
+            cx.emit(SidebarEvent::OpenFile(canonical_sample.clone()));
+        });
+    });
+    vcx.run_until_parked();
+
+    shell.read_with(vcx, |s, cx| {
+        assert!(s.app_state().read(cx).inspector_open);
+        assert_eq!(
+            s.inspector().read(cx).active_pane_kind(),
+            InspectorPaneKind::FilePreview
+        );
+    });
+
+    // Reference `src/demo.rs` in chat while inspector is expanded -> collapses inspector and
+    // inserts `@src/demo.rs ` into composer editor.
+    shell.update(vcx, |s, cx| {
+        s.inspector().update(cx, |_inspector, cx| {
+            cx.emit(InspectorEvent::Expand(true));
+        });
+    });
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, _| {
+        assert!(s.is_inspector_expanded());
+    });
+
+    shell.update(vcx, |s, cx| {
+        s.inspector().update(cx, |_inspector, cx| {
+            cx.emit(InspectorEvent::ReferencePathInChat {
+                path: canonical_sample.clone(),
+                relative_path: "src/demo.rs".to_owned(),
+            });
+        });
+    });
+    vcx.run_until_parked();
+
+    shell.read_with(vcx, |s, cx| {
+        assert!(
+            !s.is_inspector_expanded(),
+            "referencing a file from an expanded preview must collapse back to the composer"
+        );
+        assert_eq!(
+            s.composer().read(cx).editor().read(cx).text(),
+            "@src/demo.rs "
+        );
+    });
+
+    // Starting an inline file rename on a mounted tree row and toggling Cmd+Shift+E back to
+    // Threads cancels the edit (leaving disk untouched) and moves focus off the hidden editor.
+    let canonical_src = std::fs::canonicalize(ws.path().join("src")).expect("canonical src");
+    shell.update_in(vcx, |s, window, cx| {
+        window.activate_window();
+        let fm = s.sidebar().read(cx).file_manager().clone();
+        fm.update(cx, |fm, cx| {
+            fm.begin_rename(canonical_src.clone(), "src", true, 0, window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("x");
+    vcx.run_until_parked();
+    vcx.dispatch_action(ToggleFileManager);
+    vcx.run_until_parked();
+
+    assert!(
+        ws.path().join("src").is_dir(),
+        "toggling file manager closed during inline rename must cancel without modifying disk"
+    );
+    shell.update_in(vcx, |s, window, cx| {
+        assert_eq!(s.app_state().read(cx).sidebar_tab, SidebarTab::Threads);
+        assert!(
+            !s.sidebar().read(cx).has_focused_editor(window, cx),
+            "toggling file manager closed must move focus off the hidden file-manager editor"
+        );
+    });
+
+    // Switch back to Files tab and request delete -> opens ConfirmModal(DeleteWorkspacePath).
+    shell.update(vcx, |s, cx| {
+        s.app_state()
+            .update(cx, |state, cx| state.set_sidebar_tab(SidebarTab::Files, cx));
+        s.sidebar().update(cx, |_sidebar, cx| {
+            cx.emit(SidebarEvent::RequestDeletePath {
+                path: canonical_sample.clone(),
+                relative_path: "src/demo.rs".to_owned(),
+                is_dir: false,
+            });
+        });
+    });
+    vcx.run_until_parked();
+
+    shell.read_with(vcx, |s, cx| {
+        assert!(matches!(
+            s.app_state().read(cx).active_modal,
+            Some(ActiveModal::Confirm(ConfirmAction::DeleteWorkspacePath {
+                ref relative_path,
+                is_dir: false,
+                ..
+            })) if relative_path == "src/demo.rs"
+        ));
+    });
+
+    // Confirm deletion -> removes file from disk and closes its open FilePreview tab.
+    shell.update(vcx, |s, cx| {
+        s.modal_host().update(cx, |_host, cx| {
+            cx.emit(ModalEvent::DeleteWorkspacePath(canonical_sample.clone()));
+        });
+    });
+    vcx.run_until_parked();
+
+    assert!(!sample_file.exists());
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(
+            s.inspector().read(cx).active_pane_kind(),
+            InspectorPaneKind::Launcher
+        );
     });
 
     shutdown_and_drain_bridges(&shell, vcx);

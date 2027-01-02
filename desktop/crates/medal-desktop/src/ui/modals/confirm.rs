@@ -69,11 +69,14 @@ pub enum ConfirmModalEvent {
     SendCommand(UiCommand),
     /// Confirmed permanent deletion of a persisted session.
     DeleteSession(SessionId),
+    /// Confirmed permanent deletion of a workspace file or folder.
+    DeleteWorkspacePath(PathBuf),
     /// User cancelled or dismissed the confirmation sheet.
     Cancel,
 }
 
 /// Derive concise title, impact summary, CTA copy, and tone for any [`ConfirmAction`].
+#[allow(clippy::too_many_lines)]
 pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
     match action {
         ConfirmAction::EnableYoloMode => ConfirmCopy {
@@ -167,6 +170,36 @@ pub fn confirm_copy_for_action(action: &ConfirmAction) -> ConfirmCopy {
             tone: ConfirmTone::Danger,
             icon: IconName::Key,
         },
+        ConfirmAction::DeleteWorkspacePath {
+            relative_path,
+            is_dir,
+            ..
+        } => {
+            if *is_dir {
+                ConfirmCopy {
+                    title: "Delete Folder?".to_owned(),
+                    badge_label: "Destructive",
+                    description: "Permanently deletes this folder and all of its contents from disk. This action cannot be undone."
+                        .to_owned(),
+                    detail: Some(relative_path.clone()),
+                    confirm_label: "Delete Folder".to_owned(),
+                    tone: ConfirmTone::Danger,
+                    icon: IconName::Trash2,
+                }
+            } else {
+                ConfirmCopy {
+                    title: "Delete File?".to_owned(),
+                    badge_label: "Destructive",
+                    description:
+                        "Permanently deletes this file from disk. This action cannot be undone."
+                            .to_owned(),
+                    detail: Some(relative_path.clone()),
+                    confirm_label: "Delete File".to_owned(),
+                    tone: ConfirmTone::Danger,
+                    icon: IconName::Trash2,
+                }
+            }
+        }
     }
 }
 
@@ -205,6 +238,9 @@ pub fn confirm_event_for_action(action: &ConfirmAction) -> ConfirmModalEvent {
             ConfirmModalEvent::SendCommand(UiCommand::RemoveProviderAuth {
                 provider_id: provider_id.clone(),
             })
+        }
+        ConfirmAction::DeleteWorkspacePath { path, .. } => {
+            ConfirmModalEvent::DeleteWorkspacePath(path.clone())
         }
     }
 }
@@ -449,6 +485,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn confirm_copy_and_events_cover_every_confirm_action_variant() {
         let yolo = confirm_copy_for_action(&ConfirmAction::EnableYoloMode);
         assert_eq!(yolo.tone, ConfirmTone::Danger);
@@ -548,6 +585,29 @@ mod tests {
             ConfirmModalEvent::SendCommand(UiCommand::RemoveProviderAuth { provider_id })
                 if provider_id == "anthropic"
         ));
+
+        let delete_file = ConfirmAction::DeleteWorkspacePath {
+            path: PathBuf::from("/work/src/old.rs"),
+            relative_path: "src/old.rs".to_owned(),
+            is_dir: false,
+        };
+        let delete_file_copy = confirm_copy_for_action(&delete_file);
+        assert_eq!(delete_file_copy.tone, ConfirmTone::Danger);
+        assert_eq!(delete_file_copy.title, "Delete File?");
+        assert_eq!(delete_file_copy.detail.as_deref(), Some("src/old.rs"));
+        assert!(matches!(
+            confirm_event_for_action(&delete_file),
+            ConfirmModalEvent::DeleteWorkspacePath(p) if p.as_path() == std::path::Path::new("/work/src/old.rs")
+        ));
+
+        let delete_dir = ConfirmAction::DeleteWorkspacePath {
+            path: PathBuf::from("/work/old_dir"),
+            relative_path: "old_dir".to_owned(),
+            is_dir: true,
+        };
+        let delete_dir_copy = confirm_copy_for_action(&delete_dir);
+        assert_eq!(delete_dir_copy.title, "Delete Folder?");
+        assert_eq!(delete_dir_copy.confirm_label, "Delete Folder");
     }
 
     #[gpui::test]
