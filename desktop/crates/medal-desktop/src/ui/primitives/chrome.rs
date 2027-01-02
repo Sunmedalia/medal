@@ -271,37 +271,6 @@ pub fn card_shell(theme: &MedalTheme) -> Div {
         }])
 }
 
-/// macOS keycap shortcut hint chip (e.g. `⌘P`, `⇧↩`, `Esc`).
-pub fn kbd_hint(keys: impl Into<SharedString>, theme: &MedalTheme) -> Div {
-    let shadow_color = if theme.is_dark {
-        hsla(0.0, 0.0, 0.0, 0.35)
-    } else {
-        hsla(0.0, 0.0, 0.0, 0.08)
-    };
-    div()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .px(px(5.0))
-        .py(px(1.0))
-        .rounded(MedalTheme::radius_sm())
-        .bg(theme.bg_code)
-        .border_1()
-        .border_color(theme.border)
-        .shadow(vec![BoxShadow {
-            color: shadow_color,
-            offset: point(px(0.0), px(1.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(0.0),
-        }])
-        .font_family(MedalTheme::mono_font())
-        .text_size(MedalTheme::text_xs())
-        .text_color(theme.text_muted)
-        .whitespace_nowrap()
-        .child(keys.into())
-}
-
 /// Compact section header row for sidebar groups, inspector panels, and settings sheets.
 pub fn section_header(title: impl Into<SharedString>, theme: &MedalTheme) -> Div {
     div()
@@ -500,7 +469,6 @@ mod tests {
             let _ = vertical_divider(&theme);
             let _ = card_shell(&theme);
             let _ = modal_backdrop("modal", &theme);
-            let _ = kbd_hint("⌘P", &theme);
             let _ = section_header("WORKSPACES", &theme);
             let _ = empty_state("No changes", "Your working tree is clean.", &theme);
         }

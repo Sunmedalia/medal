@@ -14,7 +14,7 @@ pub mod syntax;
 pub mod text_editor;
 pub mod utf16;
 
-pub use chrome::{badge, button, card_shell, divider, icon_button, kbd_hint, modal_backdrop, pill};
+pub use chrome::{badge, button, card_shell, divider, icon_button, modal_backdrop, pill};
 pub use diff_view::render_unified_diff;
 pub use markdown::render_markdown_blocks;
 pub use text_editor::TextEditor;

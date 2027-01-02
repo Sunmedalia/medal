@@ -6,6 +6,8 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
@@ -347,6 +349,9 @@ pub struct MainShell {
     bridge_factory: BridgeFactoryFn,
     session_store: Option<DesktopSessionStore>,
     preferences_path: Option<PathBuf>,
+    last_persisted_preferences: DesktopPreferences,
+    preferences_persist_gen: Arc<AtomicU64>,
+    preferences_persist_lock: Arc<Mutex<()>>,
     workspace_root: PathBuf,
     app_state: Entity<AppState>,
     runtime: Option<WindowRuntime>,
@@ -620,7 +625,12 @@ impl MainShell {
             },
         ));
 
-        subscriptions.push(cx.observe(&app_state, |_this, _state, cx| {
+        subscriptions.push(cx.observe(&app_state, |this, state, cx| {
+            if this.active_resize.is_none()
+                && state.read(cx).preferences != this.last_persisted_preferences
+            {
+                this.persist_preferences(cx);
+            }
             cx.notify();
         }));
 
@@ -686,12 +696,16 @@ impl MainShell {
             }
         }));
 
+        let last_persisted_preferences = app_state.read(cx).preferences.clone();
         let mut shell = Self {
             window_id,
             tokio_runtime,
             bridge_factory,
             session_store,
             preferences_path,
+            last_persisted_preferences,
+            preferences_persist_gen: Arc::new(AtomicU64::new(0)),
+            preferences_persist_lock: Arc::new(Mutex::new(())),
             workspace_root: canonical_ws,
             app_state,
             runtime: initial_runtime,
@@ -1342,13 +1356,23 @@ impl MainShell {
         }
     }
 
-    fn persist_preferences(&self, cx: &App) {
+    fn persist_preferences(&mut self, cx: &App) {
         let (Some(path), Some(rt)) = (self.preferences_path.clone(), self.tokio_runtime.as_ref())
         else {
             return;
         };
         let prefs = self.app_state.read(cx).preferences.clone();
+        self.last_persisted_preferences.clone_from(&prefs);
+        let write_gen = self.preferences_persist_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let latest_gen = Arc::clone(&self.preferences_persist_gen);
+        let write_lock = Arc::clone(&self.preferences_persist_lock);
         drop(rt.spawn_blocking(move || {
+            let _guard = write_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if latest_gen.load(Ordering::Acquire) != write_gen {
+                return;
+            }
             if let Err(err) = save_preferences(&path, &prefs) {
                 tracing::warn!(
                     path = %path.display(),
@@ -1359,11 +1383,17 @@ impl MainShell {
         }));
     }
 
-    fn persist_preferences_sync(&self, cx: &App) {
+    fn persist_preferences_sync(&mut self, cx: &App) {
         let Some(path) = &self.preferences_path else {
             return;
         };
         let prefs = self.app_state.read(cx).preferences.clone();
+        self.last_persisted_preferences.clone_from(&prefs);
+        let _ = self.preferences_persist_gen.fetch_add(1, Ordering::AcqRel);
+        let _guard = self
+            .preferences_persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Err(err) = save_preferences(path, &prefs) {
             tracing::warn!(
                 path = %path.display(),
@@ -1381,12 +1411,8 @@ impl MainShell {
                 .search_editor()
                 .read(cx)
                 .is_composing()
-            || self
-                .inspector
-                .read(cx)
-                .compact_editor()
-                .read(cx)
-                .is_composing()
+            || self.inspector.read(cx).has_composing_editor(cx)
+            || self.modal_host.read(cx).has_composing_editor(cx)
     }
 
     fn can_run_global_shortcut(&self, cx: &App) -> bool {
@@ -1883,6 +1909,9 @@ impl MainShell {
                 .detach();
             }
             ModalEvent::Close => {
+                if self.app_state.read(cx).preferences != self.last_persisted_preferences {
+                    self.persist_preferences(cx);
+                }
                 if self.app_state.read(cx).active_modal.is_none() {
                     self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
                 }
@@ -2095,6 +2124,9 @@ impl MainShell {
             if self.modal_host.read(cx).can_dismiss(cx) {
                 cx.stop_propagation();
                 self.app_state.update(cx, AppState::close_modal);
+                if self.app_state.read(cx).preferences != self.last_persisted_preferences {
+                    self.persist_preferences(cx);
+                }
                 self.composer.update(cx, |c, cx| c.focus_editor(window, cx));
             }
             return;
@@ -2609,6 +2641,156 @@ mod tests {
                 s.active_session(cx)
                     .is_some_and(|vm| vm.read(cx).model.policy_mode == PolicyMode::AutoEdit)
             })
+        });
+
+        drain_shell_bridges(&rt, &shell, vcx);
+    }
+
+    #[gpui::test]
+    fn inspector_composing_editor_suppresses_global_shortcuts(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        let Some(fixture) = setup_test_shell(cx) else {
+            return;
+        };
+        let TestShellFixture { rt, shell, vcx, .. } = fixture;
+
+        wait_until(vcx, "configured session opened", |vcx| {
+            shell.read_with(vcx, |s, cx| {
+                s.active_session(cx).is_some_and(|vm| {
+                    let model = &vm.read(cx).model;
+                    model.session_id.is_some() && model.provider_ready
+                })
+            })
+        });
+
+        let initial_sid = shell.read_with(vcx, |s, cx| {
+            s.active_session(cx)
+                .and_then(|vm| vm.read(cx).model.session_id)
+        });
+        let initial_sidebar_open =
+            shell.read_with(vcx, |s, cx| s.app_state().read(cx).sidebar_open);
+        let initial_inspector_open =
+            shell.read_with(vcx, |s, cx| s.app_state().read(cx).inspector_open);
+
+        let compact_editor =
+            shell.read_with(vcx, |s, cx| s.inspector().read(cx).compact_editor().clone());
+
+        vcx.update(|window, cx| {
+            compact_editor.update(cx, |ed, cx| {
+                ed.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        shell.read_with(vcx, |s, cx| {
+            assert!(s.is_any_editor_composing(cx));
+            assert!(!s.can_run_global_shortcut(cx));
+        });
+
+        for keys in ["cmd-n", "cmd-p", "cmd-b", "cmd-i", "shift-tab"] {
+            vcx.simulate_keystrokes(keys);
+            vcx.run_until_parked();
+        }
+        vcx.dispatch_action(actions::NewChat);
+        vcx.dispatch_action(actions::OpenModelPicker);
+        vcx.dispatch_action(actions::ToggleSidebar);
+        vcx.dispatch_action(actions::ToggleInspector);
+        vcx.dispatch_action(actions::CyclePolicyMode);
+        vcx.run_until_parked();
+
+        shell.read_with(vcx, |s, cx| {
+            let state = s.app_state().read(cx);
+            assert_eq!(state.active_modal, None);
+            assert_eq!(state.sidebar_open, initial_sidebar_open);
+            assert_eq!(state.inspector_open, initial_inspector_open);
+            assert_eq!(
+                s.active_session(cx)
+                    .and_then(|vm| vm.read(cx).model.session_id),
+                initial_sid
+            );
+            assert!(
+                s.active_session(cx)
+                    .is_some_and(|vm| vm.read(cx).model.policy_mode == PolicyMode::Standard)
+            );
+        });
+
+        vcx.update(|window, cx| {
+            compact_editor.update(cx, |ed, cx| ed.unmark_text(window, cx));
+        });
+        vcx.run_until_parked();
+
+        shell.read_with(vcx, |s, cx| {
+            assert!(!s.is_any_editor_composing(cx));
+            assert!(s.can_run_global_shortcut(cx));
+        });
+
+        vcx.simulate_keystrokes("shift-tab");
+        wait_until(
+            vcx,
+            "Shift+Tab works again after IME composition ends",
+            |vcx| {
+                shell.read_with(vcx, |s, cx| {
+                    s.active_session(cx)
+                        .is_some_and(|vm| vm.read(cx).model.policy_mode == PolicyMode::AutoEdit)
+                })
+            },
+        );
+
+        drain_shell_bridges(&rt, &shell, vcx);
+    }
+
+    #[gpui::test]
+    fn notifications_toggle_persists_desktop_preferences_to_disk(cx: &mut TestAppContext) {
+        use crate::runtime::persistence::load_preferences;
+
+        let Some(fixture) = setup_test_shell(cx) else {
+            return;
+        };
+        let TestShellFixture { rt, shell, vcx, .. } = fixture;
+
+        let prefs_dir = tempdir();
+        assert!(prefs_dir.is_ok(), "failed to create preferences tempdir");
+        let Some(prefs_dir) = prefs_dir.ok() else {
+            return;
+        };
+        let prefs_path = prefs_dir.path().join("desktop.json");
+
+        shell.update(vcx, |s, _cx| {
+            s.preferences_path = Some(prefs_path.clone());
+        });
+
+        wait_until(vcx, "configured session opened", |vcx| {
+            shell.read_with(vcx, |s, cx| {
+                s.active_session(cx)
+                    .is_some_and(|vm| vm.read(cx).model.session_id.is_some())
+            })
+        });
+
+        shell.update(vcx, |s, cx| {
+            s.open_settings_section(SettingsSection::Appearance, cx);
+            s.app_state().update(cx, |state, cx| {
+                state.set_notifications_enabled(false, cx);
+            });
+        });
+
+        wait_until(vcx, "notifications_enabled=false persisted to disk", |_| {
+            load_preferences(&prefs_path)
+                .ok()
+                .is_some_and(|prefs| !prefs.notifications_enabled)
+        });
+
+        shell.update(vcx, |s, cx| {
+            s.app_state().update(cx, |state, cx| {
+                state.set_notifications_enabled(true, cx);
+            });
+            s.app_state().update(cx, AppState::close_modal);
+        });
+
+        wait_until(vcx, "notifications_enabled=true persisted to disk", |_| {
+            load_preferences(&prefs_path)
+                .ok()
+                .is_some_and(|prefs| prefs.notifications_enabled)
         });
 
         drain_shell_bridges(&rt, &shell, vcx);
